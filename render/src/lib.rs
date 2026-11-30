@@ -42,5 +42,3 @@ pub mod gen {
     include!("gen_loader.rs");   // the level loader 0x42e7a0 and its closure (tools/loader_gen.sh)
 }
 
-/// debug aids: an environment switch (read when used; for rare events only)
-pub fn sim_env(k: &str) -> bool { std::env::var(k).is_ok() }

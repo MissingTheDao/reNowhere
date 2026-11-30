@@ -56,7 +56,9 @@ fn main() {
     // from second 12 to 20 (the camera turn), opened before the real pads so it is the first gamepad
     let mut vpad = if sim::env_var!("VPAD").is_ok() || sim::env_var!("VPADSEQ").is_ok() { retro_sdl::gamepad::VirtualPad::attach(retro_sdl::gamepad::Family::Xbox, None).ok() } else { None };
     render::sdlwin::open_pads();   // module 6: the first SDL3 gamepad (PS1 Configuration 1 layout)
-    let slots = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/c2rs_in/glslots.tsv")).expect("glslots.tsv");
+    // the GL slot table, built in (2026-11-30: it was read from the build tree at run time, so deleting the build
+    // cache broke the installed game)
+    let slots: String = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/c2rs_in/glslots.tsv")).to_string();
     // two threads (step4/HIRES_HFR.md stage 3, Advisor 2026-11-24; with HFR=1, THREADS=0 = one thread): this thread runs
     // the game and sends its GL output and per-step snapshots; the render thread owns the renderer and draws the
     // in-between frames continuously
@@ -562,6 +564,8 @@ fn pace_until(t: std::time::Instant) {
     if t > now { let remain = t - now; if remain > std::time::Duration::from_micros(500) { std::thread::sleep(remain - std::time::Duration::from_micros(500)); } }
     while std::time::Instant::now() < t { std::hint::spin_loop(); }
 }
+// whole Hz as BBLIT (pacer.c, dmDisplayFrequency). Measured 2026-11-30 (review C1, advisor: measure first): 320 Hz display,
+// vsync, B07, 60 s: FPS=319 showed 319 frames/s and FPS=320 320 frames/s, 0 missed vblanks in both; kept.
 fn pacer_hz(fps: i32, display: i32) -> i32 {
     let mut hz = if fps > 0 { fps } else { 0 };
     if hz <= 0 { hz = display; }

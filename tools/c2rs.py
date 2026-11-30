@@ -95,6 +95,61 @@ TOK = re.compile(r"""\s*(?:
   (?P<op><<=|>>=|->|\+\+|--|<<|>>|<=|>=|==|!=|&&|\|\||\+=|-=|\*=|/=|%=|&=|\|=|\^=|[-+*/%&|^~!<>=?:;,.(){}\[\]])
 )""", re.S | re.X)
 
+REL_OPS = ('<', '>', '<=', '>=', '==', '!=')
+
+
+class RelOp(str):
+    """a relational operator of the parsed source with its ordinal among the source's relational operators (`idx`; None
+    for code c2rs builds itself): compares and formats as the plain operator"""
+    idx = None
+
+
+def rel_ops(tk):
+    """the relational operators of a token list, in source order"""
+    return [v for k, v, _ in tk if k == 'op' and v in REL_OPS]
+
+
+def nan_classes(tk):
+    """per relational operator of a decompile made with the NaN terms kept (tools/ghidra/NanDecomp.java), in source
+    order: 'T' when Ghidra guards it as `NAN(a) || NAN(b) || a op b` (the x87 compare is true on an unordered result),
+    'F' for `!NAN(a) && !NAN(b) && a op b` (false on NaN), None for an operator with no NaN terms (not a float compare).
+    Read from the clause right before the operator's left operand, never by parsing (review 2026-11-30 D2, advisor)."""
+    out = []
+    stops = {'||', '&&', '|', '^', '&', '?', ':', '=', ',', ';', '{', '}'} | set(REL_OPS)
+    for i, (k, v, _) in enumerate(tk):
+        if not (k == 'op' and v in REL_OPS):
+            continue
+        j, depth = i - 1, 0
+        while j >= 0:                                   # back over the left operand
+            kj, vj = tk[j][0], tk[j][1]
+            if kj == 'op' and vj in (')', ']'): depth += 1
+            elif kj == 'op' and vj in ('(', '['):
+                if depth == 0: break
+                depth -= 1
+            elif depth == 0 and kj == 'op' and vj in stops: break
+            j -= 1
+        cls = None
+        if j >= 0 and tk[j][0] == 'op' and tk[j][1] in ('||', '&&'):
+            e, depth = j - 1, 0                         # the clause before that || / &&
+            while e >= 0:
+                ke, ve = tk[e][0], tk[e][1]
+                if ke == 'op' and ve in (')', ']'): depth += 1
+                elif ke == 'op' and ve in ('(', '['):
+                    if depth == 0: break
+                    depth -= 1
+                elif depth == 0 and ke == 'op' and ve in stops: break
+                e -= 1
+            clause = tk[e + 1:j]
+            nans = [q for q in range(len(clause)) if clause[q][0] == 'id' and clause[q][1] == 'NAN']
+            if nans:
+                neg = [q > 0 and clause[q - 1][1] == '!' for q in nans]
+                if tk[j][1] == '||' and not any(neg): cls = 'T'
+                elif tk[j][1] == '&&' and all(neg): cls = 'F'
+                else: cls = '?'
+        out.append(cls)
+    return out
+
+
 def lex(src):
     # Ghidra copies a string constant into local char arrays as dword pieces: `<local> = (char  [4])<string>._4_4_;`
     # (2026-11-24): the same as Ghidra's own piece store `<local>._0_4_ = <string>._4_4_;`
@@ -127,7 +182,11 @@ def lex(src):
 TYPEWORDS = set(BASE) | {'unsigned', 'signed'}
 
 class P:
-    def __init__(s, toks): s.t, s.i = toks, 0
+    def __init__(s, toks):
+        s.t, s.i = toks, 0
+        s.relord = {}                                   # token index -> ordinal of a relational operator (NaN classes)
+        for n, (k, v, _) in enumerate(toks):
+            if k == 'op' and v in REL_OPS: s.relord[n] = len(s.relord)
     def peek(s, k=0): return s.t[s.i + k]
     def nx(s): x = s.t[s.i]; s.i += 1; return x
     def eat(s, v):
@@ -254,7 +313,10 @@ class P:
         if lvl == len(s.BIN): return s.unary()
         l = s.binary(lvl + 1)
         while s.peek()[0] == 'op' and s.peek()[1] in s.BIN[lvl]:
-            op = s.nx()[1]; r = s.binary(lvl + 1); l = ('bin', op, l, r)
+            op = s.nx()[1]
+            if op in REL_OPS:
+                op = RelOp(op); op.idx = s.relord.get(s.i - 1)
+            r = s.binary(lvl + 1); l = ('bin', op, l, r)
         return l
 
     def unary(s):
@@ -341,7 +403,8 @@ class Gen:
     def truth(s, v):
         e, t = v
         if t.kind == 'bool': return (e, BOOL)
-        if t.kind == 'float': return ('(%s != 0.0)' % e, BOOL)
+        if t.kind == 'float':   # an implicit x87 test of a float: no site seen yet; its NaN rule would need the asm (review D2)
+            raise SyntaxError('float used as a truth value (%s): its x87 NaN result is not known; add an explicit compare' % e)
         return ('(%s != 0)' % e, BOOL)
 
     def arith_pair(s, a, b):
@@ -612,7 +675,13 @@ class Gen:
             va, vb = s.ex(a), s.ex(b)
             if va[1].kind == 'float' or vb[1].kind == 'float':   # x87 arithmetic: f64 (53-bit precision)
                 F = T('float', 8); fa, fb = s.conv(va, F)[0], s.conv(vb, F)[0]
-                if op in ('==', '!=', '<', '>', '<=', '>='): return ('(%s %s %s)' % (fa, op, fb), BOOL)
+                if op in ('==', '!=', '<', '>', '<=', '>='):
+                    # x87 compare (review 2026-11-30 D2): its result on an unordered (NaN) operand is the original's, from the
+                    # decompile made with the NaN terms kept (--nan); a compare with no known class stops the translation
+                    cls = s.opts.get('nancls', {}).get(getattr(op, 'idx', None))
+                    if cls not in ('T', 'F'):
+                        raise SyntaxError('float compare %r (operator %s) has no x87 NaN class: give --nan, or a --nanclass override' % (op, getattr(op, 'idx', None)))
+                    return ('crate::gen::c_fcmp(%s, %s, %d, %s)' % (fa, fb, REL_OPS.index(op), 'true' if cls == 'T' else 'false'), BOOL)
                 if op in ('+', '-', '*', '/'): return ('(%s %s %s)' % (fa, op, fb), F)
                 raise SyntaxError('float operator ' + op)
             # `&DAT_x + n`: Ghidra writes this form for UNTYPED (byte) symbols and scales n itself (`+ i * 4`,
@@ -1471,8 +1540,43 @@ def tail_dup(body):
             if changed: break
     return body
 
+def nan_map(toks, opts):
+    """input relational operator ordinal -> 'T' / 'F' (x87 NaN result), from --nan (aligned by operator order with the
+    input, or through --nanbase when reference patches changed the input) or a --nanclass override; a mismatch stops"""
+    ops = rel_ops(toks)
+    out = nan_map_base(toks, ops, opts)
+    # --nanclass N=C,...: the class of operator N where the decompile has none (a compare a reference patch added: it
+    # takes the class of the original compare it mirrors); a class the decompile already gives must not be overridden
+    for item in filter(None, opts.get('nanclass', '').split(',')):
+        n, c = item.split('='); n = int(n)
+        if out.get(n) in ('T', 'F'): raise SyntaxError('--nanclass %s: operator %d already has class %s' % (item, n, out[n]))
+        if c not in ('T', 'F') or n >= len(ops): raise SyntaxError('--nanclass %s: bad entry' % item)
+        out[n] = c
+    return out
+
+
+def nan_map_base(toks, ops, opts):
+    if not opts.get('nan'): return {}
+    nt = lex(open(opts['nan']).read()); ncls = nan_classes(nt)
+    if rel_ops(nt) == ops: return dict(enumerate(ncls))
+    if not opts.get('nanbase'): raise SyntaxError('the NaN decompile does not line up with the input (operators %d / %d)' % (len(rel_ops(nt)), len(ops)))
+    bt = lex(open(opts['nanbase']).read())
+    if rel_ops(bt) != rel_ops(nt): raise SyntaxError('the NaN decompile does not line up with the base decompile')
+    import difflib
+    key = lambda tk: [(k, v) for k, v, _ in tk]
+    bord = {n: i for i, n in enumerate(n for n, (k, v, _) in enumerate(bt) if k == 'op' and v in REL_OPS)}
+    iord = {n: i for i, n in enumerate(n for n, (k, v, _) in enumerate(toks) if k == 'op' and v in REL_OPS)}
+    out = {}
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, key(toks), key(bt), autojunk=False).get_opcodes():
+        if tag == 'equal':
+            for d in range(i2 - i1):
+                if i1 + d in iord: out[iord[i1 + d]] = ncls[bord[j1 + d]]
+    return out   # operators the reference patches added have no class (a float one stops the translation)
+
+
 def translate(src, opts):
     toks = lex(src)
+    opts['nancls'] = nan_map(toks, opts)
     p = P(toks)
     # skip anything before the function (comments already gone)
     name, rt, params, decls, body = p.func()
@@ -1624,6 +1728,9 @@ pub fn cover_dump(path: &str) {
 }
 /// float -> integer as the exe does it (__ftol: fistp qword with truncation, the low 32 bits); NaN or outside the
 /// 64-bit range gives the integer indefinite 0x8000000000000000, whose low 32 bits are 0.
+/// x87 compare (fcom, fnstsw, test ah + jcc): op 0 <, 1 >, 2 <=, 3 >=, 4 ==, 5 !=; on an unordered (NaN) operand the
+/// result the original's flag test gives (`nan`, from the decompile with the NaN terms kept)
+#[inline] pub fn c_fcmp(a: f64, b: f64, op: u8, nan: bool) -> bool { if a.is_nan() || b.is_nan() { nan } else { match op { 0 => a < b, 1 => a > b, 2 => a <= b, 3 => a >= b, 4 => a == b, _ => a != b } } }
 #[inline] pub fn c_f2i(x: f64) -> i32 { if x.is_nan() || x >= 9.223372036854775807e18 || x < -9.223372036854775808e18 { 0 } else { (x.trunc() as i64) as i32 } }
 /// x87 frndint with the default control word (round to nearest, ties to even).
 #[inline] pub fn c_round(x: f64) -> f64 { x.round_ties_even() }
@@ -1661,6 +1768,9 @@ def main():
         elif o == '--scratch': opts['scratch'] = v
         elif o == '--signature': opts['signature'] = v.split(',')
         elif o == '--asm-types': opts['asm'] = v
+        elif o == '--nan': opts['nan'] = v           # the decompile with the NaN terms kept (NanDecomp.java / RenderDecomp.java)
+        elif o == '--nanbase': opts['nanbase'] = v   # the unpatched decompile the input was made from (reference patches)
+        elif o == '--nanclass': opts['nanclass'] = v   # N=C,...: class of operator N that the decompile does not give (patch-added)
         elif o == '--ghidra-types': opts['gtypes'] = v   # decomp/globaltypes.tsv (GlobalTypes.java): the decompiler's type per global per function
         elif o == '--trace': opts['trace'] = v == '1'
         elif o == '--gen':   # comma-separated addresses of functions that are generated too: call entries from their signatures

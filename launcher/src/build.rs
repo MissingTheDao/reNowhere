@@ -109,7 +109,12 @@ pub fn run_build(paths: &Paths, delete_cache: bool, p: Shared, child: Arc<Mutex<
         cmd.arg(tree.join("tools").join("build_game.py")).arg("--exe").arg(&exe)
             .arg("--cache").arg(cache_dir(paths)).arg("--out").arg(game_dir(paths));
         if delete_cache { cmd.arg("--delete-cache"); }
-        let mut c = cmd.current_dir(&tree).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+        // the driver's own stderr (a Python start-up error before it can print ERROR) goes to the build logs
+        let logs = cache_dir(paths).join("logs");
+        let _ = std::fs::create_dir_all(&logs);
+        let err_log = std::fs::File::create(logs.join("driver-stderr.log")).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
+        cmd.env("PYTHONUTF8", "1");
+        let mut c = cmd.current_dir(&tree).stdout(Stdio::piped()).stderr(err_log).spawn()
             .map_err(|e| format!("The build did not start ({}: {e}).", py.display()))?;
         let out = c.stdout.take().ok_or("no build output")?;
         if let Ok(mut g) = child.lock() { *g = Some(c); }

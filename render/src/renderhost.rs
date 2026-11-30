@@ -672,12 +672,12 @@ impl RenderHost {
             let (mut dumped, mut poked) = (dumped, poked);
             if w != lw && game != 0 {
                 let nth = SEEN.with(|s| { let mut s = s.borrow_mut(); let e = s.entry(w).or_insert(0); *e += 1; *e });
-                let at = |k: &str| std::env::var(k).ok().and_then(|v| {
+                let at = |v: Result<&str, ()>| v.ok().and_then(|v| {
                     let mut it = v.splitn(3, ':'); let f = it.next()?.to_string(); let l = u32::from_str_radix(it.next()?, 16).ok()?;
                     let n = it.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(1);
                     Some((f, if n == nth { l } else { u32::MAX }))
                 });
-                if let Some((f, l)) = at("VARDUMP") { if !dumped && l == w {
+                if let Some((f, l)) = at(sim::env_var!("VARDUMP")) { if !dumped && l == w {
                     let mut out = Vec::new();
                     for (kind, a, n) in [(0u32, 0x4b2260u32, 0x100u32), (1, 0x10000, 0x200)] {
                         let base = if kind == 1 { game } else { 0 };
@@ -686,7 +686,7 @@ impl RenderHost {
                     }
                     let _ = std::fs::write(&f, out); eprintln!("[vardump] level {w:#x} -> {f}"); dumped = true;
                 } }
-                if let Some((f, l)) = at("POKEFILE") { if !poked && l == w { if let Ok(d) = std::fs::read(&f) {
+                if let Some((f, l)) = at(sim::env_var!("POKEFILE")) { if !poked && l == w { if let Ok(d) = std::fs::read(&f) {
                     let mut i = 0;
                     while i + 12 <= d.len() {
                         let kind = u32::from_le_bytes(d[i..i + 4].try_into().unwrap()); let a = u32::from_le_bytes(d[i + 4..i + 8].try_into().unwrap()); let n = u32::from_le_bytes(d[i + 8..i + 12].try_into().unwrap()) as usize;

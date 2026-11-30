@@ -248,7 +248,7 @@ impl LoadIo {
             let mut a = addr;
             while a < addr + size { mem.set_u32(a, 0); a += 4; }
             self.heap_blocks.insert(addr, size);
-            if size >= 0x10000 && crate::sim_env("HEAPLOG") { eprintln!("[heap] alloc {addr:#x} size {size:#x} (reused)"); }
+            if size >= 0x10000 && sim::env_var!("HEAPLOG").is_ok() { eprintln!("[heap] alloc {addr:#x} size {size:#x} (reused)"); }
             return addr;
         }
         if self.heap_next + size > self.heap_base + self.heap_size {
@@ -258,7 +258,7 @@ impl LoadIo {
         let addr = self.heap_next;
         self.heap_next += size;
         self.heap_blocks.insert(addr, size);
-        if size >= 0x10000 && crate::sim_env("HEAPLOG") { eprintln!("[heap] alloc {addr:#x} size {size:#x}"); }
+        if size >= 0x10000 && sim::env_var!("HEAPLOG").is_ok() { eprintln!("[heap] alloc {addr:#x} size {size:#x}"); }
         addr
     }
 
@@ -269,7 +269,7 @@ impl LoadIo {
     /// free (0x44fd70): unknown or null pointers are ignored; neighbours are merged; a block at the top returns to the bump area
     pub fn heap_free(&mut self, _mem: &mut Mem, p: u32) {
         let Some(size) = (if p == 0 { None } else { self.heap_blocks.remove(&p) }) else { return };
-        if size >= 0x10000 && crate::sim_env("HEAPLOG") { eprintln!("[heap] free {p:#x} size {size:#x}"); }
+        if size >= 0x10000 && sim::env_var!("HEAPLOG").is_ok() { eprintln!("[heap] free {p:#x} size {size:#x}"); }
         let (mut a, mut s) = (p, size);
         if let Some((&pa, &ps)) = self.heap_free_list.range(..a).next_back() {
             if pa + ps == a { self.heap_free_list.remove(&pa); a = pa; s += ps; }
@@ -586,7 +586,7 @@ impl LoadIo {
         }
 
         // HEAPLOG (debug aid, 2026-11-30 freeze): where each read lands
-        if crate::sim_env("HEAPLOG") { eprintln!("[loadio] read fd {f} {total:#x} bytes -> {buf:#x}"); }
+        if sim::env_var!("HEAPLOG").is_ok() { eprintln!("[loadio] read fd {f} {total:#x} bytes -> {buf:#x}"); }
         let mut total_read = 0u64;
         let mut addr = buf;
         while total_read < total {

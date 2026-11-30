@@ -36,8 +36,13 @@ pub fn detect_set() -> u8 {
     let product = unsafe { sdl3_sys::gamepad::SDL_GetGamepadProductForID(first_id) };
     let typ = unsafe { sdl3_sys::gamepad::SDL_GetGamepadTypeForID(first_id).0 };
     
+    // Steam Input shows every pad it handles as a virtual pad with Valve's vendor id and product 0x11ff: its type says
+    // what the pad is, and on a Steam Deck (Steam sets SteamDeck=1) it is the Deck's own controls (review 2026-11-30 C2)
+    let deck = std::env::var("SteamDeck").as_deref() == Ok("1");
     match (vendor, product, typ) {
         (0x28de, 0x1205, _) => 5,
+        (0x28de, 0x11ff, _) if deck => 5,
+        (0x28de, 0x11ff, _) => match typ { 2 | 3 => 0, 4..=6 => 1, 7..=10 => 2, 11 => 3, 12 => 4, _ => 0 },
         (0x28de, _, _) => 4,
         (_, _, 2 | 3) => 0,
         (_, _, 4..=6) => 1,

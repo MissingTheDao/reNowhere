@@ -29,6 +29,8 @@ pub const DIAG: &[&str] = &[
     "SHOTSTEPS", "SLOTDBG", "SLOTLOG", "SNAPSUM", "SPEECHTRACE", "SPINLOG", "SPLASHFILL", "SPLASHLOG", "STATUSLOG",
     "STEPLOG", "STEPSTAT", "SWAPLOG", "TAINTDBG", "TEXCOUNT", "TEXTLOG", "TEXWHO", "TITLELAT", "TITLELOG",
     "TRANSDBG", "VOICELOG", "VPAD", "VPADSEQ", "VPADSTART", "VTXLOG", "VTXWHO",
+    // review 2026-11-30 (D1): dumps, pokes and comparison aids that were read past the gate
+    "HAZEDIR", "HAZEMIP", "HEAPLOG", "POKEFILE", "PS1NEAREST", "PS1SCALE", "PS1SNAP", "TAGSAT", "VARDUMP", "WORLDV",
 ];
 /// `n` is a diagnostic switch (const: the check folds away in a release build)
 pub const fn is_diag(n: &str) -> bool {

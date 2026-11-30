@@ -43,7 +43,8 @@ def main():
 
     # Step 2: Fresh layout
     print('decompile: 2/9 fresh work dir', flush=True)
-    for d in [f'{work_dir}/dec2', f'{work_dir}/dec3', f'{work_dir}/dec5', f'{work_dir}/proj']:
+    for d in [f'{work_dir}/dec2', f'{work_dir}/dec3', f'{work_dir}/dec5', f'{work_dir}/dec2n', f'{work_dir}/dec3n',
+              f'{work_dir}/dec5n', f'{work_dir}/proj']:
         if os.path.exists(d):
             shutil.rmtree(d)
     os.makedirs(f'{work_dir}/proj', exist_ok=True)
@@ -90,7 +91,8 @@ def main():
         os.path.abspath('tools/ghidra/dec3_commit.txt'),
         os.path.abspath('tools/ghidra/render_sigs.txt'),
         os.path.abspath('tools/ghidra/com_fns.txt'),
-        os.path.abspath(f'{work_dir}/globaltypes_render.tsv')
+        os.path.abspath(f'{work_dir}/globaltypes_render.tsv'),
+        os.path.abspath(f'{work_dir}/dec3n')
     ]
     log_path = f'{work_dir}/ghidra_4.log'
     run_with_log(cmd, log_path)
@@ -115,10 +117,19 @@ def main():
         os.path.abspath(f'{work_dir}/dec5'),
         os.path.abspath('tools/ghidra/loader_commit.txt'),
         os.path.abspath('tools/ghidra/loader_sigs.txt'),
-        os.path.abspath('tools/ghidra/com_fns.txt')
+        os.path.abspath('tools/ghidra/com_fns.txt'),
+        os.path.abspath(f'{work_dir}/globaltypes_loader.tsv'),
+        os.path.abspath(f'{work_dir}/dec5n')
     ]
     log_path = f'{work_dir}/ghidra_5.log'
     run_with_log(cmd, log_path)
+
+    # Step 5b: the functions with x87 compares again with the NaN terms kept (c2rs reads their NaN results there)
+    print('decompile: 5/9 NaN compares', flush=True)
+    cmd = [headless, f'{work_dir}/proj', 'game', '-process', 'bugs.exe', '-readOnly', '-noanalysis',
+           '-scriptPath', os.path.abspath('tools/ghidra'), '-postScript', 'NanDecomp.java',
+           os.path.abspath('tools/ghidra/nan_fns.txt'), os.path.abspath(f'{work_dir}/dec2n')]
+    run_with_log(cmd, f'{work_dir}/ghidra_5b.log')
 
     # Step 6: Newlines
     print('decompile: 6/9 LF newlines', flush=True)
@@ -135,6 +146,8 @@ def main():
     replace_newlines(f'{work_dir}/dec2')
     replace_newlines(f'{work_dir}/dec3')
     replace_newlines(f'{work_dir}/dec5')
+    for d in ('dec2n', 'dec3n', 'dec5n'):
+        replace_newlines(f'{work_dir}/{d}')
 
     # Step 7: Type tables
     print('decompile: 7/9 type tables', flush=True)

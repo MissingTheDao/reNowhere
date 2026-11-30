@@ -287,12 +287,12 @@ impl GlHost {
             let game = mem.u32(0x52fd00);
             let cut = game != 0 && mem.u8(game + 0x10076) != 0 || !crate::menuhost::IN_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
             // PS1NEAREST / PS1SCALE / PS1SNAP = 0 (diagnostics, 2026-11-25): one part of the preset off
-            let off = |k: &str| std::env::var(k).as_deref() == Ok("0");
-            if off("PS1NEAREST") { self.state.nearest = false; } else { self.set_nearest(false); }
+            let off = |v: Result<&str, ()>| v == Ok("0");
+            if off(sim::env_var!("PS1NEAREST")) { self.state.nearest = false; } else { self.set_nearest(false); }
             // the 2x modulation only in BBLIT's steps: the game's own frames (loading pictures) keep their colours (2026-11-27)
-            self.set_color_scale(if cut || off("PS1SCALE") || !self.ours { 1.0 } else { 2.0 });
+            self.set_color_scale(if cut || off(sim::env_var!("PS1SCALE")) || !self.ours { 1.0 } else { 2.0 });
             // integer vertex positions on the game's screen (the PS1's vertex snapping)
-            let snap = !off("PS1SNAP");
+            let snap = !off(sim::env_var!("PS1SNAP"));
             self.state.snap = snap;
         }
         *self.counts.entry(name.clone()).or_insert(0) += 1;

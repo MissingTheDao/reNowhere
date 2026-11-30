@@ -1,4 +1,4 @@
-// args: <glslots.tsv> <gl_protos.txt> <function list> <outdir> [<callees to commit> [<sigs> [<COM fns> [<types.tsv>]]]] : the module-4 re-decompile (hand-written, 2026-11-23).
+// args: <glslots.tsv> <gl_protos.txt> <function list> <outdir> [<callees to commit> [<sigs> [<COM fns> [<types.tsv> [<nan outdir>]]]]] : the module-4 re-decompile (hand-written, 2026-11-23).
 // 1. every GL slot of the exe's entry-point table gets a pointer-to-function type with the GL 1.1 prototype (__stdcall),
 //    so calls through the slots keep all their arguments (the default decompile drops the ones it cannot see used);
 // 2. _chkstk 0x450e20 gets the alloca_probe call fixup (0x4124b0's 0x232e0-byte frame);
@@ -83,6 +83,12 @@ public class RenderDecomp extends GhidraScript {
     // optional <types.tsv>: the decompiler's type of every global each listed function uses, in this script's state
     // (the GL slot types and forced signatures applied), as GlobalTypes.java writes it (option C, 2026-11-30)
     PrintWriter types = a.length > 7 ? new PrintWriter(new FileWriter(a[7])) : null;
+    // optional <nan outdir>: each listed function decompiled again with the NaN terms kept, in this script's state
+    // (tools/c2rs.py reads them for the x87 compare rule, review 2026-11-30 D2)
+    DecompInterface dn = null;
+    if (a.length > 8) { new File(a[8]).mkdirs(); DecompileOptions on = new DecompileOptions();   // as d (no program options), NaN terms kept
+     
+      on.setNanIgnore(DecompileOptions.NanIgnoreEnum.None); dn = new DecompInterface(); dn.setOptions(on); dn.openProgram(currentProgram); }
     for (String l : Files.readAllLines(Paths.get(a[2]))) { l = l.trim(); if (l.isEmpty()) continue;
       // a listed address Ghidra has no function for (2026-11-24: the loader callback 0x425d30, only referenced as data)
       Function fl = getFunctionAt(toAddr(Long.parseLong(l, 16)));
@@ -91,7 +97,11 @@ public class RenderDecomp extends GhidraScript {
       DecompileResults r = d.decompileFunction(fl, 300, monitor);
       try (PrintWriter w = new PrintWriter(new FileWriter(new File(a[3], l + ".c")))) {
         w.println(r.decompileCompleted() ? r.getDecompiledFunction().getC() : "// failed: " + r.getErrorMessage()); }
-      if (types != null && r.getHighFunction() != null) globalTypes(types, l, r.getHighFunction()); }
+      if (types != null && r.getHighFunction() != null) globalTypes(types, l, r.getHighFunction());
+      if (dn != null) { DecompileResults rn = dn.decompileFunction(fl, 300, monitor);
+        try (PrintWriter w = new PrintWriter(new FileWriter(new File(a[8], l + ".c")))) {
+          w.println(rn.decompileCompleted() ? rn.getDecompiledFunction().getC() : "// failed: " + rn.getErrorMessage()); } } }
+    if (dn != null) dn.dispose();
     if (types != null) types.close();
     println("RenderDecomp done");
   }

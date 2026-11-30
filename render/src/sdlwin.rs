@@ -458,6 +458,8 @@ pub fn turn_scale() -> Option<i32> { if sim::env_var!("PADPLAY").is_ok() { retur
 /// the connected pad's glyph family (1 PlayStation, 2 Xbox, 3 Nintendo; 0 none seen): Auto before the first press
 pub static PAD_FAMILY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static PAD_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// the pad went away: the next pad's icon set is looked up at its first poll
+static PAD_REDETECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn pad_present() -> bool { PAD_OPEN.load(std::sync::atomic::Ordering::Relaxed) }
 pub fn open_pads() { if let Ok(p) = retro_sdl::gamepad::Pads::open(None) { PAD_OPEN.store(p.name().is_some(), std::sync::atomic::Ordering::Relaxed); if p.name().is_some() { PAD_FAMILY.store(match p.family() { retro_sdl::gamepad::Family::PlayStation => 1, retro_sdl::gamepad::Family::Nintendo | retro_sdl::gamepad::Family::GameCube => 3, _ => 2 }, std::sync::atomic::Ordering::Relaxed); } eprintln!("[pad] open: {:?}", p.name()); PADS.with(|c| *c.borrow_mut() = Some(p)); } }
 /// the pressed buttons as packet bits (set = pressed; the packet itself is active low): (byte 2, byte 3)
@@ -499,11 +501,16 @@ pub fn cam_take() -> i32 { CAM_STEP.with(|c| c.replace(0)) }
 pub fn virt_buttons() -> ([bool; 11], u8) { (VIRT.with(|v| v.get()), STICK_TURN.with(|c| c.get())) }
 pub fn pad_bits() -> (u8, u8) {
     use retro_sdl::gamepad::*;
-    let Some(s) = PADS.with(|c| c.borrow_mut().as_mut().and_then(|p| p.poll())) else { LSTICK.with(|c| c.set((0, 0))); STICK_DIRS.with(|c| c.set(0)); TURN_SCALE.with(|c| c.set(None)); CAM_STEP.with(|c| c.set(0)); PAD_EAST_EDGE.with(|c| c.set(false)); VIRT.with(|v| v.set([false; 11])); STICK_TURN.with(|c| c.set(0)); return (0, 0) };   // no pad: nothing carried over (audit B7)
+    let Some(s) = PADS.with(|c| c.borrow_mut().as_mut().and_then(|p| p.poll())) else { LSTICK.with(|c| c.set((0, 0))); STICK_DIRS.with(|c| c.set(0)); TURN_SCALE.with(|c| c.set(None)); CAM_STEP.with(|c| c.set(0)); PAD_EAST_EDGE.with(|c| c.set(false)); VIRT.with(|v| v.set([false; 11])); STICK_TURN.with(|c| c.set(0));
+        // unplugged (review 2026-11-30 C3): no pad icons for a keyboard player, no press latched across the gap, and the
+        // next pad's icon set looked up at its first poll
+        PAD_OPEN.store(false, std::sync::atomic::Ordering::Relaxed); PAD_REDETECT.store(true, std::sync::atomic::Ordering::Relaxed);
+        PAD_START.with(|p| p.set(false)); PAD_BACK.with(|p| p.set(false)); PAD_EAST.with(|p| p.set(false));
+        return (0, 0) };   // no pad: nothing carried over (audit B7)
     PAD_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);   // connected (also after a later hotplug)
     // the pad's glyph set (crate::padglyph), looked up again every 256 polls (hotplug)
     { thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
-      if N.with(|n| { let v = n.get(); n.set(v.wrapping_add(1)); v % 256 == 0 }) { crate::padglyph::PAD_SET.store(crate::padglyph::detect_set(), std::sync::atomic::Ordering::Relaxed); } }
+      if N.with(|n| { let v = n.get(); n.set(v.wrapping_add(1)); v % 256 == 0 }) | PAD_REDETECT.swap(false, std::sync::atomic::Ordering::Relaxed) { crate::padglyph::PAD_SET.store(crate::padglyph::detect_set(), std::sync::atomic::Ordering::Relaxed); } }
     { let fam = PADS.with(|c| c.borrow().as_ref().map(|p| p.family())).unwrap_or(retro_sdl::gamepad::Family::Xbox);
       PAD_FAMILY.store(match fam { retro_sdl::gamepad::Family::PlayStation => 1, retro_sdl::gamepad::Family::Nintendo | retro_sdl::gamepad::Family::GameCube => 3, _ => 2 }, std::sync::atomic::Ordering::Relaxed); }
     // the pad's family becomes the glyph style once it is used (any button or a stick past the deadzone)

@@ -364,7 +364,7 @@ impl BbDraw {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 300 {
                 if let Ok(full) = rw::readback::read_texture_rect(gpu, tex, [0, 0, tw, th]) {
-                    let _ = std::fs::write(std::path::Path::new(&std::env::var("HAZEDIR").unwrap_or_else(|_| ".".into())).join("ours_sky.raw"), &full.rgba);
+                    let _ = std::fs::write(std::path::Path::new(&sim::env_var!("HAZEDIR").unwrap_or(".")).join("ours_sky.raw"), &full.rgba);
                     eprintln!("[hazemip] sky dump {tw} x {th}");
                 }
             }

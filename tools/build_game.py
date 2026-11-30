@@ -41,6 +41,21 @@ def sha_file(p):
     return h.hexdigest()
 
 
+def source_key():
+    """the port's own sources (everything cargo compiles that is not generated): an update that changes only them must
+    rebuild (review 2026-11-30 B1). The generated sources are covered by the gen key."""
+    gen = {l.split(None, 1)[1].strip() for l in open(os.path.join(PORT4, 'tools', 'ghidra', 'gen.sha256')) if l.strip()}
+    rows = []
+    for root, dirs, files in os.walk(PORT4):
+        dirs[:] = sorted(d for d in dirs if d not in ('target', '.git', 'gen'))
+        for f in sorted(files):
+            if f.endswith(('.rs', '.toml', '.rgba', '.png', '.ttf', '.tsv', '.txt')) or f == 'Cargo.lock':
+                rel = os.path.relpath(os.path.join(root, f), PORT4).replace(os.sep, '/')
+                if rel not in gen:
+                    rows.append((rel, sha_file(os.path.join(root, f))))
+    return key_of('sources', rows)
+
+
 def key_of(*parts):
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
@@ -118,6 +133,9 @@ class Build:
             say('STAGE', name, 'skip')
             return
         say('STAGE', name, 'start')
+        if name in self.state:   # a stage that reruns is not done until it finishes (review B2: a killed run is redone)
+            del self.state[name]
+            self.save()
         open(os.path.join(self.logs, name + '.log'), 'w').close()
         t0 = time.time()
         fn()
@@ -186,7 +204,14 @@ class Build:
                             os.chmod(os.path.join(dest, m.filename), mode)
             elif t['unpack'] == 'tar.gz':
                 with tarfile.open(src) as tf:
-                    tf.extractall(dest, filter='data')
+                    try:
+                        tf.extractall(dest, filter='data')
+                    except TypeError:   # Python without extraction filters (before 3.12 / 3.11.4 / 3.10.12 / 3.9.17)
+                        for m in tf.getmembers():
+                            if os.path.isabs(m.name) or '..' in m.name.replace('\\', '/').split('/') or m.issym() and \
+                                    (os.path.isabs(m.linkname) or '..' in m.linkname.split('/')) or m.islnk() or m.isdev():
+                                raise Fail('%s: unsafe entry in the archive: %s' % (name, m.name))
+                        tf.extractall(dest)
             else:
                 shutil.copy(src, dest)
                 os.chmod(os.path.join(dest, os.path.basename(src)), 0o755)
@@ -260,18 +285,25 @@ class Build:
         if on('rust'): self.staged('rust', k_rust, self.rustup)
         gh = os.path.join(PORT4, 'tools', 'ghidra')
         scripts = sorted((f, sha_file(os.path.join(gh, f))) for f in os.listdir(gh) if f.endswith(('.java', '.txt', '.tsv')))
-        k_dec = key_of('decompile', self.exe_sha, k_tools, scripts)
-        if on('decompile'): self.staged('decompile', k_dec, self.decompile, lambda: os.path.isdir(os.path.join(self.decomp(), 'dec2')))
+        k_dec = key_of('decompile', self.exe_sha, k_tools, scripts, sha_file(os.path.join(PORT4, 'tools', 'decompile_game.py')))
+        if on('decompile'): self.staged('decompile', k_dec, self.decompile, lambda: all(os.path.isdir(os.path.join(self.decomp(), d)) for d in ('dec2', 'dec2n')))
         k_gen = key_of('gen', k_dec, sha_file(os.path.join(gh, 'gen.sha256')))
         if on('gen'): self.staged('gen', k_gen, self.gen, lambda: os.path.isfile(os.path.join(PORT4, 'render', 'src', 'gen_render.rs')))
-        k_cargo = key_of('cargo', k_gen, k_rust, sha_file(os.path.join(PORT4, 'Cargo.lock')), ' '.join(cargo_flags()))
-        if on('cargo'): self.staged('cargo', k_cargo, self.cargo)
+        k_cargo = key_of('cargo', k_gen, k_rust, sha_file(os.path.join(PORT4, 'Cargo.lock')), ' '.join(cargo_flags()), source_key())
+        rplay = os.path.join(self.target_dir(), 'release', 'examples', 'rplay' + EXT)
+        if on('cargo'): self.staged('cargo', k_cargo, self.cargo, lambda: os.path.isfile(rplay))
         if on('install'): self.staged('install', None, self.install)
         self.staged('cleanup', None, self.cleanup)
         say('BUILD', self.build_id)
 
 
 def main():
+    # the launcher reads this output as UTF-8 (review B5: a piped Windows stdout is the ANSI code page)
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(encoding='utf-8', errors='replace')
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--exe', required=True)
     ap.add_argument('--cache', required=True)
@@ -284,6 +316,17 @@ def main():
         Build(a).main()
     except Fail as e:
         say('ERROR', e)
+        sys.exit(1)
+    except Exception as e:   # anything else: the launcher shows the ERROR line; the traceback goes to the log folder (review B3)
+        import traceback
+        log = os.path.join(a.cache, 'logs', 'driver-error.log')
+        try:
+            os.makedirs(os.path.dirname(log), exist_ok=True)
+            with open(log, 'w', encoding='utf-8') as f:
+                traceback.print_exc(file=f)
+        except OSError:
+            log = '(could not be written)'
+        say('ERROR', '%s: %s (details: %s)' % (type(e).__name__, e, log))
         sys.exit(1)
 
 
