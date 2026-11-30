@@ -221,6 +221,9 @@ mod tests {
         let id = crate::sha256::file_hex(&tree.join("tree.sha256")).unwrap();
         fs::write(game.join("source-id.txt"), format!("{id}\n")).unwrap();
         assert!(same_source(&game), "the same source is not rebuilt");
+        // on a small stack (the Windows main thread has 1 MB; a 1 MiB stack buffer overflowed it, N150 0.2.1 test)
+        let g2 = game.clone();
+        assert!(std::thread::Builder::new().stack_size(512 * 1024).spawn(move || same_source(&g2)).unwrap().join().unwrap());
         fs::write(tree.join("tree.sha256"), "abd  x\n").unwrap();
         assert!(!same_source(&game), "an update is rebuilt");
         fs::remove_file(tree.join("tree.sha256")).unwrap();

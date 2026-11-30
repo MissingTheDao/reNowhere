@@ -139,7 +139,7 @@ const K: [u32; 64] = [
 pub fn file_hex(path: &Path) -> IoResult<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 1024 * 1024];   // on the heap: the main thread's stack is 1 MB on Windows (N150 0.2.1 test)
     loop {
         let n = file.read(&mut buffer)?;
         if n == 0 {
