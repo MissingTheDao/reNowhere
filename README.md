@@ -34,6 +34,16 @@ Nothing from the game is downloaded, and nothing from the game is in this reposi
 ## What you need in your rabbit hole
 
 - **Bugs Bunny: Lost in Time, PC CD (1999, English / French / Spanish edition)**, or a disc image of it.
+  The tested disc is the US release, version 1.6, serial 47031-301BUG, verified against
+  [Redump entry 41857](http://redump.org/disc/41857/):
+  - as a raw track (`.bin`, 2352-byte sectors, 618,639,504 bytes): MD5 `647df8452f2850a6fc5f70221086cf27`,
+    SHA-1 `d49c02d8e7ddce02975d7300ca6c70a2e80d5752` (the Redump track checksums; the launcher of release 0.2.1
+    reads only the `.iso` form, `.bin`/`.cue` comes with the next release);
+  - as an `.iso` (2048-byte sectors, volume label `BBLIT`, 538,679,296 bytes): MD5 `0e27fd965a462e68a91570865105a85a`,
+    SHA-256 `063843cd1c67347cc7dc5aba04b0c66167cc81d5fe78d836bb2308a17d47ae78`.
+
+  The launcher checks the game's files, not the image as a whole. The file that has to match exactly is
+  `Datas\bin\bugs.exe`, SHA-256 `6e15f92076614e3ee218c34c5dee566bf273e5bfee77d831cfbf78aa2d29e235`.
 - **Linux** (x86-64) with Python 3, or **Windows 10/11** (x64).
 - For the first build: about **1 GB** of downloads and about **4 GB** of disk space for the build cache. The cache
   can be deleted afterwards.
