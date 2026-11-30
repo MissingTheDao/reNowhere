@@ -38,7 +38,16 @@ pub fn source_tree() -> Option<PathBuf> {
 /// a completed build is installed
 pub fn built_ok(paths: &Paths) -> bool {
     let d = game_dir(paths);
-    d.join("build-id.txt").is_file() && d.join(format!("renowhere-game{EXT}")).is_file()
+    d.join("build-id.txt").is_file() && d.join(format!("renowhere-game{EXT}")).is_file() && same_source(&d)
+}
+
+/// the installed game was built from this launcher's source: the package's tree.sha256 hash equals the one the build
+/// recorded (source-id.txt); an update (or a game from 0.2.0, which recorded none) is built again. A developer tree
+/// without tree.sha256 counts as the same.
+fn same_source(game: &Path) -> bool {
+    let Some(tree) = source_tree().map(|t| t.join("tree.sha256")).filter(|t| t.is_file()) else { return true };
+    let Ok(want) = crate::sha256::file_hex(&tree) else { return true };
+    fs::read_to_string(game.join("source-id.txt")).map(|s| s.trim() == want).unwrap_or(false)
 }
 
 /// (url, sha256) of a tool in tools/build_tools.json (plain text search, no JSON crate)
@@ -195,4 +204,28 @@ fn copy_recursive(source: &Path, dest: &Path) -> Result<(), String> {
         else if kind.is_file() { fs::copy(&from, &to).map_err(|e| format!("Copying the source failed ({}: {e})", from.display()))?; }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_source_follows_the_tree_manifest() {
+        let base = env::temp_dir().join(format!("rn-same-source-{}", std::process::id()));
+        let (tree, game) = (base.join("port4"), base.join("game"));
+        fs::create_dir_all(&tree).unwrap(); fs::create_dir_all(&game).unwrap();
+        fs::write(tree.join("tree.sha256"), "abc  x\n").unwrap();
+        env::set_var("RENOWHERE_SRC", &tree);
+        assert!(!same_source(&game), "a game without source-id.txt (0.2.0) is rebuilt");
+        let id = crate::sha256::file_hex(&tree.join("tree.sha256")).unwrap();
+        fs::write(game.join("source-id.txt"), format!("{id}\n")).unwrap();
+        assert!(same_source(&game), "the same source is not rebuilt");
+        fs::write(tree.join("tree.sha256"), "abd  x\n").unwrap();
+        assert!(!same_source(&game), "an update is rebuilt");
+        fs::remove_file(tree.join("tree.sha256")).unwrap();
+        assert!(same_source(&game), "a developer tree without a manifest counts as the same");
+        env::remove_var("RENOWHERE_SRC");
+        let _ = fs::remove_dir_all(&base);
+    }
 }

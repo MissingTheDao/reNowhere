@@ -263,7 +263,10 @@ class Build:
             dst = os.path.join(self.out, name)
             shutil.copy2(src, dst + '.new')
             os.replace(dst + '.new', dst)
-        open(os.path.join(self.out, 'build-id.txt'), 'w').write(self.build_id + '\n')
+        # the source this game was built from (the package's tree manifest): the launcher rebuilds when its source differs
+        tree = os.path.join(PORT4, 'tree.sha256')
+        open(os.path.join(self.out, 'source-id.txt'), 'w').write((sha_file(tree) if os.path.isfile(tree) else '') + '\n')
+        open(os.path.join(self.out, 'build-id.txt'), 'w').write(self.build_id + '\n')   # last: the install is complete
 
     def cleanup(self):
         if self.a.delete_cache:
