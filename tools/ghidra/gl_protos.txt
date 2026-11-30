@@ -1,0 +1,55 @@
+# GL 1.1 / WGL prototypes used by bugs.exe (name return params...), all __stdcall. Types: void uint int float double ptr byte
+glAlphaFunc void uint float
+glBegin void uint
+glBindTexture void uint uint
+glBlendFunc void uint uint
+glClear void uint
+glClearColor void float float float float
+glColor3f void float float float
+glColor4f void float float float float
+glColor3ub void byte byte byte
+glColor4ub void byte byte byte byte
+glDeleteTextures void int ptr
+glDepthFunc void uint
+glDepthMask void byte
+glDepthRange void double double
+glDisable void uint
+glEnable void uint
+glEnd void
+glFinish void
+glFlush void
+glGetError uint
+glGetString ptr uint
+glHint void uint uint
+glLoadIdentity void
+glMatrixMode void uint
+glOrtho void double double double double double double
+glPolygonMode void uint uint
+glShadeModel void uint
+glTexCoord2f void float float
+glTexImage2D void uint int int int int int uint uint ptr
+glTexParameterf void uint uint float
+glTexParameteri void uint uint int
+glTexEnvf void uint uint float
+glTexEnvi void uint uint int
+glVertex2f void float float
+glVertex3f void float float float
+glVertex3fv void ptr
+glViewport void int int int int
+glScissor void int int int int
+glCullFace void uint
+glFrontFace void uint
+glPixelStorei void uint int
+glPushMatrix void
+glPopMatrix void
+glTranslatef void float float float
+glRotatef void float float float float
+glScalef void float float float
+glLineWidth void float
+glPointSize void float
+wglChoosePixelFormat int ptr ptr
+wglSetPixelFormat int ptr int ptr
+wglCreateContext ptr ptr
+wglMakeCurrent int ptr ptr
+wglDeleteContext int ptr
+wglSwapBuffers int ptr

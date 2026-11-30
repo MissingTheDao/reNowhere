@@ -1,0 +1,6 @@
+# functions whose global types are taken (in addition) in RenderDecomp's state, with the GL slot types applied
+004124b0
+00420960
+00420d10
+00422a40
+00423490

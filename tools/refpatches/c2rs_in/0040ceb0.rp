@@ -1,0 +1,8 @@
+refpatch 1
+src 6d066c11f8a9f0f680cdf5f639392f89fde8a1feb4e365f297ef6b9af1c16997
+out 75a9eb3460ffcf597d52a40614bba1c8785ea449e526d83adede4ff7e7af2fc8
+lines 137
+:
+=2-84
+: @85.0.10 "X87_SQRT_TRUNC" @83.22.28 " *" @50.1.8 "+" @91.5.11 @83.33.43 " *" @91.5.11 @83.33.43 ");"
+=86-137

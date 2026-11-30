@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["formats", "audio", "sim", "render", "launcher", "texdump", "upscale"]
+exclude = ["loader"]   # local-only crate (examples and tests), built on its own
+
+# the shared crates are pinned to their public releases (render/Cargo.toml; 2026-11-30)

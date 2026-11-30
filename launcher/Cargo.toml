@@ -1,0 +1,13 @@
+[package]
+name = "launcher"
+version = "0.1.0"
+edition = "2021"
+description = "reNowhere launcher: first-run setup from the user's own disc image, then starts the game"
+
+[[bin]]
+name = "renowhere"
+path = "src/main.rs"
+
+[dependencies]
+sdl3-sys = "0.7"   # window, 2D renderer, file dialog, gamepad (already a dependency of render)
+fontdue = "0.9"    # text (already a dependency of render; the menu font asset of render)

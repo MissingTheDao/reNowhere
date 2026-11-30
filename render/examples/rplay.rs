@@ -1,0 +1,887 @@
+//! rplay: real-time native player (step4/REALTIME_HOST.md). Drafted by the local model from
+//! tools/ai_specs/rplay_rs.md.
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::rc::Rc;
+use sim::gatehost::*;
+use sim::Sim;
+use render::{glhost::GlHost, renderhost::RenderHost};
+
+fn main() {
+    // PLAN 7d: port.cfg in the save folder fills the option variables not set in the environment (first, before threads)
+    let _settings = render::settings::apply_boot();
+    render::menuhost::LAYOUT.store(_settings.button_layout & 3, std::sync::atomic::Ordering::Relaxed);   // the button layout (port.cfg)
+    render::glhost::PS1.store(sim::env_var!("PRESET").as_deref() == Ok("ps1"), std::sync::atomic::Ordering::Relaxed);   // PLAN 7c
+    render::menudraw::ENHANCE.store(sim::env_var!("ENHANCE").as_deref() != Ok("0"), std::sync::atomic::Ordering::Relaxed);   // texture replacements (ENHANCE=0: originals)
+    let a: Vec<String> = std::env::args().collect();
+    // review fix (Claude): the documented defaults
+    // argv: [<recording.rnsc>] [<command line>]. With a recording the machine profile is its step-0 record (tests,
+    // replays: byte-identical boots); without one it is built from this machine (release; advisor 2026-11-27)
+    let rec_path = a.get(1).filter(|p| p.ends_with(".rnsc")).cloned();
+    let cmdline = a.get(if rec_path.is_some() { 2 } else { 1 }).cloned().unwrap_or("bugs.exe /B04 /OPENGL /no_skip".into());
+    let pad = vec![];
+    let rec_prof = rec_path.map(|p| {
+        let mut f = std::io::BufReader::with_capacity(1 << 22, std::fs::File::open(&p).expect("recording"));
+        let mut hdr = [0u8; 12]; f.read_exact(&mut hdr).unwrap();
+        let rec = loop { let r = next_point0(&mut f).expect("step not in the recording"); if r.step == 0 { break r; } };
+        // the C runtime's rand state 0x4ae610 at step 0 (replays seed from it)
+        let seed = rec.regs.iter().find(|(b, d)| *b <= 0x4ae610 && 0x4ae614 <= *b + d.len() as u32).map(|(b, d)| u32::from_le_bytes(d[(0x4ae610 - b) as usize..(0x4ae614 - b) as usize].try_into().unwrap()));
+        (render::profile::Profile::of_rec(&rec), seed)
+    });
+    let (rec_prof, rec_seed) = match rec_prof { Some((p, s)) => (Some(p), s), None => (None, None) };
+    let first_step = rec_prof.as_ref().map_or(0, |p| p.step);
+    let exe = exe_data();
+    let mut mem = sim::mem::Mem::default();
+    for (base, bytes) in exe.iter() {
+        mem.add(*base, bytes.clone());
+    }
+    sim::mem::DEMAND_ZERO.with(|d| d.set(true));
+    let hs = Rc::new(RefCell::new(HostStep { step: first_step as usize, ticks: 0, music: None, load: None, voices: None }));
+    let w: i32 = sim::env_var!("WIN_W").ok().and_then(|v| v.parse().ok()).unwrap_or(1280);
+    let h: i32 = sim::env_var!("WIN_H").ok().and_then(|v| v.parse().ok()).unwrap_or(720);
+    let (win, handles) = unsafe { render::sdlwin::SdlWin::open(c"Bugs Bunny: Lost in Time (reNowhere)", w as u32, h as u32) }.expect("window");
+    render::sdlwin::install(win);
+    render::renderhost::start_watchdog();   // BBLIT probe.c WATCH (plan item 2)
+    render::bigcores::pin("game thread");   // BBLIT big_cores (plan item 16)
+    render::glhost::BBGPU.store(sim::env_var!("BBGPU").as_deref() != Ok("0"), std::sync::atomic::Ordering::Relaxed);   // BBLIT's GPU path, the default (advisor 2026-11-26); BBGPU=0 = the old path until it is deleted; set before the boot so the snapshot recorder shadows the init's GL state
+    // the clock log starts with the window (root cause of the replay drift, 2026-11-26: it started after the boot, so the
+    // boot's clock reads (DirectSound cursor, the pacer's first deadline) came from the live clock and every replay began
+    // from a slightly different state)
+    if sim::env_var!("PADREC").is_ok() { render::sdlwin::clock_record(); }
+    if let Ok(p) = sim::env_var!("PADPLAY") { if let Ok(c) = std::fs::read(format!("{p}.clk")) { eprintln!("clock log {p}.clk: {} bytes", c.len()); render::sdlwin::clock_play(c); } }
+    // port.cfg fullscreen (PLAN 7d resolution switch): the saved resolution as the display mode
+    if sim::env_var!("FULLSCREEN").as_deref() == Ok("1") { render::sdlwin::with(|win| win.set_resolution(w as u32, h as u32, true)); }
+    // VPAD=1 (test aid, hand-written 2026-11-24): an in-process virtual SDL gamepad holding the right stick to the right
+    // from second 12 to 20 (the camera turn), opened before the real pads so it is the first gamepad
+    let mut vpad = if sim::env_var!("VPAD").is_ok() || sim::env_var!("VPADSEQ").is_ok() { retro_sdl::gamepad::VirtualPad::attach(retro_sdl::gamepad::Family::Xbox, None).ok() } else { None };
+    render::sdlwin::open_pads();   // module 6: the first SDL3 gamepad (PS1 Configuration 1 layout)
+    let slots = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/c2rs_in/glslots.tsv")).expect("glslots.tsv");
+    // two threads (step4/HIRES_HFR.md stage 3, Advisor 2026-11-24; with HFR=1, THREADS=0 = one thread): this thread runs
+    // the game and sends its GL output and per-step snapshots; the render thread owns the renderer and draws the
+    // in-between frames continuously
+    // default on since 2026-11-24 (user: "smooth"); HFR=0 = the original 30 fps drawing
+    // HFR (threaded in-between frames) is OFF by default since 2026-11-24 (user: single-threaded "much much better"; advisor:
+    // the per-display-frame re-prep decides visibility at blended cameras; to be rebuilt as tick-vertex interpolation): HFR=1 on
+    let hfr = sim::env_var!("HFR").ok().as_deref() == Some("1") && sim::env_var!("WIDE").ok().as_deref() != Some("0");
+    // HFR2=1 (rebuild, 2026-11-24): the game thread draws each step normally with its GL in recorder mode; the render thread
+    // replays the newest step and blends matched vertices from the previous one (step4/HIRES_HFR.md "HFR rebuild")
+    let hfr2 = sim::env_var!("HFR2").as_deref() != Ok("0") && !hfr;   // default on since the user's check 2026-11-24 ("very smooth")
+    let threaded = (hfr || hfr2) && sim::env_var!("THREADS").ok().as_deref() != Some("0");
+    let wide0: Option<(u32, u32, u32)> = match sim::env_var!("WIDE").ok().as_deref() {
+        Some("0") => None,
+        Some(v) => { let n: Vec<u32> = v.split(',').filter_map(|x| x.parse().ok()).collect(); (n.len() == 3).then(|| (n[0], n[1], n[2])) }
+        None => { let ow = ((384.0 * w as f64 / h as f64).round() as u32).max(512); Some((ow, 384, ow)) }
+    };
+    let mut ctl_tx: Option<std::sync::mpsc::Sender<Ctl>> = None;
+    let mut gl_tx: Option<std::sync::mpsc::Sender<render::glhost::GlOut>> = None;
+    let mut render_join = None;
+    let mut gl = if threaded {
+        let (gtx, grx) = std::sync::mpsc::channel::<render::glhost::GlOut>();
+        let (ctx, crx) = std::sync::mpsc::channel::<Ctl>();
+        gl_tx = Some(gtx); ctl_tx = Some(ctx);
+        let h2 = SendHandles(handles);
+        let slots2 = slots.clone();
+        let hz = render::sdlwin::with(|win| win.display_hz()).unwrap_or(0);   // the display's rate (the pacer derives its own)
+        render_join = Some(std::thread::spawn(move || render_thread(h2, w as u32, h as u32, slots2, wide0, grx, crx, hz)));
+        GlHost::new(&slots, None)
+    } else {
+        let mut r = unsafe { retro_gl11::render::GlRenderer::new_window(backend(), handles, w as u32, h as u32, true) }.expect("renderer");
+        apply_aa(&mut r);
+        GlHost::new(&slots, Some(r))
+    };
+    gl.capture = false;
+    gl.sink = gl_tx;
+    let mut host = RenderHost { inner: Host { pad, log: BTreeMap::new(), hs: hs.clone() }, gl, sim: Rc::new(Sim {}),
+        io: render::loadio::LoadIo::new(std::path::PathBuf::from(sim::env_var!("GAMEDIR").unwrap_or("../run/game/bin".into())), 0x3000_0000, 0x0200_0000) };
+    let sim = host.sim.clone();
+    // WIDE=<output w>,<output h>,<virtual w> (step4/WIDESCREEN.md): the drawing pass at a wider view
+    // the demo default (hand-written 2026-11-24): widescreen matched to the window's aspect (height 384, width and virtual
+    // width 384 * aspect: the original maps its 512 x 240 virtual screen onto 512 x 384); WIDE=0: the original 4:3
+    host.io.wide = wide0;
+    host.io.win = Some((w as u32, h as u32));
+    if sim::env_var!("HUDEDGES").is_ok() { host.io.hud_edges = Some(()); }   // widescreen HUD at the edges (option)
+    // speed: the harness hooks of every memory access are not used by the player (MEMHOOKS=1 keeps them)
+    if sim::env_var!("MEMHOOKS").is_err() { sim::mem::MEM_HOOKS.store(false, std::sync::atomic::Ordering::Relaxed); }
+    if hfr2 && threaded { host.gl.rec_mode = true; }
+    host.io.gen_pacer = true;
+    host.io.gen_sound = sim::env_var!("NOSOUND").is_err();
+    host.io.gen_sfx = host.io.gen_sound;   // module 5: the generated sound code (music)
+    host.io.log = sim::env_var!("LOADLOG").is_ok();
+    // FNDUMP=<fn hex>[:<skip>]:<path> (as rrun): memory at that function's entry
+    if let Ok(v) = sim::env_var!("FNDUMP") { let p: Vec<&str> = v.split(':').collect();
+        let (f, skip, path) = if p.len() == 3 { (p[0], p[1].parse().unwrap(), p[2]) } else { (p[0], 0u32, p[1]) };
+        sim::mem::DUMPAT.with(|d| *d.borrow_mut() = Some((u32::from_str_radix(f, 16).unwrap(), skip, path.to_string()))); }
+    // PROFILEHOST=1 (test aid): the host profile with the recording's screen size, for boot-identity checks
+    let rec_prof = match (rec_prof, sim::env_var!("PROFILEHOST").is_ok()) { (Some(p), true) => Some(render::profile::Profile::from_host(p.screen, render::profile::host_cpu_mhz())), (p, _) => p };
+    let prof = rec_prof.unwrap_or_else(|| render::profile::Profile::from_host(render::sdlwin::with(|w| w.display_size()).unwrap_or((0, 0)), render::profile::host_cpu_mhz()));
+    let r = host.boot(&mut mem, &prof, &cmdline);
+    eprintln!("boot -> {r:#x} cow {}", sim::pages::COW_COPIES.load(std::sync::atomic::Ordering::Relaxed));
+    if r == 0 { return; }
+    // PADREC=<file> / PADPLAY=<file> (2026-11-24, user: "record my inputs and rerun my runs"): the input of every poll is
+    // recorded / replayed; both seed rand from the profile recording (as rrun SEEDRAND) so a replay takes the same choices
+    // perspective-correct texturing (2026-11-24, user: "textures warp depending on viewport"): on by default, PERSP=0 =
+    // the original's affine look (its glOrtho draws of CPU-projected vertices)
+    retro_gl11::state::PERSP.store(sim::env_var!("PERSP").map_or(true, |v| v != "0"), std::sync::atomic::Ordering::Relaxed);   // default on again: the level-load overflow was the whole-frame-per-draw upload (retro-gl11 3a8f65f)
+    // FADEIN=<seconds> (default 1.0 since the user found 0.4 too subtle; 0 = off, the original's instant pop-in): objects that come into view fade in
+    let fade_s = sim::env_var!("FADEIN").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(-1.0);   // < 0: BBLIT's fade-in (render/src/fadein.rs) instead
+    if fade_s > 0.0 { host.io.fade = Some(render::loadio::Fade { secs: fade_s, ..Default::default() }); }
+    // module 7 (2026-11-24): saves and settings the game writes go to $RENOWHERE_SAVES or $XDG_DATA_HOME/renowhere/saves
+    // (default ~/.local/share/renowhere/saves), never into the game folder; SAVES=0 = off (writes dropped)
+    if sim::env_var!("SAVES").as_deref() != Ok("0") {
+        let d = sim::env_var!("RENOWHERE_SAVES").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+            sim::env_var!("XDG_DATA_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::PathBuf::from(sim::env_var!("HOME").unwrap_or(".".into())).join(".local/share")).join("renowhere/saves") });
+        eprintln!("saves: {}", d.display());
+        host.io.save_dir = Some(d);
+    }
+    host.io.quad_fix = sim::env_var!("QUADFIX").as_deref() != Ok("0");   // pop-in: quads with one half facing the camera stay
+    let pad_rec_path = sim::env_var!("PADREC").ok();
+    if pad_rec_path.is_some() { host.io.pad_rec = Some(Vec::new()); host.io.pad_lv = Some(Vec::new()); }
+    if let Ok(p) = sim::env_var!("PADPLAY") {
+        host.io.pad_play = Some((std::fs::read(&p).expect("PADPLAY file"), 0));
+        // the clock log next to it (<file>.clk), when there is one: replay independent of this machine's speed
+    }
+    if pad_rec_path.is_some() || host.io.pad_play.is_some() || sim::env_var!("SEEDRAND").is_ok() {
+        if let Some(v) = rec_seed {
+            mem.set_u32(0x4ae610, v); eprintln!("SEEDRAND {v:#x}");
+        }
+    }
+    // hand-written (Claude): the scene renders at the game's configured resolution (config.pc: 0x9ca830 x 0x9ca834,
+    // which its glViewport uses); the presenter scales it to the window, keeping the 4:3 aspect
+    let (iw, ih) = host.io.wide.map(|(w, h, _)| (w, h)).unwrap_or((mem.u32(0x9ca830), mem.u32(0x9ca834)));
+    // the game's picture size, updated when a resolution switch changes the window's aspect (PLAN 7d)
+    let base_wh = std::rc::Rc::new(std::cell::Cell::new((iw, ih)));
+    let base_fit = base_wh.clone();
+    host.gl.base = Some((iw, ih));
+    if let Some(c) = ctl_tx.as_ref() { let _ = c.send(Ctl::Base(iw, ih)); }
+    // high resolution (step4/HIRES_HFR.md A, default on; HIRES=0 = the game's size): the scene renders at the window's
+    // size with the game's aspect, the game's viewport scaled to it; RES=WxH forces a size (4K test)
+    let hires = sim::env_var!("HIRES").ok().as_deref() != Some("0");
+    let fit = move |sw: u32, sh: u32| -> (u32, u32) {
+        let (iw, ih) = base_fit.get();
+        // the PS1 resolution option (its own setting, user 2026-11-25): 256 lines (PAL 512x256, Research F15), as wide as
+        // the game's aspect, then scaled up
+        if sim::env_var!("PS1RES").as_deref() == Ok("1") { return (((256u64 * iw as u64) / ih as u64) as u32, 256); }
+        if let Some((a, b)) = sim::env_var!("RES").ok().and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))) { return (a, b); }
+        if !hires { return (iw, ih); }
+        let h = sh.min((sw as u64 * ih as u64 / iw as u64) as u32).max(1);
+        let w = ((h as u64 * iw as u64) / ih as u64) as u32;
+        // within 1 % of the window: the window's own size (user 2026-11-26: "our picture is less sharp": the game's 683x384
+        // gave 1919x1079 in a 1920x1080 window, and the scale to the window blurred the whole picture by a fraction of a pixel)
+        if sw.abs_diff(w) * 100 <= sw && sh.abs_diff(h) * 100 <= sh { return (sw, sh); }
+        (w, h)
+    };
+    let (sw0, sh0) = render::sdlwin::with(|w| w.size()).unwrap_or((iw, ih));
+    let (fw, fh) = fit(sw0, sh0);
+    if let Some(r) = host.gl.r.as_mut() { r.set_internal_size(fw, fh); }
+    if let Some(c) = ctl_tx.as_ref() { let _ = c.send(Ctl::Size(fw, fh)); }
+    eprintln!("render size {fw}x{fh} (game {iw}x{ih})");
+    // audio (hand-written by Claude, 2026-11-24, module 5): the generated sound code writes PCM into the host DirectSound
+    // buffers in game memory; after every main-loop step the bytes the play cursor (step clock) passed are sent to a
+    // retro-audio stream voice on the SDL3 output, which plays them in real time (silence while nothing is queued)
+    // audio thread (advisor 2026-11-26, root cause RC2): the game thread sends the DirectSound buffers' stores, written
+    // regions and voice states once per step (render::dsmix::Sender); this thread keeps copies and mixes them on the real
+    // clock into a retro-audio stream on the SDL3 output, so a slow or stalled step no longer silences the sound
+    use retro_audio::backend::{AudioOutput, Sdl3Output};
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<render::dsmix::DsEvent>>();
+    let audio_quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let audio_join = {
+        let quit = audio_quit.clone();
+        std::thread::Builder::new().name("audio".into()).spawn(move || -> Vec<f32> {
+            let dump_on = sim::env_var!("AUDIODUMP").is_ok();
+            let dump = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+            let Ok(mut o) = Sdl3Output::open_default_at(44100) else { eprintln!("no audio output"); return Vec::new() };
+            let rate = o.format().sample_rate;
+            let (mut eng, mixer) = retro_audio::engine::Engine::new(retro_audio::engine::EngineConfig { sample_rate: rate, ..Default::default() });
+            if o.start(mixer).is_err() { eprintln!("audio output did not start"); return Vec::new(); }
+            let mut mirror = render::dsmix::Mirror::new();
+            let mute = sim::env_var!("MUTE").is_ok();
+            let d2 = dump.clone();
+            let src = move |out: &mut [f32]| -> usize {
+                while let Ok(v) = rx.try_recv() { for e in v { mirror.apply(e); } }
+                mirror.mix(out);
+                if dump_on { d2.lock().unwrap().extend_from_slice(out); }
+                // MUTE=1: the mix still runs, the output gets silence
+                if mute { out.iter_mut().for_each(|x| *x = 0.0); }
+                out.len() / 2
+            };
+            if let Err(e) = eng.play_stream(src, retro_audio::buffer::Channels::Stereo, 44100, 4096, retro_audio::engine::PlayOptions::default()) {
+                eprintln!("audio stream: {e}"); return Vec::new();
+            }
+            while !quit.load(std::sync::atomic::Ordering::Relaxed) { eng.update(); std::thread::sleep(std::time::Duration::from_millis(2)); }
+            drop(eng);
+            let v = std::mem::take(&mut *dump.lock().unwrap()); v
+        }).ok()
+    };
+    host.io.ds_out = Some((render::dsmix::Sender::default(), tx));
+    let started = std::time::Instant::now();
+    let mut calls = 0u32;
+    // crash log + freeze watchdog (module 7 harness, Advisor 2026-11-24, hand-written): a panic writes step, message and
+    // backtrace to ~/renowhere-dumps/crash_<unix time>.log; a main loop without a new step for WATCHDOG seconds (default
+    // 15, 0 = off) is logged to ~/renowhere-dumps/freeze_<unix time>.log (the step it hung in)
+    let dumps = std::path::PathBuf::from(sim::env_var!("HOME").unwrap_or(".".into())).join("renowhere-dumps");
+    {
+        let dumps = dumps.clone();
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let _ = std::fs::create_dir_all(&dumps);
+            let p = dumps.join(format!("crash_{t}.log"));
+            let msg = format!("step {}\n{info}\n{}\n", render::sdlwin::STEP.load(std::sync::atomic::Ordering::Relaxed), std::backtrace::Backtrace::force_capture());
+            if std::fs::write(&p, msg).is_ok() { eprintln!("[crash] log: {}", p.display()); }
+            prev(info);
+        }));
+    }
+    let wd_secs = sim::env_var!("WATCHDOG").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(15);
+    if wd_secs > 0 {
+        let dumps = dumps.clone();
+        std::thread::spawn(move || {
+            let (mut last, mut since, mut logged) = (u32::MAX, std::time::Instant::now(), false);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let s = render::sdlwin::STEP.load(std::sync::atomic::Ordering::Relaxed);
+                if s != last { last = s; since = std::time::Instant::now(); logged = false; continue; }
+                if !logged && since.elapsed().as_secs() >= wd_secs {
+                    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                    let _ = std::fs::create_dir_all(&dumps);
+                    let p = dumps.join(format!("freeze_{t}.log"));
+                    let _ = std::fs::write(&p, format!("no new step for {wd_secs} s; stuck in main-loop call {s}\n"));
+                    eprintln!("[watchdog] frozen at step {s}: {}", p.display());
+                    logged = true;
+                }
+            }
+        });
+    }
+    // run state 0x13 (the Video menu's Apply, 0x42e050): the original's WinMain recreates the display (0x40dd40) and goes
+    // on with run state 1; here the output keeps its size and only Display (0x9ca838: nonzero = fullscreen) is applied
+    // (fix 2026-11-25, user: "selecting some options shuts down game")
+    while matches!(mem.u32(0x45f2b0), 1 | 0x13) {
+        if mem.u32(0x45f2b0) == 0x13 {
+            let full = mem.u32(0x9ca838) != 0;
+            render::sdlwin::with(|w| w.set_fullscreen(full));
+            eprintln!("[display] Video menu apply: fullscreen {full}, {}x{} (output size kept)", mem.u32(0x9ca830), mem.u32(0x9ca834));
+            // the zone draw distance (0x40cc80, with Fog distance 0x9ca83c) is recomputed only on a zone change (cache
+            // 0x4b1ab0); the original's display rebuild forces it, so does this (user 2026-11-25: fog did nothing)
+            mem.set_u16(0x4b1ab0, 0xffff);
+            mem.set_u32(0x45f2b0, 1);
+        }
+        sim::gen::f_00405950(&mut mem, &sim, &mut host);
+        calls += 1;
+        render::sdlwin::STEP.store(calls, std::sync::atomic::Ordering::Relaxed);
+        // FORCELEVEL=<call>:<level hex> (test aid, 2026-11-25): at that main-loop call, request a level change as a level
+        // exit does (0x4384a0: game+0x10000 = level, 0x4b39bc = 1), e.g. to enter Nowhere from a directly booted level
+        if let Ok(v) = sim::env_var!("FORCELEVEL") { if let Some((c, l)) = v.split_once(':') { if c.parse::<u32>().ok() == Some(calls) {
+            let g = mem.u32(0x52fd00); if g != 0 { mem.set_u32(g + 0x10000, u32::from_str_radix(l, 16).unwrap_or(3)); mem.set_u16(0x4b39bc, 1); eprintln!("[forcelevel] call {calls} -> level {l}"); } } } }
+        // DUMPSTEP=<call>[,<call>...]:<dir> (2026-11-25): the game's memory at the start of those main-loop calls (dir/step_N.dump)
+        if let Ok(v) = sim::env_var!("DUMPSTEP") { if let Some((l, d)) = v.split_once(':') { if l.split(',').any(|x| x.parse::<u32>().ok() == Some(calls)) {
+            let _ = std::fs::create_dir_all(d); let p = format!("{d}/step_{calls}.dump"); mem.dump(&p); eprintln!("[dumpstep] {p}"); } } }
+        // MEMHOOKS_AT=<main-loop call>: memory hooks (MEMWATCH ...) only from that call on, so a replay keeps its speed until then
+        if sim::env_var!("MEMHOOKS_AT").ok().and_then(|v| v.parse::<u32>().ok()) == Some(calls) { sim::mem::MEM_HOOKS.store(true, std::sync::atomic::Ordering::Relaxed); eprintln!("[memhooks] on at call {calls}"); }
+        // PADREC is also written every 300 steps (10 s), so a killed or crashed run keeps its recording
+        if calls % 300 == 0 { if let (Some(p), Some(v)) = (pad_rec_path.as_ref(), host.io.pad_rec.as_ref()) { let _ = std::fs::write(p, v); if let Some(c) = render::sdlwin::clock_bytes() { let _ = std::fs::write(format!("{p}.clk"), c); } if let Some(l) = host.io.pad_lv.as_ref() { let _ = std::fs::write(format!("{p}.lv"), l); } } }
+        // FNSTEP=<step> (test aid): the generated functions entered during that one main-loop call, with counts
+        if let Some(fs) = sim::env_var!("FNSTEP").ok().and_then(|v| v.parse::<u32>().ok()) {
+            if calls == fs { sim::gen::ENTRIES.with(|e| *e.borrow_mut() = Some(Default::default())); }
+            if calls == fs + 1 { if let Some(m) = sim::gen::ENTRIES.with(|e| e.borrow_mut().take()) { let mut v: Vec<_> = m.into_iter().collect(); v.sort(); eprintln!("FNSTEP {fs}: 4b3e48 {} 45f2ac {} 4b3232 {} 4b39b0 {} 4e5e40 {} level {:#x} # {}", mem.u8(0x4b3e48), mem.u32(0x45f2ac), mem.u8(0x4b3232) as i8, mem.i32(0x4b39b0), mem.i32(0x4e5e40), mem.u32(mem.u32(0x52fd00) + 0x10000), v.iter().map(|(f, n)| format!("{f:x}:{n}")).collect::<Vec<_>>().join(" ")); } }
+        }
+        // SHOTSTEPS=<dir>:<step>,<step>... (test aid): a screenshot of the active window (spectacle) at those steps
+        if let Ok(v) = sim::env_var!("SHOTSTEPS") { if let Some((d, l)) = v.split_once(':') { if l.split(',').any(|x| x.parse::<u32>().ok() == Some(calls)) {
+            let _ = std::process::Command::new("spectacle").args(["-b", "-n", "-a", "-o", &format!("{d}/shot_{calls:05}.png")]).spawn(); } } }
+        if let Some(vp) = vpad.as_mut() {
+            let t = started.elapsed().as_secs_f32();
+            let mut snap = retro_sdl::gamepad::Snapshot::default();
+            let (a, b) = sim::env_var!("VPAD").ok().and_then(|v| v.split_once('-').map(|(a, b)| (a.parse().unwrap_or(12.0), b.parse().unwrap_or(20.0)))).unwrap_or((12.0f32, 20.0f32));
+            if (a..b).contains(&t) && sim::env_var!("VPADSTART").is_err() && sim::env_var!("VPAD").is_ok() { snap.axes[retro_sdl::gamepad::RIGHT_X] = 30000; }
+            // VPADSTART=<s> (test aid 2026-11-25): the virtual pad presses Start for 0.3 s at second s (pause-menu checks)
+            if let Some(at) = sim::env_var!("VPADSTART").ok().and_then(|v| v.parse::<f32>().ok()) { if (at..at + 0.3).contains(&t) { snap.buttons[retro_sdl::gamepad::START] = true; if sim::env_var!("PADLOG").is_ok() { eprintln!("[padlog] vpad start set t {t:.2}"); } } }
+            // VPADSEQ=<t>:<button>,<t0>-<t1>:<axis>=<value>,... (test aid 2026-11-26): scripted presses (0.3 s) of south/east/
+            // west/north/start/back/up/down/left/right, and stick axes lx/ly/rx/ry held between t0 and t1 (seconds from start)
+            if let Ok(seq) = sim::env_var!("VPADSEQ") {
+                use retro_sdl::gamepad as g;
+                // times with an L prefix count from the first frame in a level (render::menuhost::IN_LEVEL), so a route
+                // does not depend on how long the boot and the load take
+                thread_local! { static LT0: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) }; }
+                if render::menuhost::IN_LEVEL.load(std::sync::atomic::Ordering::Relaxed) && LT0.with(|c| c.get()).is_none() { LT0.with(|c| c.set(Some(t))); }
+                let lt = LT0.with(|c| c.get()).map(|t0| t - t0);
+                for it in seq.split(',') {
+                    let Some((when, what)) = it.split_once(':') else { continue };
+                    let (when, t) = match when.strip_prefix('L') { Some(w) => match lt { Some(l) => (w, l), None => continue }, None => (when, t) };
+                    if let Some((ax, val)) = what.split_once('=') {
+                        let Some((t0, t1)) = when.split_once('-') else { continue };
+                        let (t0, t1) = (t0.parse().unwrap_or(f32::MAX), t1.parse().unwrap_or(0.0f32));
+                        let k = match ax { "lx" => g::LEFT_X, "ly" => g::LEFT_Y, "rx" => g::RIGHT_X, "ry" => g::RIGHT_Y, _ => continue };
+                        if (t0..t1).contains(&t) { snap.axes[k] = val.parse().unwrap_or(0); }
+                    } else {
+                        let at: f32 = when.parse().unwrap_or(f32::MAX);
+                        // <button>/<seconds>: a press of that length (jump-buffer taps); default 0.3 s
+                        let (what, dur) = match what.split_once('/') { Some((w, d)) => (w, d.parse().unwrap_or(0.3f32)), None => (what, 0.3) };
+                        let b = match what { "south" => g::SOUTH, "east" => g::EAST, "west" => g::WEST, "north" => g::NORTH, "start" => g::START, "back" => g::BACK,
+                            "up" => g::DPAD_UP, "down" => g::DPAD_DOWN, "left" => g::DPAD_LEFT, "right" => g::DPAD_RIGHT, "lb" => g::LEFT_SHOULDER, "rb" => g::RIGHT_SHOULDER, _ => continue };
+                        if (at..at + dur).contains(&t) { snap.buttons[b] = true; }
+                    }
+                }
+            }
+            vp.set(&snap);
+        }
+        if render::sdlwin::with(|w| w.quit()).unwrap_or(true) { break; }
+        if render::sdlwin::REPLAY_DONE.load(std::sync::atomic::Ordering::Relaxed) { eprintln!("[replay] recording ended: quitting"); break; }
+        // SECS=<n> (2026-11-24): quit after n seconds (scripted A/B runs)
+        if sim::env_var!("SECS").ok().and_then(|v| v.parse::<f32>().ok()).map_or(false, |n| started.elapsed().as_secs_f32() >= n) { break; }
+        if let Some((sw, sh)) = render::sdlwin::with(|w| w.take_resize()).flatten() {
+            // resolution switch (PLAN 7d): the widescreen view follows the window's aspect, as at the start (unless WIDE
+            // gives it explicitly)
+            if host.io.wide.is_some() && sim::env_var!("WIDE").is_err() && sh > 0 {
+                let ow = ((384.0 * sw as f64 / sh as f64).round() as u32).max(512);
+                host.io.wide = Some((ow, 384, ow));
+                host.gl.base = Some((ow, 384));
+                base_wh.set((ow, 384));
+                if let Some(c) = ctl_tx.as_ref() { let _ = c.send(Ctl::Base(ow, 384)); let _ = c.send(Ctl::Wide(ow, 384, ow)); }
+                eprintln!("[display] {sw}x{sh}: game picture {ow}x384");
+            }
+            if let Some(r) = host.gl.r.as_mut() { r.resize_surface(sw, sh); let (fw, fh) = fit(sw, sh); r.set_internal_size(fw, fh); }
+            host.io.win = Some((sw, sh)); if let Some(c) = ctl_tx.as_ref() { let _ = c.send(Ctl::Surface(sw, sh)); let (fw, fh) = fit(sw, sh); let _ = c.send(Ctl::Size(fw, fh)); }
+        }
+    }
+    audio_quit.store(true, std::sync::atomic::Ordering::Relaxed);
+    let dump = audio_join.and_then(|j| j.join().ok()).unwrap_or_default();
+    if let Ok(p) = sim::env_var!("AUDIODUMP") {
+        let mut w = Vec::new();
+        let n = (dump.len() * 2) as u32;
+        w.extend_from_slice(b"RIFF"); w.extend_from_slice(&(36 + n).to_le_bytes()); w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes()); w.extend_from_slice(&1u16.to_le_bytes()); w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&44100u32.to_le_bytes()); w.extend_from_slice(&176400u32.to_le_bytes()); w.extend_from_slice(&4u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes()); w.extend_from_slice(b"data"); w.extend_from_slice(&n.to_le_bytes());
+        for x in &dump { w.extend_from_slice(&((x.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()); }
+        std::fs::write(&p, w).unwrap(); eprintln!("audio dump: {p} ({} s)", dump.len() / 2 / 44100);
+    }
+    if let (Some(p), Some(v)) = (pad_rec_path.as_ref(), host.io.pad_rec.as_ref()) {
+        std::fs::write(p, v).unwrap(); eprintln!("PADREC {p}: {} polls", v.len() / 14);
+        if let Some(c) = render::sdlwin::clock_bytes() { std::fs::write(format!("{p}.clk"), &c).unwrap(); eprintln!("clock log {p}.clk: {} bytes", c.len()); }
+        if let Some(l) = host.io.pad_lv.as_ref() { std::fs::write(format!("{p}.lv"), l).unwrap(); eprintln!("level sync {p}.lv: {} changes", l.len() / 8); }
+    }
+    let elapsed = started.elapsed();
+    if let Some(c) = ctl_tx.as_ref() { let _ = c.send(Ctl::Quit); }
+    if let Some(j) = render_join.take() { let _ = j.join(); }
+    eprintln!("main loop iterations: {calls}, frames shown: {}, elapsed: {:.3}s, game run flag 0x45f2b0 = {}, window quit = {:?}", host.gl.swaps, elapsed.as_secs_f64(), mem.u32(0x45f2b0), render::sdlwin::with(|w| w.quit()));
+    // drop the window (SDL_DestroyWindow + SDL_Quit) before the process exits: left to Windows' thread-local teardown it
+    // ended DX12 runs with exit code 2170 (0x87A raised in KERNELBASE; N150 run3b: exit 0 once the window is dropped first)
+    render::sdlwin::uninstall();
+}
+
+/// render-thread control messages (two-thread rplay)
+enum Ctl { Size(u32, u32), Surface(u32, u32), Base(u32, u32), Wide(u32, u32, u32), Quit }
+/// the window handles move to the render thread once (the surface is created there)
+/// anti-aliasing (presentation only, never in the frame gate, which runs rrun): MSAA=<samples> (default 4, 1 = off;
+/// clamped to what the device supports), SSAA=<factor> (default 1), POSTAA=fxaa|smaa (default none). Scaling stays
+/// Stretch as before (set_output's own default would be Fit).
+fn apply_aa(r: &mut retro_gl11::render::GlRenderer) {
+    use retro_gl11::render::{OutputConfig, PostAa};
+    let num = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(d).max(1);
+    let post = match sim::env_var!("POSTAA").unwrap_or_default().to_ascii_lowercase().as_str() {
+        "fxaa" => PostAa::Fxaa, "smaa" => PostAa::Smaa, _ => PostAa::None };
+    let cfg = OutputConfig { scale: retro_wgpu::ScaleMode::Stretch, msaa: num("MSAA", 4), supersample: num("SSAA", 1), post, dither15: render::glhost::PS1.load(std::sync::atomic::Ordering::Relaxed) && sim::env_var!("DITHER").as_deref() != Ok("0"), ..Default::default() };   // PS1 preset: 15-bit + dither (PLAN 7c)
+    r.set_output(cfg, &mut None);
+    eprintln!("[aa] msaa {} ssaa {} post {:?}", cfg.msaa, cfg.supersample, cfg.post);
+}
+
+struct SendHandles(retro_wgpu::present::WindowHandles);
+unsafe impl Send for SendHandles {}
+
+/// the render thread (step4/HIRES_HFR.md stage 3): owns the renderer and its own RenderHost; applies the game thread's
+/// GL output (textures, plain frames such as logos, menus, loads) and, from each step's snapshot, draws blended
+/// frames as fast as vsync allows; a plain frame from the game thread ends the in-between frames until the next snapshot
+/// rigid fit (Horn's quaternion method, rotation + translation) of a -> t over point pairs; None below 4 pairs
+/// (2026-11-25: per-object fit of unmatched vertices, as BBLIT rebuilds them from the object's matched ones)
+/// BBLIT pacer.c bb_pacer_swapped (M4f): the display's vblank period measured from swap returns (the lowest cluster of
+/// 16 intervals 2..40 ms, then smoothed by 1/16), and a smoothed vblank grid (phase pulled by 1/8 of the error); a mode
+/// change (120 rejected intervals, or 8 grid misses) restarts the capture. Times in seconds.
+/// the renderer API: RENDERER=vulkan (default) / dx12 (Windows) / gl
+fn backend() -> retro_wgpu::Backend {
+    let b = match sim::env_var!("RENDERER").unwrap_or("vulkan").to_ascii_lowercase().as_str() { "dx12" | "d3d12" => retro_wgpu::Backend::Dx12, "gl" | "opengl" => retro_wgpu::Backend::Gl, _ => retro_wgpu::Backend::Vulkan };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| eprintln!("[renderer] {b:?}"));
+    b
+}
+/// BBLIT P27's per-second stage times: (sum, max, count) for prep, upload, draw, present
+struct P27S { t: std::time::Instant, frames: u32, s: [(f32, f32, u32); 4] }
+impl Default for P27S { fn default() -> Self { P27S { t: std::time::Instant::now(), frames: 0, s: [(0.0, 0.0, 0); 4] } } }
+impl P27S { fn add(&mut self, k: usize, v: f32) { let e = &mut self.s[k]; e.0 += v; e.1 = e.1.max(v); e.2 += 1; } }
+thread_local! { static P27: std::cell::RefCell<P27S> = std::cell::RefCell::new(P27S::default()); }
+#[derive(Default)]
+struct VbGrid { prev: f64, period: f64, grid: f64, cap: Vec<f64>, rej: u32, miss: u32, /** BBLIT vb_missed: frames shown a vblank late since the last log */ missed: u32 }
+impl VbGrid {
+    fn swapped(&mut self, t: f64) {
+        let dt = t - self.prev; self.prev = t;
+        if self.period <= 0.0 {
+            if !(0.002..=0.040).contains(&dt) { return; }
+            self.cap.push(dt);
+            if self.cap.len() < 16 { return; }
+            let mn = self.cap.iter().cloned().fold(f64::MAX, f64::min);
+            let low: Vec<f64> = self.cap.iter().cloned().filter(|&d| d <= mn * 23.0 / 20.0).collect();
+            self.cap.clear();
+            if low.len() < 6 { return; }
+            self.period = low.iter().sum::<f64>() / low.len() as f64; self.grid = 0.0; self.rej = 0;
+            if sim::env_var!("RTLOG").is_ok() { eprintln!("[vb] period {:.3} ms", self.period * 1000.0); }
+            return;
+        }
+        // BBLIT M4g: a frame shown a vblank late (pacer.c 67)
+        if dt > self.period * 23.0 / 20.0 && dt < self.period * 4.0 { self.missed += 1; }
+        if dt < self.period / 2.0 || dt > self.period * 8.0 / 5.0 {
+            self.rej += 1;
+            if self.rej >= 120 { let missed = self.missed; *self = VbGrid { prev: t, missed, ..Default::default() }; }
+            return;
+        }
+        self.rej = 0;
+        self.period += (dt - self.period) / 16.0;
+        let p = self.period;
+        if self.grid <= 0.0 { self.grid = t; return; }
+        let n = ((t - self.grid) / p + 0.5).floor(); let e = t - (self.grid + n * p);
+        if e.abs() < p / 4.0 { self.grid += n * p + e / 8.0; self.miss = 0; }
+        else { self.miss += 1; if self.miss >= 8 { self.grid = t; self.miss = 0; } }
+    }
+    /// the next vblank of the grid after t + 1 ms (BBLIT: disp = grid + (floor(x / P) + 1) P), or t without a grid
+    fn display_time(&self, t: f64) -> f64 {
+        if self.period <= 0.0 || self.grid <= 0.0 { return t; }
+        let x = t + 0.001 - self.grid;
+        if x <= -self.period || x >= 8.0 * self.period { return t; }
+        self.grid + ((x / self.period).floor() + 1.0) * self.period
+    }
+}
+
+
+/// BBGPU=1, once per new snapshot: BBLIT's prepare_pair on the snapshots (match, jumps, spin_snap, repair, half_rate,
+/// reproject), its list scans (dc_scan, hud_scan, title_scan, fd_scan) and gpu_upload, then the buffers to the GPU.
+/// spin_hide rewrites B's effect vertices in the snapshot itself (the next pair takes them as A), as BBLIT
+#[allow(clippy::too_many_arguments)]
+fn bb_prepare(a: &Option<Box<render::bbsnap::Snapshot>>, b: &mut render::bbsnap::Snapshot, pair: &mut render::bblend::Blend, lists: &mut render::bbgpu::Lists,
+              fadein: &mut render::bbgpu::FadeIn, half: &mut render::bblend::HalfRate, spin: &mut render::spin::SpinHide, up: &mut render::bbgpu::Upload,
+              cfg: &render::bbgpu::BbCfg, gl: &mut render::glhost::GlHost, draw: &mut render::bbdraw::BbDraw) -> (f32, f32) {
+    let to = |s: &render::bbsnap::Snapshot| render::bblend::Snap { verts: s.verts.iter().map(|v| render::bblend::BVert { x: v.x, y: v.y, z: v.z, obj: v.obj, local: v.local, tag: v.tag }).collect(), build: s.build };
+    let pt0 = std::time::Instant::now(); let mut pts: Vec<(&str, f32)> = Vec::new();
+    let mut mark = |n: &'static str| pts.push((n, pt0.elapsed().as_secs_f32() * 1000.0));
+    let mut sb = to(b);
+    let sa = a.as_deref().map(to);
+    mark("conv");
+    let ih = 1.0 / 400.0;
+    let kb = b.cam8.and_then(|w| render::spin::Cam::from_words(&w));
+    let ka = a.as_deref().and_then(|a| a.cam8).and_then(|w| render::spin::Cam::from_words(&w));
+    // BBLIT pacer: no pair across a level load (the build gap rules are the frame's alpha)
+    let sa = sa.filter(|_| a.as_deref().is_some_and(|a| a.level_gen == b.level_gen));
+    let vm0 = b.variants.clone();
+    let vmf = |t: u32| vm0.get(t as usize).copied().unwrap_or(-1);
+    // BBLIT fx_mark: the vertices of translucent world primitives (spin_hide / spin_snap's effects)
+    let mut fx = vec![false; b.verts.len()];
+    for p in &b.prims {
+        if render::bbgpu::is_world(&b.verts[p.first as usize]) && render::bbgpu::is_translucent(b, p, cfg.trans_mode, &vmf) {
+            for k in 0..p.nverts as usize { fx[p.first as usize + k] = true; }
+        }
+    }
+    if let Some(sa) = sa.as_ref() {
+        pair.prepare_match(sa, &sb);
+        mark("match");
+        // BBLIT spin_hide (between the match and the jump test): effects that spin turn at their own steady speed; B's
+        // vertices are turned in place
+        if let (Some(ka), Some(kb)) = (&ka, &kb) {
+            let idx: Vec<usize> = (0..sb.verts.len()).filter(|&i| fx[i] && sb.verts[i].obj != 0).collect();
+            let mut fv: Vec<render::spin::FxVert> = idx.iter().map(|&i| {
+                let v = sb.verts[i]; let j = pair.match_idx[i];
+                render::spin::FxVert { obj: v.obj as u64, b: [v.x, v.y, v.z], a: (j >= 0).then(|| { let u = sa.verts[j as usize]; [u.x, u.y, u.z] }) }
+            }).collect();
+            if !fv.is_empty() {
+                spin.apply(b.build, ka, kb, ih, &mut fv);
+                for (&i, f) in idx.iter().zip(fv) {
+                    sb.verts[i].x = f.b[0]; sb.verts[i].y = f.b[1]; sb.verts[i].z = f.b[2];
+                    b.verts[i].x = f.b[0]; b.verts[i].y = f.b[1]; b.verts[i].z = f.b[2];
+                }
+            }
+        }
+        mark("spin");
+        pair.prepare_jumps(sa, &sb, ih, 1.0);
+        mark("jumps");
+        // BBLIT spin_snap: an effect object that turned too far this step is drawn from B as a whole
+        let mut sv = Vec::new();
+        for i in 0..sb.verts.len() {
+            let v = sb.verts[i]; let j = pair.match_idx[i];
+            if v.obj == 0 || j < 0 || pair.vjump[i] || !fx[i] { continue; }
+            let u = sa.verts[j as usize];
+            sv.push((v.obj as u64, render::hfrcam::to_view(u.x, u.y, u.z), render::hfrcam::to_view(v.x, v.y, v.z)));
+        }
+        let snapped = render::spin::snap(&sv);
+        if !snapped.is_empty() { pair.mark_snapped(&sb, &fx, &snapped); }
+        mark("snap");
+        pair.repair_objects(sa, &sb, ih, 1.0);
+        mark("repair");
+        match (&ka, &kb) { (Some(ka), Some(kb)) => pair.half_rate(half, sa, &sb, ka, kb, ih, true), _ => half.off(sb.verts.len()) }
+        mark("half");
+        pair.reproject(sa, &sb, ka.as_ref(), kb.as_ref(), ih);
+        mark("reproj");
+    } else { half.off(sb.verts.len()); pair.cam_cut = true; }
+    let vm = |t: u32| b.variants.get(t as usize).copied().unwrap_or(-1);
+    let ra = a.as_deref();
+    // the pause screens keep the gameplay HUD anchors (user 2026-11-26: "they should be consistent in position"; BBLIT
+    // hud_gameplay drops them while paused)
+    let gameplay = b.level.is_some_and(|l| render::bbgpu::hud_gameplay(l, false));
+    let (cw, ch) = gl.r.as_ref().map_or((1, 1), |r| r.internal_size());
+    let vw = (ch * 4 / 3).min(cw).max(1);
+    let hud_k = vw as f64 / cw.max(1) as f64;
+    let frame = render::bbgpu::hud_frame(cfg.hud_aspect, hud_k);
+    lists.hud_scan(b, gameplay, cfg.hud_edges != 0, frame, hud_k);
+    if sim::env_var!("HUDLOG").is_ok() { let n1 = lists.hud_anchor.iter().filter(|&&x| x == 1).count(); let n2 = lists.hud_anchor.iter().filter(|&&x| x == 2).count(); eprintln!("[hud] gameplay {gameplay} level {:?} paused {} edges {} frame {frame:.3} k {hud_k:.3} anchors L {n1} R {n2}", b.level, b.paused, cfg.hud_edges); }
+    mark("hud");
+    lists.title_scan(b, b.level);
+    mark("title");
+    lists.dc_scan(b, b.build, kb.as_ref(), cfg.decals != 0);
+    fadein.scan(b, b.build, b.level_gen, sa.is_some(), pair.cam_cut, ka.as_ref().zip(kb.as_ref()), 1.0 / b.fcull.max(1e-6) * hud_k);
+    mark("dc+fade");
+    let has_a = sa.is_some();
+    let vhalf = half.vhalf.clone(); let hrp = half.hr_pos.clone();
+    let pair_fn = |i: usize| -> (Option<[f32; 3]>, [f32; 3]) {
+        if !has_a { let v = sb.verts[i]; return (None, [v.x, v.y, v.z]); }
+        let u = pair.pair_a_half(sa.as_ref(), &sb, i, &vhalf, &hrp);
+        (u, render::bblend::Blend::pair_b_half(&sb, i, &vhalf, &hrp))
+    };
+    let inp = render::bbgpu::UploadIn { pair: &pair_fn, ka: ka.as_ref(), kb: kb.as_ref(), cam_cut: pair.cam_cut, ghost_on: cfg.ghost != 0,
+        trans_mode: cfg.trans_mode, fade_in: cfg.fade_in != 0, title_logo: cfg.title_logo, hud_k, frame, variant_mode: &vm };
+    lists.build(ra.filter(|_| has_a), b, fadein, &inp, up);
+    mark("build");
+    if let Some(r) = gl.r.as_mut() { let (gpu, rr, _, _, _) = r.host_draw(); draw.upload(gpu, rr, up); }
+    mark("upload");
+    if sim::env_var!("PREPLOG").is_ok() && pt0.elapsed().as_secs_f32() > 0.001 { let mut last = 0.0; eprintln!("[prepparts] {}", pts.iter().map(|(n, t)| { let d = t - last; last = *t; format!("{n} {d:.2}") }).collect::<Vec<_>>().join(" ")); }
+    let n = pts.len(); let up = if n >= 2 { pts[n - 1].1 - pts[n - 2].1 } else { 0.0 };
+    (pt0.elapsed().as_secs_f32() * 1e6 - up * 1000.0, up * 1000.0)
+}
+
+thread_local! { static WORK: std::cell::RefCell<Vec<(f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+// RTLOG: per frame the ms of the position step (blend) and of the GL replay (state machine, vertex build, GPU submit)
+thread_local! { static SPLIT: std::cell::RefCell<Vec<(f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+/// BBLIT bb_pacer_init (pacer.c): the frame rate from remaster.ini fps (port.cfg fps -> FPS): >0 that rate, 0 the display's
+/// rate; outside 30..500 60; <0 the display's rate rounded down to a multiple of 30 (plan item 11, advisor 2026-11-27)
+/// BBLIT pacer sleep_until: sleep to 0.5 ms before the target when more than 0.5 ms remain, then spin
+fn pace_until(t: std::time::Instant) {
+    let now = std::time::Instant::now();
+    if t > now { let remain = t - now; if remain > std::time::Duration::from_micros(500) { std::thread::sleep(remain - std::time::Duration::from_micros(500)); } }
+    while std::time::Instant::now() < t { std::hint::spin_loop(); }
+}
+fn pacer_hz(fps: i32, display: i32) -> i32 {
+    let mut hz = if fps > 0 { fps } else { 0 };
+    if hz <= 0 { hz = display; }
+    if !(30..=500).contains(&hz) { hz = 60; }
+    if fps < 0 { hz = hz / 30 * 30; }
+    hz
+}
+fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u32, u32, u32)>,
+                 grx: std::sync::mpsc::Receiver<render::glhost::GlOut>,
+                 crx: std::sync::mpsc::Receiver<Ctl>, display: i32) {
+    // frame rate (port.cfg fps / vsync -> FPS / VSYNC; the pause menu's Frame rate row changes them live via RATE_REQ)
+    let fps0: i32 = sim::env_var!("FPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    let mut vsync = sim::env_var!("VSYNC").as_deref() != Ok("0") && sim::env_var!("NOVSYNC").is_err();
+    let mut r = unsafe { retro_gl11::render::GlRenderer::new_window(backend(), h.0, w, hh, vsync) }.expect("renderer");
+    apply_aa(&mut r);
+    // plan item 11: BBLIT presents with one queued frame. FRAMELAT=<n> / NOVSYNC=1 (diagnostics, N150 Vulkan at ~30/s)
+    r.set_frame_latency(sim::env_var!("FRAMELAT").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
+    render::bigcores::pin("render thread");   // BBLIT big_cores (plan item 16)
+    let mut gl = GlHost::new(&slots, Some(r)); gl.capture = false;
+    let hs = Rc::new(RefCell::new(HostStep { step: 0, ticks: 0, music: None, load: None, voices: None }));
+    let mut host = RenderHost { inner: Host { pad: vec![], log: BTreeMap::new(), hs }, gl, sim: Rc::new(Sim {}),
+        io: render::loadio::LoadIo::new(std::path::PathBuf::from("."), 0x3000_0000, 0x0200_0000) };
+    host.io.wide = wide;
+    host.io.win = Some((w, hh));
+    let rt0 = render::glhost::t0();   // HFRLOG2 time base; shared with the game thread (snapshot publish times)
+    // deterministic benchmark (2026-11-26, user: the input replays desync, so A/B runs measured different scenes):
+    // BBSNAPREC=<file> records the render thread's textures and step snapshots with their arrival times; BBBENCH=<file>
+    // plays such a recording on the same clock instead of the game's messages (which are dropped), then prints the frame
+    // statistics and quits. Every run draws the same frames.
+    let mut snaprec = sim::env_var!("BBSNAPREC").ok().and_then(|p| render::bbrec::Writer::create(&p).ok());
+    let mut bench: Option<(Vec<render::bbrec::Msg>, usize)> = sim::env_var!("BBBENCH").ok().map(|p| (render::bbrec::read_all(&p).expect("BBBENCH file"), 0));
+    let bench_t0 = bench.as_ref().and_then(|b| b.0.iter().find_map(|m| if let render::bbrec::Msg::Rec { t, .. } = m { Some(*t) } else { None })).unwrap_or(0.0);
+    let bench_start = rt0.elapsed().as_secs_f64();
+    let bench_t1 = bench.as_ref().and_then(|b| b.0.iter().rev().find_map(|m| if let render::bbrec::Msg::Rec { t, .. } = m { Some(*t) } else { None })).unwrap_or(0.0);
+    let (mut bench_frames, mut bench_slow, mut bench_last, mut bench_max): (u64, u64, Option<std::time::Instant>, f32) = (0, 0, None, 0.0);
+    let fade_s = sim::env_var!("FADEIN").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(-1.0);   // < 0: BBLIT's fade-in (render/src/fadein.rs) instead   // as the game thread
+    if fade_s > 0.0 { host.io.fade = Some(render::loadio::Fade { secs: fade_s, ..Default::default() }); }
+    let mut nframes = 0u32;
+    // HFR2: the newest recorded step (calls, camera, base size, 3D x scale), when it arrived, and the previous step's keyed
+    // vertex positions and camera
+    let mut rec_cur: Option<([i32; 6], Option<(u32, u32)>, f32, Option<[u32; 8]>)> = None;   // the newest step: camera, base, x scale, camera words
+    let mut vbg = VbGrid::default();
+    // a plain frame (the game's own: logos, loading pictures) newer than the last snapshot: BBLIT frames wait for the next
+    // snapshot (BBLIT pacer.c: in-between frames only while a suppressed swap is pending)
+    let mut plain_newer = false;
+    let mut rec_t = std::time::Instant::now();
+    // T2: the last shown frame's (build, alpha)
+    let mut shown_last: Option<(u32, f32)> = None;
+    // BBLIT pacer.c m4_loop (audit D13/D14): the tick grid (tk_*) and the pair's publication times, builds and level_gen
+    let (mut tk_build, mut tk_t, mut tk_prev_build, mut tk_prev_t) = (0u32, 0f64, 0u32, 0f64);
+    let mut pair_a: Option<(f64, u32, u32)> = None;   // (publication time, build, level_gen) of the previous step
+    let mut pair_b: Option<(f64, u32, u32)> = None;
+    // BBLIT's GPU path on its own snapshots: the pair (A, B), its blend state, list state, fade-in, half-step state and
+    // the uploaded buffers
+    let (mut bs_a, mut bs_b): (Option<Box<render::bbsnap::Snapshot>>, Option<Box<render::bbsnap::Snapshot>>) = (None, None);
+    let mut bb_pair = render::bblend::Blend::new();
+    let mut bb_lists = render::bbgpu::Lists::new();
+    let mut bb_fadein = render::bbgpu::FadeIn::default();
+    let mut bb_half = render::bblend::HalfRate::default();
+    let mut bb_spin = render::spin::SpinHide::default();
+    let mut bb_up = render::bbgpu::Upload::default();
+    let mut bb_draw = render::bbdraw::BbDraw::default();
+    let bb_cfg = render::bbgpu::BbCfg::default();
+    let mut bb_haze = render::haze::HazeTop::default();
+    let mut rec_hz = (0u32, 0i32, 0u32);
+    let (mut stat, mut stat_t) = ((0u32, 0u32, 0u32), std::time::Instant::now());
+    let (mut last_draw, mut gaps): (Option<std::time::Instant>, Vec<f32>) = (None, Vec::new());   // RTDUMP=<path>: the 2000th in-between frame as raw RGBA (test aid)
+    // the pacer period; None = Unlimited (fps 0 without vsync: no pacer, user-decided 2026-11-27, beyond BBLIT's 500 cap)
+    let rate = |fps: i32, vsync: bool| -> Option<std::time::Duration> {
+        if fps == 0 && !vsync { None } else { Some(std::time::Duration::from_secs_f64(1.0 / pacer_hz(fps, display) as f64)) } };
+    let mut period = rate(fps0, vsync);
+    eprintln!("[pacer] {} vsync {vsync}", period.map_or("unlimited".to_string(), |p| format!("{:.0} Hz", 1.0 / p.as_secs_f64())));
+    loop {
+        // RATESEQ=<s>:<fps>:<vsync>,... (test aid 2026-11-27): posts Frame rate changes at those seconds, as the menu does
+        if let Ok(seq) = sim::env_var!("RATESEQ") {
+            thread_local! { static DONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+            let t = rt0.elapsed().as_secs_f64();
+            let items: Vec<(f64, i32, bool)> = seq.split(',').filter_map(|it| { let p: Vec<&str> = it.split(':').collect(); if p.len() != 3 { return None; } Some((p[0].parse().ok()?, p[1].parse().ok()?, p[2] != "0")) }).collect();
+            let k = DONE.with(|d| d.get());
+            if k < items.len() && t >= items[k].0 { *render::settings::RATE_REQ.lock().unwrap() = Some((items[k].1, items[k].2)); DONE.with(|d| d.set(k + 1)); }
+        }
+        // a Frame rate change from the pause menu: present mode, pacer period, and the vblank grid starts over (advisor)
+        if let Some((f, v)) = render::settings::RATE_REQ.lock().unwrap().take() {
+            vsync = v; period = rate(f, v); vbg = VbGrid::default();
+            if let Some(r) = host.gl.r.as_mut() { r.set_vsync(v); }
+            eprintln!("[pacer] {} vsync {vsync}", period.map_or("unlimited".to_string(), |p| format!("{:.0} Hz", 1.0 / p.as_secs_f64())));
+        }
+        let frame_t0 = std::time::Instant::now();   // BBLIT pacer: t0 at the top of the frame
+        let mut quit = false;
+        for c in crx.try_iter() {
+            match c {
+                Ctl::Size(a, b) => { if let Some(r) = host.gl.r.as_mut() { r.set_internal_size(a, b); } }
+                Ctl::Wide(a, b, c) => { host.io.wide = Some((a, b, c)); }
+                Ctl::Surface(a, b) => { host.io.win = Some((a, b)); if let Some(r) = host.gl.r.as_mut() { r.resize_surface(a, b); } }
+                Ctl::Base(a, b) => host.gl.base = Some((a, b)),
+                Ctl::Quit => quit = true,
+            }
+        }
+        if quit { break; }
+        // textures in order; of the plain frames only the newest (the boot's progress bar sends thousands)
+        let mut plain = false;
+        let mut latest = None;
+        let incoming: Vec<render::glhost::GlOut> = if let Some((msgs, k)) = bench.as_mut() {
+            for _ in grx.try_iter() {}
+            let now = rt0.elapsed().as_secs_f64() - bench_start + bench_t0;
+            let mut v = Vec::new();
+            while *k < msgs.len() {
+                let due = match &msgs[*k] { render::bbrec::Msg::Rec { t, .. } => *t <= now, _ => true };
+                if !due { break; }
+                let m = std::mem::replace(&mut msgs[*k], render::bbrec::Msg::Del(0));
+                *k += 1;
+                v.push(match m {
+                    render::bbrec::Msg::Tex { name, w, h, rgba } => render::glhost::GlOut::Tex { name, w, h, rgba },
+                    render::bbrec::Msg::Del(n) => render::glhost::GlOut::Del(n),
+                    render::bbrec::Msg::Rec { t, cam, base, xs, cam8, hz, build, mut snap, .. } => { if let Some(sn) = snap.as_mut() { sn.t = t - bench_t0 + bench_start; } render::glhost::GlOut::Rec { cam, base, xs, cam8, hz, build, snap } },
+                });
+            }
+            if *k >= msgs.len() && now > bench_t1 + 1.0 {
+                eprintln!("[bench] frames {bench_frames} over 3.6 ms {bench_slow} ({:.2} %) worst {bench_max:.1} ms", 100.0 * bench_slow as f64 / bench_frames.max(1) as f64);
+                break;
+            }
+            v
+        } else { grx.try_iter().collect() };
+        for o in incoming {
+            // STEPLOG=1 (diagnostics): game steps that arrive over 100 ms after the previous one (freezes)
+            if let render::glhost::GlOut::Rec { build, .. } = &o { if sim::env_var!("STEPLOG").is_ok() {
+                thread_local! { static LS: std::cell::Cell<Option<(std::time::Instant, u32)>> = const { std::cell::Cell::new(None) }; }
+                let now = std::time::Instant::now();
+                if let Some((l, lb)) = LS.with(|c| c.replace(Some((now, *build)))) { let g = now.duration_since(l).as_secs_f32() * 1000.0;
+                    if g > 100.0 { eprintln!("[step] t {:.2}s gap {g:.0} ms builds {lb} -> {build}", rt0.elapsed().as_secs_f32()); } }
+            } }
+            // STEPSTAT=1 (diagnostics): every 10 s the spread of the step intervals the render thread sees (30 Hz = 33.3 ms)
+            if let render::glhost::GlOut::Rec { .. } = &o { if sim::env_var!("STEPSTAT").is_ok() {
+                thread_local! { static ST: std::cell::RefCell<(Option<std::time::Instant>, Vec<f32>, Option<std::time::Instant>)> = const { std::cell::RefCell::new((None, Vec::new(), None)) }; }
+                ST.with(|st| { let mut st = st.borrow_mut(); let now = std::time::Instant::now();
+                    if let Some(l) = st.0 { let g = now.duration_since(l).as_secs_f32() * 1000.0; st.1.push(g); }
+                    st.0 = Some(now); if st.2.is_none() { st.2 = Some(now); }
+                    if now.duration_since(st.2.unwrap()).as_secs() >= 10 && !st.1.is_empty() {
+                        let mut v = std::mem::take(&mut st.1); v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                        let q = |f: f32| v[((v.len() - 1) as f32 * f) as usize];
+                        let off = v.iter().filter(|&&g| (g - 33.33).abs() > 4.0).count();
+                        eprintln!("[stepstat] t {:.0}s n {} p1 {:.1} p10 {:.1} p50 {:.1} p90 {:.1} p99 {:.1} max {:.1} ms; over 4 ms off 33.3: {off}", rt0.elapsed().as_secs_f32(), v.len(), q(0.01), q(0.1), q(0.5), q(0.9), q(0.99), q(1.0));
+                        st.2 = Some(now); }
+                });
+            } }
+            if let Some(w) = snaprec.as_mut() {
+                let t = rt0.elapsed().as_secs_f64();
+                let m = match &o {
+                    render::glhost::GlOut::Tex { name, w: tw, h, rgba } => Some(render::bbrec::Msg::Tex { name: *name, w: *tw, h: *h, rgba: rgba.clone() }),
+                    render::glhost::GlOut::Del(n) => Some(render::bbrec::Msg::Del(*n)),
+                    render::glhost::GlOut::Rec { cam, base, xs, cam8, hz, build, snap } if snap.is_some() =>
+                        Some(render::bbrec::Msg::Rec { t, cam: *cam, base: *base, xs: *xs, cam8: *cam8, hz: *hz, build: *build, title: Vec::new(), snap: snap.clone() }),
+                    _ => None,
+                };
+                if let Some(m) = m { let _ = w.put(&m); let _ = w.flush(); }
+            }
+            match o {
+                render::glhost::GlOut::Frame { .. } => latest = Some(o),
+                render::glhost::GlOut::Rec { cam, base, xs, cam8, hz, build, snap, .. } => {
+                    let snap_t = snap.as_ref().map(|s| s.t).filter(|&t| t > 0.0);
+                    if let Some(s) = snap.as_ref() { if sim::env_var!("BBSNAPLOG").is_ok() { eprintln!("[bbsnap] verts {} prims {} states {} overflow {}", s.verts.len(), s.prims.len(), s.states.len(), s.overflow); } }
+                    // BBLIT prepare_pair + gpu_upload, once per step
+                    if let Some(sn) = snap { plain_newer = false; let t0 = std::time::Instant::now(); bs_a = bs_b.take(); bs_b = Some(sn); let pu = bb_prepare(&bs_a, bs_b.as_deref_mut().unwrap(), &mut bb_pair, &mut bb_lists, &mut bb_fadein, &mut bb_half, &mut bb_spin, &mut bb_up, &bb_cfg, &mut host.gl, &mut bb_draw); P27.with(|p| { let mut p = p.borrow_mut(); p.add(0, pu.0); p.add(1, pu.1); }); if sim::env_var!("PREPLOG").is_ok() { let ms = t0.elapsed().as_secs_f32() * 1000.0; if ms > 1.0 { eprintln!("[prep] {ms:.2} ms verts {}", bs_b.as_ref().map_or(0, |b| b.verts.len())); } } }
+                    rec_hz = hz;
+                    host.gl.splash_done = true;
+                    rec_cur = Some((cam, base, xs, cam8)); rec_t = std::time::Instant::now();
+                    // BBLIT m4_loop's tick grid: on a new build the grid follows the publication by 1/16 of the error,
+                    // re-synced when the build gap is over 3 or the error over a third of a tick
+                    // BBLIT: the step's publish time (game thread), not this thread's receive time
+                    let now = snap_t.unwrap_or_else(|| rt0.elapsed().as_secs_f64());
+                    pair_a = pair_b; pair_b = Some((now, build, hz.2));
+                    if build != tk_build {
+                        let tick = 1.0 / 30.0;
+                        let gap = build.wrapping_sub(tk_build);
+                        let pred = tk_t + gap as f64 * tick;
+                        tk_prev_build = tk_build; tk_prev_t = tk_t;
+                        tk_t = if tk_build != 0 && gap <= 3 && (now - pred).abs() < tick / 3.0 { pred + (now - pred) / 16.0 } else { now };
+                        tk_build = build;
+                    }
+                }
+                o => host.gl.apply(o),
+            }
+        }
+        // BBLIT render_common: nothing is drawn without a snapshot, or with an empty or overflowed one (plan item 12)
+        if let (Some((_cam, base, xs, _cam8)), true) = (rec_cur.as_ref(), !plain_newer && bs_b.as_deref().is_some_and(|b| !b.prims.is_empty() && !b.overflow) && host.gl.r.is_some()) {
+            let work_t0 = std::time::Instant::now();   // RTLOG: the CPU time of this frame's blend + draw (2026-11-25)
+            // blend factor: time since the newest step x 30 (one step of latency); a camera cut (position or target jump
+            // over 1500 units) or no previous step = the newest step as it is
+            // BBLIT pacer.c M4f (alpha_vb): the blend factor for the frame's display time, the next vblank of the smoothed
+            // grid after now + 1 ms, not the start of rendering; up to ALPHA_MAX 1.3 (extrapolation past the tick)
+            let tnow = rt0.elapsed().as_secs_f64();
+            let tdisp = vbg.display_time(tnow);
+            let amax = 1.3;
+            // BBLIT m4_loop: no pair (A = NULL, B shown as is) across a level load or when the steps are over 3 ticks or
+            // under a quarter tick apart; alpha = (t - tb) / (tb - ta) on the tick grid (alpha_vb)
+            let tick = 1.0 / 30.0;
+            let pair_ok = match (pair_a, pair_b) { (Some(a), Some(b)) => a.2 == b.2 && b.0 - a.0 <= 3.0 * tick && b.0 - a.0 >= 0.25 * tick, _ => false };
+            let mut alpha = if !pair_ok { 1.0 }
+                else {
+                    let (a, b) = (pair_a.unwrap(), pair_b.unwrap());
+                    let (tb, ta) = (tk_t, if a.1 == tk_prev_build { tk_prev_t } else { tk_t - (b.0 - a.0) });
+                    (((tdisp - tb) / (tb - ta)).clamp(0.0, amax)) as f32
+                };
+            // T2 (advisor-approved deviation 2026-11-26, plan item 10): the shown game time (build - 1 + alpha) never goes
+            // back across a pair change: the new pair's alpha is at least the last shown alpha minus the build gap (BBLIT
+            // cannot step back because it presents nothing while its logic runs; our frames run on during it)
+            // T2 completion (advisor 2026-11-27): the floor also holds within the same build until the natural alpha catches
+            // up (the frame after a lifted one fell back), and resets when there is no pair
+            if let (Some(b), true) = (bs_b.as_deref(), pair_ok) {
+                if let Some((lb, la)) = shown_last {
+                    if b.build != lb { let floor = (la - b.build.wrapping_sub(lb) as f32).max(0.0); if alpha < floor { alpha = floor.min(amax as f32); } }
+                    else if alpha < la { alpha = la; }
+                }
+                shown_last = Some((b.build, alpha));
+            } else if !pair_ok { shown_last = None; }
+            host.gl.base = *base; host.gl.state.xscale3d = *xs;
+            let blend_ms = work_t0.elapsed().as_secs_f32() * 1000.0;
+            {
+                // BBLIT's frame: its passes into the frame being recorded, then the present
+                let b = bs_b.as_deref().unwrap();
+                let lvl = rec_hz.0;
+                let hz = render::haze::strength(lvl);
+                let top = bb_haze.top(b.level_gen, -b.ply[1] - (-800.0));
+                let r = host.gl.r.as_mut().unwrap();
+                let (gpu, rr, texs, _fog, size) = r.host_draw();
+                let ft0 = std::time::Instant::now();
+                let col = bb_haze.colour(if sim::env_var!("NOHZREAD").is_ok() { None } else { bb_draw.horizon_mean(gpu, rr, bs_a.as_deref(), b, alpha as f64, size) });
+                let ft1 = ft0.elapsed().as_secs_f32() * 1000.0;
+                let tex = |n: u32| texs.get(&n).map(|t| t.0);
+                let fi = render::bbdraw::FrameIn { a: bs_a.as_deref(), b, up: &bb_up, alpha: alpha as f64, cfg: &bb_cfg, tex: &tex, size, haze: hz, hz_top: top as f32, hz_col: col };
+                bb_draw.frame(gpu, rr, &fi);
+                let ft2 = ft0.elapsed().as_secs_f32() * 1000.0;
+                // FRAMESHOT=<dir>:<s>,<s>... (test aid 2026-11-27): the game's own frame (menu overlay included) read back at
+                // those seconds as <dir>/frame_<s>.rgba + .txt (w h), independent of window focus and screenshot tools
+                let shot = sim::env_var!("FRAMESHOT").ok().and_then(|v| { let (d, l) = v.split_once(':')?; let t = rt0.elapsed().as_secs_f64();
+                    thread_local! { static DONE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+                    l.split(',').find(|x| x.parse::<f64>().is_ok_and(|s| t >= s) && !DONE.with(|dn| dn.borrow().iter().any(|y| y == x))).map(|x| { DONE.with(|dn| dn.borrow_mut().push(x.to_string())); (d.to_string(), x.to_string()) }) });
+                if shot.is_some() { host.gl.capture = true; }
+                host.gl.present_frame(&[], &[]);
+                if let Some((d, x)) = shot { host.gl.capture = false; if let Some((w, h, px)) = host.gl.last_frame.as_ref() { let _ = std::fs::write(format!("{d}/frame_{x}.rgba"), px); let _ = std::fs::write(format!("{d}/frame_{x}.txt"), format!("{w} {h}")); eprintln!("[frameshot] {d}/frame_{x} {w}x{h}"); } }
+                if let Some(p) = period { pace_until(frame_t0 + p); }
+                // BBLIT P27 (render.c 3805-3868; plan item 3): per second, pair preparation and upload, frame draw and present
+                // (us avg/max) and the frames shown a vblank late (LOGSEC=1, as BBLIT's log_sec)
+                P27.with(|p| { let mut p = p.borrow_mut(); p.add(2, (ft2 - ft1) * 1000.0); p.add(3, (ft0.elapsed().as_secs_f32() * 1000.0 - ft2) * 1000.0); p.frames += 1;
+                    if p.t.elapsed().as_secs_f32() >= 1.0 { if sim::env_var!("LOGSEC").is_ok() {
+                        let f = |k: usize| format!("{:.0}/{:.0}", p.s[k].0 / p.s[k].2.max(1) as f32, p.s[k].1);
+                        eprintln!("P27 frames {} pairs {}: prep {} upload {} draw {} present {} us avg/max | missed vblank {}", p.frames, p.s[0].2, f(0), f(1), f(2), f(3), vbg.missed); }
+                        vbg.missed = 0; *p = P27S::default(); } });
+                // ALPHASTAT=1 (diagnostics): the shown game time (pair's build - 1 + alpha) advances by the same amount every
+                // frame when the motion is even; every 10 s the spread of its per-frame advance in steps (ideal 30 / refresh)
+                if sim::env_var!("ALPHASTAT").is_ok() {
+                    thread_local! { static PREVDBG: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
+                    thread_local! { static AS: std::cell::RefCell<(Option<f64>, Vec<f64>, Option<std::time::Instant>, u32)> = const { std::cell::RefCell::new((None, Vec::new(), None, 0)) }; }
+                    let gt = b.build as f64 - 1.0 + alpha as f64;
+                    AS.with(|st| { let mut st = st.borrow_mut(); let now = std::time::Instant::now();
+                        if let Some(l) = st.0 { let d = gt - l; if d.abs() < 2.0 { st.1.push(d); } else { st.3 += 1; }
+                            if d < 0.0 { eprintln!("[alphaback] prev [{}] gt {l:.4} d {d:.4} build {} alpha {alpha:.4} pair_ok {pair_ok} shown_last {shown_last:?} tdisp {tdisp:.5} tk_t {tk_t:.5} tk_prev ({tk_prev_build}, {tk_prev_t:.5})", PREVDBG.with(|p| p.borrow().clone()), b.build); } }
+                        PREVDBG.with(|p| *p.borrow_mut() = format!("build {} alpha {alpha:.4} pair_ok {pair_ok} shown_last {shown_last:?} tdisp {tdisp:.5} tk_t {tk_t:.5} tk_build {tk_build}", b.build));
+                        st.0 = Some(gt); if st.2.is_none() { st.2 = Some(now); }
+                        if now.duration_since(st.2.unwrap()).as_secs() >= 10 && !st.1.is_empty() {
+                            let mut v = std::mem::take(&mut st.1); v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                            let q = |f: f64| v[((v.len() - 1) as f64 * f) as usize];
+                            let back = v.iter().filter(|&&d| d < 0.0).count(); let zero = v.iter().filter(|&&d| d == 0.0).count();
+                            eprintln!("[alphastat] n {} advance per frame p1 {:.3} p10 {:.3} p50 {:.3} p90 {:.3} p99 {:.3}; backwards {back} still {zero} jumps {}", v.len(), q(0.01), q(0.1), q(0.5), q(0.9), q(0.99), st.3);
+                            st.2 = Some(now); st.3 = 0; }
+                    });
+                }
+                if bench.is_some() {
+                    let now = std::time::Instant::now();
+                    if let Some(l) = bench_last { let g = now.duration_since(l).as_secs_f32() * 1000.0; bench_frames += 1; if g > 3.6 { bench_slow += 1; } bench_max = bench_max.max(g); }
+                    bench_last = Some(now);
+                }
+                // FRAMELOG=1 (diagnostics): frames whose present-to-present gap passes 5 ms, with the parts (haze readback,
+                // + draw recording, + present)
+                if sim::env_var!("FRAMELOG").is_ok() {
+                    thread_local! { static LP: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) }; static T0: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) }; }
+                    let now = std::time::Instant::now();
+                    let t0 = T0.with(|t| { if t.get().is_none() { t.set(Some(now)); } t.get().unwrap() });
+                    if let Some(l) = LP.with(|l| l.replace(Some(now))) { let gap = now.duration_since(l).as_secs_f32() * 1000.0;
+                        if gap > 5.0 { eprintln!("[frame] t {:.2}s gap {gap:.1} ms: haze {ft1:.2} draw {:.2} present {:.2} verts {}", now.duration_since(t0).as_secs_f32(), ft2 - ft1, ft0.elapsed().as_secs_f32() * 1000.0 - ft2, b.verts.len()); } }
+                }
+            }
+            // without vsync the swap does not return on a vblank: no grid, the shown time is the frame's own clock (advisor)
+            if vsync { vbg.swapped(rt0.elapsed().as_secs_f64()); }
+            WORK.with(|w| w.borrow_mut().push((blend_ms, work_t0.elapsed().as_secs_f32() * 1000.0)));
+            plain = true;   // drawn this loop
+            stat.1 += 1;
+        }
+        if let Some(f) = latest { plain = true; plain_newer = true; host.io.hfr = None;
+            // FRAMESHOT on plain frames too (diagnostic; the same readback as the BBLIT branch)
+            let shot = sim::env_var!("FRAMESHOT").ok().and_then(|v| { let (d, l) = v.split_once(':')?; let t = rt0.elapsed().as_secs_f64();
+                thread_local! { static DONE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+                l.split(',').find(|x| x.parse::<f64>().is_ok_and(|s| t >= s) && !DONE.with(|dn| dn.borrow().iter().any(|y| y == x))).map(|x| { DONE.with(|dn| dn.borrow_mut().push(x.to_string())); (d.to_string(), x.to_string()) }) });
+            if shot.is_some() { host.gl.capture = true; }
+            host.gl.apply(f);
+            if let Some((d, x)) = shot { host.gl.capture = false; if let Some((w, h, px)) = host.gl.last_frame.as_ref() { let _ = std::fs::write(format!("{d}/plain_{x}.rgba"), px); let _ = std::fs::write(format!("{d}/plain_{x}.txt"), format!("{w} {h}")); eprintln!("[frameshot] {d}/plain_{x} {w}x{h}"); } } if sim::env_var!("HFRLOG2").is_ok() { eprintln!("[hfr2] t {:.4} PLAIN frame from the game thread", rt0.elapsed().as_secs_f64()); } }
+        if plain { stat.2 += 1; }
+        if host.io.hfr.is_some() { stat.1 += 1; }
+        if stat_t.elapsed().as_secs() >= 1 && sim::env_var!("RTLOG").is_ok() {
+            gaps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let q = |f: f32| gaps.get(((gaps.len() as f32 - 1.0) * f) as usize).copied().unwrap_or(0.0);
+            eprintln!("[rt] snapshots {} blended {} plain {} gap ms p50 {:.2} p90 {:.2} max {:.2}", stat.0, stat.1, stat.2, q(0.5), q(0.9), q(1.0));
+            WORK.with(|w| { let mut v = w.borrow_mut(); if !v.is_empty() {
+                let mut b: Vec<f32> = v.iter().map(|x| x.0).collect(); let mut t: Vec<f32> = v.iter().map(|x| x.1).collect();
+                b.sort_by(|x, y| x.partial_cmp(y).unwrap()); t.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                let pq = |a: &Vec<f32>, f: f32| a[((a.len() as f32 - 1.0) * f) as usize];
+                eprintln!("[rt] work ms: blend p50 {:.2} p90 {:.2} max {:.2}; blend+draw+present p50 {:.2} p90 {:.2} max {:.2}", pq(&b, 0.5), pq(&b, 0.9), pq(&b, 1.0), pq(&t, 0.5), pq(&t, 0.9), pq(&t, 1.0));
+                v.clear(); } });
+            SPLIT.with(|w| { let mut v = w.borrow_mut(); if !v.is_empty() {
+                let mut a: Vec<f32> = v.iter().map(|x| x.0).collect(); let mut b: Vec<f32> = v.iter().map(|x| x.1).collect();
+                a.sort_by(|x, y| x.partial_cmp(y).unwrap()); b.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                eprintln!("[rt] split ms: positions p50 {:.2} p90 {:.2}; gl replay p50 {:.2} p90 {:.2}; calls {}", a[a.len() / 2], a[a.len() * 9 / 10], b[b.len() / 2], b[b.len() * 9 / 10], rec_cur.as_ref().map_or(0, |c| c.0.len()));
+                v.clear(); } });
+            stat = (0, 0, 0); stat_t = std::time::Instant::now(); gaps.clear();
+        }
+        let dump = sim::env_var!("RTDUMP").ok();
+        if dump.is_some() && host.io.hfr.is_some() { nframes += 1; host.gl.capture = nframes == 300; }
+        let drew = false;   // (the old HFR=1 in-between draw is gone with the copy pass)
+        if drew { let now = std::time::Instant::now(); if let Some(l) = last_draw { gaps.push(now.duration_since(l).as_secs_f32() * 1000.0); } last_draw = Some(now); }
+        if !plain && !drew { std::thread::sleep(std::time::Duration::from_millis(1)); }
+        if let (Some(p), true) = (dump.as_ref(), nframes == 300) { if let Some((fw, fh, px)) = host.gl.last_frame.take() { let _ = std::fs::write(format!("{p}_{fw}x{fh}.rgba"), &px); eprintln!("RTDUMP {p} {fw}x{fh}"); } host.gl.capture = false; }
+    }
+}

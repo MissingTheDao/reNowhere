@@ -1,0 +1,17 @@
+[package]
+name = "upscale"
+version = "0.1.0"
+edition = "2021"
+description = "Game-agnostic 4x ESRGAN texture upscaler on wgpu (fp32), the release replacement of the ComfyUI pipeline"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "renowhere-upscale"
+path = "src/main.rs"
+
+[dependencies]
+wgpu = "30.0.1"       # already in the tree (retro-wgpu); advisor 2026-11-27
+pollster = "1.0.1"    # already in the tree
+bytemuck = "1"        # already in the tree

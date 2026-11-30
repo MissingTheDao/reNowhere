@@ -1,0 +1,43 @@
+# forced signatures for the level-loader re-decompile (module 4 step 2, 2026-11-24): the C runtime the loader calls,
+# so Ghidra keeps every pushed argument at the call sites (types as in gl_protos.txt; "..." = varargs)
+00420d10 ptr ptr int int int
+00458480 ptr int ...
+0044fe80 int ptr int
+0044fdc0 int int int
+00451230 int
+0044fc30 uint
+0044fd70 ptr
+00450490 ptr ptr ...
+00450580 ptr ptr ...
+00451600 int ptr
+00450ac0 ptr
+00451810 ptr uint uint ptr
+00450f40 double int
+00451e00 int ptr int
+00451a90 ptr ptr uint
+0041e0e0 ptr uint
+0042e7a0 int ptr
+# native boot (2026-11-24, step4/BOOT_GEN.md): C stdio streams and helpers the boot calls
+004508f0 ptr uint uint ptr
+004505c0 ptr uint uint ptr
+00450740 ptr ptr
+00450500 ptr
+004501d0 ptr int int
+00450270 ptr
+00450a30 ptr
+00450da0 ptr int ptr
+00450d50 ptr ptr ...
+004508e0 ptr
+00451a50 ptr ...
+00450800 uint
+00450760 ptr
+00408f70
+# module 5 music slice (2026-11-24)
+004511a0 int
+00450420 ptr ptr ...
+004019a0 int ptr
+00401330 ptr
+0044e910 ptr ptr ptr
+00401910 ptr
+00401000 ptr ptr ptr ptr ptr uint
+004014f0 ptr int int

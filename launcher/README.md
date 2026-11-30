@@ -1,0 +1,86 @@
+# reNowhere launcher (`renowhere`)
+
+The release front door. **First start:** a small window asks for the user's Bugs Bunny: Lost in Time PC CD (an `.iso`
+or the folder of the inserted/mounted disc; drag and drop works too), identifies it against `src/manifest.rs` (names,
+sizes, FNV-1a 64 of every file; no game data in the repo), copies the files the port needs with a hash check, starts
+the game once briefly to fetch its title art (the logo and the settings-menu frame, kept by content hash), and asks
+about texture upscaling. **Later starts:** a quick check (sizes and the `bugs.exe` hash), then the game starts
+directly. `renowhere --setup` opens the setup again.
+
+Advisor rulings 2026-11-27 (design: side-session notes `launcher-design.md`): own ISO 9660 reader with Joliet
+(no dependency), SDL3 2D renderer and fontdue (both already in the tree), the disc's `ScrnBgEn.bmp` as background
+as soon as the disc is identified, title capture never blocks setup, upscaler = own wgpu runner later (hook below).
+
+## What goes where
+Data root: `$RENOWHERE_HOME`, else `$XDG_DATA_HOME/renowhere` (`~/.local/share/renowhere`) on Linux,
+`%APPDATA%\renowhere` on Windows. The same root the game already uses for `saves/` and `texpack/`.
+
+| Path | Content |
+|---|---|
+| `run/game/{bin,bze,data,speeches,track}`, `run/game/ScrnBgEn.bmp` | copied from the disc's `Datas/` |
+| `work/` | empty; the game runs with this as its folder so its built-in `../run/game/bin/bugs.exe` resolves |
+| `art/<hash>.rgba` | the four title textures from the capture run |
+| `launcher.cfg` | `disc=`, `setup=done`, `upscale=kept/original/skipped/done` |
+| `saves/`, `texpack/` | as before (the game's own) |
+
+The game is started as `<game> "bugs.exe /OPENGL"` (no recording: it builds its machine profile from this computer,
+render/src/profile.rs, main session bd50688) with `GAMEDIR`, `TEXPACK`, `RENOWHERE_SAVES`
+set; the user's settings file `saves/renowhere.cfg` (formerly `port.cfg`, still read when the new one is missing) applies as usual. On Linux the launcher `exec`s the game (one process); on Windows it waits
+for it and exits with its code.
+
+## Game program
+`$RENOWHERE_GAME`, else `renowhere-game` next to the launcher, else `examples/rplay` next to it (a developer build:
+`target/release/renowhere` + `target/release/examples/rplay`).
+
+"Building the game" for a release = preparing the data from the disc (above); the program itself comes prebuilt or
+from `cargo build --release -p launcher --example rplay`. Whether a binary containing the translated code may be
+distributed at all is the user's open decision (see the release questions); nothing here is public.
+
+## Frame and colours
+The launcher draws the same frame as the game's title and pause menus (user 2026-11-27: "match the game"): the
+public-domain Cleland ornament `port4/render/assets/frame/cleland_768x446.rgba` (provenance and the release caveat in
+its README.txt), 9-slice with the game's proportions (border band 1/8 of the panel height), and the game's menu colours
+(gold 174,135,53; selection light gold 226,180,82; text grey 200,192,192; navy 0,0,13). The user's earlier frame retraces
+are no longer used (they stay in git history); the launcher writes nothing into the texture pack.
+
+## Texture reading and upscaling
+`renowhere-texdump` (crate `port4/texdump`, advisor 2026-11-27) reads the textures with the game's own translated code,
+headless: per level it boots the level (as `rboot`) without a renderer and runs the original main loop for 14 s
+(the dev dump's window), keeping every upload as `<fnv16>_<w>x<h>.rgba` (the pack key). `--all` runs levels 1..62 in
+4 processes. Gate 2026-11-27: 4107 keys, identical to `dump.sh` (none missing, none extra), 3 min 34 s on the CPU,
+no window, no GPU. Level 0 = the title: the launcher's title capture uses it (the 4 logo/frame textures), with the
+game window as fallback.
+
+Upscale step = `renowhere-texdump --all` into `<root>/texdump`, then `renowhere-upscale <texture dir> <texpack>
+<model>` (crate `port4/upscale`, game-agnostic library + this binary): 4x-UltraSharp (ESRGAN layout, 351 convs) in fp32
+on wgpu, no ComfyUI/Python. Only RGB goes through the model (transparent texels' colour bled first, pad 8 edge, as the
+dev script upscale2.py); alpha = the source alpha nearest x4 (PS1 semi-transparency codes exact). Textures up to 160 px
+whole, larger ones in tiles of 112 + 32 context. Resumable (existing outputs skipped, .part + rename); stdout
+`progress <done> <total>`; exit 3 = no usable GPU (the launcher says so and offers Skip).
+Gates (advisor 2026-11-27, a frozen local reference of 30 textures + MANIFEST): RGB max abs <= 1 vs
+upscale2.py on 30 textures incl. 4 x 512x512 tiled (seam band max abs 1; 128 + 16 tiles failed with 8..14), alpha
+byte-exact; the full 4107 in 7 min 48 s on an RX 9070 XT; vs the user's pack (3844 newer entries) RGB max abs <= 2.
+
+The model: 4x-UltraSharp by Kim2091, CC BY-NC-SA 4.0 (non-commercial, credit the author). Not bundled. When the user
+chooses Upscale and `<root>/models/4x-UltraSharp.safetensors` is missing, a screen names model, author, source and
+licence and offers Download (curl / curl.exe by argv, `--proto =https`, pinned commit URL in setup.rs MODEL_URL, .part,
+sha256 `36a340b5…bcbc` checked, then renamed), Choose file (same check) or Skip. Public release: licence question open
+(NEEDS USER).
+
+## Windows notes (not tested yet; N150)
+- Build: `cargo build --release -p launcher -p texdump` and `cargo build --release -p render --example rplay`; ship
+  `renowhere.exe`, `rplay.exe` renamed `renowhere-game.exe`, `renowhere-texdump.exe`, and `SDL3.dll` in one folder (sdl3-sys links SDL3
+  dynamically, as the N150 rplay builds do). No installer: a zip.
+- Data goes to `%APPDATA%\renowhere`; the file and folder pickers are the native Windows dialogs (SDL3).
+- A mounted ISO (double-click in Explorer) is a drive letter: "Disc folder…" on `E:\` works as well as the image.
+- Check on the N150: the DPI-aware window (SDL_WINDOW_HIGH_PIXEL_DENSITY), the dialogs, the title capture window,
+  and that `renowhere-game.exe` finds `../run/game/bin/bugs.exe` from `work\` (the GAMEDIR change makes this moot).
+- The game's console window: build the game with the Windows GUI subsystem for a release, or the launcher should
+  start it with `CREATE_NO_WINDOW` (not done yet).
+
+## Development
+- `renowhere --make-manifest <iso> "<name>"` prints a `Disc` entry for `src/manifest.rs`.
+- Tests (need the user's ISO, local): `cargo test --release -p launcher` (ISO listing, extraction into
+  a scratch home given by `RENOWHERE_TEST_HOME`).
+- Drafts: `spec/*.md` went to the local model; `iso.rs`, `setup.rs`, `art.rs`, `gfx.rs`, `ui.rs` were reviewed and
+  partly rewritten (marked in each file's header).

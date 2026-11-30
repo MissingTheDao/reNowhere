@@ -1,0 +1,13 @@
+[package]
+name = "texdump"
+version = "0.1.0"
+edition = "2021"
+description = "reNowhere: every texture the game uploads per level, without a window (the game's own code)"
+
+[[bin]]
+name = "renowhere-texdump"
+path = "src/main.rs"
+
+[dependencies]
+sim = { path = "../sim" }
+render = { path = "../render" }

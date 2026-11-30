@@ -1,0 +1,9 @@
+refpatch 1
+src 54c38501ccf0e133d891e55a4fdfbcf69601648431cf6a0cd8c99637fae066a6
+out c0cca81ac09632b0c1f86ac92b2a335b3c69798d1e8b9c1bdc7c77f0a32205cc
+lines 51
+:
+=2-36
+: @37.0.11 "HOST_HUD_VIEW()" @37.23.61
+: @38.0.11 "HOST_HUD_VIEW(" @40.64.69 @38.27.60
+=39-51

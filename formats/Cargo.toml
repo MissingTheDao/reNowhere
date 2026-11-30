@@ -1,0 +1,7 @@
+[package]
+name = "formats"
+version = "0.1.0"
+edition = "2021"
+description = "reNowhere step 4: the game's file formats"
+
+[dependencies]

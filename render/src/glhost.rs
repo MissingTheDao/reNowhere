@@ -1,0 +1,872 @@
+//! GL 1.1 calls from the game's entry-point slots (stack words) onto retro-gl11 (module 4 backend 1). Drafted by the local
+//! model from tools/ai_specs/glhost_rs.md; review fixes by Claude: float arguments decoded from the words (the draft read
+//! them as addresses), ub colours take the low byte, the listed no-op functions, Vertex/Op import, named unmapped panic.
+use retro_gl11::state::{State, Vertex, Op};
+/// GL output sent to another thread instead of the local renderer (two-thread rplay, step4/HIRES_HFR.md stage 3):
+/// the only three points where the GL host touches the renderer
+pub enum GlOut {
+    Tex { name: u32, w: u32, h: u32, rgba: Vec<u8> },
+    Del(u32),
+    Frame { v: Vec<Vertex>, ops: Vec<Op>, proj: [f32; 16], vp: (i32, i32, i32, i32), base: Option<(u32, u32)> },
+    /// HFR rebuild: one step's GL calls (recorder mode), replayed and blended on the render thread
+    Rec { cam: [i32; 6], base: Option<(u32, u32)>, xs: f32, /** the game camera (crate::hfrcam) */ cam8: Option<[u32; 8]>, /** level id [[0x52fd00]+0x10000], Bugs' position y (crate::haze) and the level-load counter (renderhost::LEVEL_GEN) */ hz: (u32, i32, u32), /** the game's build counter [0x4b18fc] (BBLIT build_id) */ build: u32, /** BBLIT's snapshot of the step (BBGPU=1; crate::bbsnap) */ snap: Option<Box<crate::bbsnap::Snapshot>> },
+}
+/// a recorded GL call: its name and words; glVertex3fv is resolved to (x, y, z, key)
+/// present with the startup-logo fill (crate::splash, BBLIT splash.c): a pillarboxed frame without 3D geometry (the startup
+/// logos; in this port they are recorded frames too, so BBLIT's "before the first recorded frame" does not apply) gets its bars filled with the colour measured on the previous frame; this frame is captured and measured. `capture`:
+/// the caller wants the image as well. SPLASHFILL=0 = off.
+/// a frame that is one flat picture (the startup logos are one textured quad at a single depth): at most 24 vertices,
+/// all at the same depth
+fn image_frame(v: &[retro_gl11::state::Vertex]) -> bool { !v.is_empty() && v.len() <= 24 && v.iter().all(|q| q.pos[2] == v[0].pos[2]) }
+fn present_splash(r: &mut GlRenderer, splash: &mut Option<([f32; 3], u32, u32, u32, u32)>, done: bool, vp: (i32, i32, i32, i32), capture: bool) -> Result<Option<retro_wgpu::Image>, String> {
+    let (iw, _) = r.internal_size();
+    let pill = !done && vp.0 > 0 && crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && sim::env_var!("SPLASHFILL").as_deref() != Ok("0");
+    if sim::env_var!("SPLASHLOG").is_ok() { eprintln!("SPLASH vp {:?} internal {:?} surface {:?} done {} pill {} fill {:?}", vp, r.internal_size(), r.surface_size(), done, pill, splash); }
+    if pill {
+        if let Some((rgb, l, rr, tp, bt)) = *splash {
+            let (sw, sh) = r.surface_size(); let (sw, sh) = (sw as f32, sh as f32);
+            let c = [rgb[0], rgb[1], rgb[2], 1.0];
+            let q = |x0: f32, x1: f32| { let v = |x: f32, y: f32| retro_gl11::render::OverlayVertex { pos: [x, y], color: c, uv: [0.0, 0.0] }; [v(x0, 0.0), v(x1, 0.0), v(x1, sh), v(x0, 0.0), v(x1, sh), v(x0, sh)] };
+            let qy = |x0: f32, x1: f32, y0: f32, y1: f32| { let v = |x: f32, y: f32| retro_gl11::render::OverlayVertex { pos: [x, y], color: c, uv: [0.0, 0.0] }; [v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y0), v(x1, y1), v(x0, y1)] };
+            let mut t = Vec::new(); t.extend(q(0.0, l as f32)); t.extend(q(rr as f32, sw));
+            if tp > 0 { t.extend(qy(l as f32, rr as f32, 0.0, tp as f32)); }
+            if (bt as f32) < sh { t.extend(qy(l as f32, rr as f32, bt as f32, sh)); }
+            r.overlay(None, &t);
+        }
+    } else { *splash = None; }
+    let res = r.present_capture(pill || capture);
+    if let (true, Ok(Some(img))) = (pill, res.as_ref()) {
+        let sx = img.width as f64 / iw.max(1) as f64;
+        let (x0, x1) = ((vp.0 as f64 * sx).round() as u32, ((vp.0 + vp.2) as f64 * sx).round() as u32);
+        let new = crate::splash::analyse(&img.rgba, img.width, img.height, x0, x1);
+        // the filled border reads as background next frame: keep the widest border while the colour stays
+        *splash = match (*splash, new) {
+            (Some((c0, l0, r0, t0, b0)), Some((c, l, rr, tp, bt))) if (0..3).all(|k| (c0[k] - c[k]).abs() < 0.02) => Some((c, l.max(l0), rr.min(r0), tp.max(t0), bt.min(b0))),
+            (_, n) => n,
+        };
+    }
+    if capture { res } else { res.map(|_| None) }
+}
+/// BBLIT's variant_mode (render.c scan_variants): texture `t`'s PS1 semi-transparency mode 0..=3 when it is a variant
+/// texture (its slot's mode word 0x52fd72 + 48 t is the mode and its own variant pointer 0x52fd74 + 48 t + 4 mode points
+/// back at it, t within the slot count 0x4b1c90 capped at 0x7cb), else -1
+// BBLIT glrec.c bb_tex_seq: a texture name's last level-0 upload number (0 = never), for the variant scan
+thread_local! { static TEX_SEQ: std::cell::RefCell<(Vec<u32>, u32)> = std::cell::RefCell::new((vec![0; 0x800], 0)); }
+// BBLIT's variant table and the build it was scanned for
+thread_local! { static VARIANTS: std::cell::RefCell<(u32, Vec<i8>)> = std::cell::RefCell::new((u32::MAX, vec![-1; 0x800])); }
+/// BBLIT scan_variants (render.c 1642), once per build: for every base texture id 1..=min([0x4b1c90], 0x7cb) and mode
+/// 0..3, its variant v = [0x52fd74 + 48 id + 4 abr] counts when v's slot mode [0x52fd72 + 48 v] is that mode, v refers to
+/// itself, and v is the id itself or was uploaded after it (bb_tex_seq)
+pub fn scan_variants(mem: &Mem) -> Vec<i8> {
+    let build = mem.u32(0x4b18fc);
+    VARIANTS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 == build { return c.1.clone(); }
+        c.0 = build;
+        let mut vm = vec![-1i8; 0x800];
+        let max = mem.u32(0x4b1c90).min(0x7cb);
+        TEX_SEQ.with(|q| {
+            let q = q.borrow();
+            for id in 1..=max { for abr in 0..4u32 {
+                let v = mem.u32(0x52fd74 + 48 * id + 4 * abr);
+                if v == 0 || v >= 0x800 || mem.i16(0x52fd72 + 48 * v) != abr as i16 || mem.u32(0x52fd74 + 48 * v + 4 * abr) != v { continue; }
+                if v == id || q.0[v as usize] > q.0[id as usize] { vm[v as usize] = abr as i8; }
+            } }
+        });
+        c.1 = vm.clone();
+        vm
+    })
+}
+
+fn variant_mode(mem: &Mem, t: u32) -> i16 {
+    if t >= 0x800 { return -1; }
+    let _ = scan_variants(mem);
+    VARIANTS.with(|c| c.borrow().1[t as usize] as i16)
+}
+/// what the list of the open primitive depends on (BBLIT render.c prim_list)
+#[derive(Default, Clone, Copy)]
+struct PrimFacts { begin: usize, n: u32, quads: bool, world: bool, tag: Option<u32>, decal: bool, trans: bool, shadow: bool, sky: bool, abr2: bool, abr: i8, kind: u8, nofog: bool }
+use retro_gl11::render::GlRenderer;
+use std::collections::HashMap;
+use sim::mem::Mem;
+
+/// the PS1 preset (PLAN 7c, port.cfg preset=ps1 / PRESET=ps1, read at start)
+/// the process's monotonic time base shared by the game and render threads (snapshot publish times, the pacer)
+pub fn t0() -> std::time::Instant { static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new(); *T0.get_or_init(std::time::Instant::now) }
+pub static PS1: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub struct GlHost {
+    pub state: State,
+    pub r: Option<GlRenderer>,
+    names: HashMap<u32, String>,
+    pub last_frame: Option<(u32, u32, Vec<u8>)>,
+    /// wglSwapBuffers calls so far (a step with more than one = the loader's progress frames)
+    pub swaps: u32,
+    /// called with every captured frame (w, h, rgba) at its swap (rrun saves frames by the step running then)
+    pub on_frame: Option<Box<dyn FnMut(u32, u32, &[u8])>>,
+    /// widescreen's 4:3 pass: GL calls are dropped (0 returned) while set
+    pub mute: bool,
+    /// recorder mode (HFR rebuild, game thread): calls are recorded and sent as GlOut::Rec at the swap; texture uploads
+    /// still go out as GlOut::Tex
+    pub rec_mode: bool,
+    /// the camera of the frame being recorded (set by the host before the picture draw)
+    pub rec_cam: [i32; 6],
+    /// vertex identity for tick interpolation (2026-11-24, HFR rebuild; scheme from BBLIT-Remaster's notes): per engine
+    /// vertex-pool index (pool 0x734de0, 16 bytes per entry, 35000 entries; fill counter 0x623654) the writer's key
+    /// (object / part / room pointer, tag in the low bits) and the index within that write; set by the host around the
+    /// writer slots, cleared at each frame preparation
+    pub pool_obj: Vec<u32>,
+    /// BBLIT's vertex tag per pool entry (mark.h: 0 NONE, 1 BLOCK, 2 PART, 3 ACTOR, 4 SHADOW, 5 HUD3D, 6 BB, 7 TEXT, 8 OVL,
+    /// 9 BARS, 10 HUDBAR), set by the writer slot over the range it fills (mark.c w_post); cleared per build
+    pub pool_tag: Vec<u8>,
+    /// BBLIT's recorder (BBGPU=1), its shadow GL state carried from step to step
+    pub bbrec: Option<crate::bbsnap::Recorder>,
+    pub pool_local: Vec<u16>,
+    /// per pool index the part writer's caller (BBLIT mark.c by return address): 1 actor (0x44c4b0), 2 shadow (0x44bb50),
+    /// 3 3D HUD (0x44b370), 4 other part (0x40e790); 0 = not a part
+    pub pool_kind: Vec<u8>,
+    /// keys of this frame's vertices in draw order (KEYSTAT diagnostics / the recorder)
+    pub frame_keys: Vec<u64>,
+    /// the first recorded frame has arrived (rplay): the startup logos are over (crate::splash)
+    pub splash_done: bool,
+    /// the frame's colour scale before the per-texture exception (scale_for)
+    pub scale_base: f32,
+    /// inside a PS1-path primitive (rnPs1)
+    ps1_path: bool,
+    /// the engine's vertex fog is off in this frame (the widescreen copies; renderhost r_fog_post): our per-pixel fog applies
+    pub fog_on: bool,
+    /// the startup-logo fill of the last pillarboxed plain frame: colour, left fill end, right fill start (output pixels)
+    splash: Option<([f32; 3], u32, u32, u32, u32)>,
+    /// the camera (0x52fce0, 8 words) when this frame's first actor vertex was drawn (crate::decal::classify_frame)
+    frame_cam: Option<[u32; 8]>,
+    /// the fog range D ([0x4efb40]) when this frame's first world vertex was drawn (BBLIT fog: 0.75 D .. D)
+    frame_fog_d: Option<i32>,
+    pf: PrimFacts,
+    prev_keys: Option<std::collections::HashSet<u64>>,
+    /// high resolution (step4/HIRES_HFR.md A, 2026-11-24): the size the game draws for (its client / wide output size);
+    /// the renderer's internal size may be larger, and the game's viewport is scaled from this size to it at the swap
+    pub base: Option<(u32, u32)>,
+    /// set: GL output goes to this channel instead of `r` (the simulation thread of the two-thread rplay)
+    pub sink: Option<std::sync::mpsc::Sender<GlOut>>,
+    pub capture: bool,
+    /// GL calls by name (diagnostics, hand-written)
+    pub counts: std::collections::BTreeMap<String, u32>,
+    /// BBLIT probe.c c8_draw's `ours` for this step: skip flag 0x4b1d00 clear and prims 0x4e5e40 > 0 (set by the repaint)
+    pub ours: bool,
+    /// BBLIT bb_gl_sink: true only while the draw 0x4124b0 runs in an `ours` step; the recorder records only then, all
+    /// other calls are the game's own frame (logos, loading pictures; 2026-11-27, advisor: the loading screens were lost)
+    pub rec_window: bool,
+}
+
+/// GL names of the title's plaques / its menu panel pieces (shared: the HFR2 render thread replays the colour calls)
+thread_local! { static PLAQUE_SCALE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) }; }
+thread_local! { static PLAQUE_PRIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+static PLAQUES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// plaque texture sizes (name, w, h): the uv ends go to the edge texels' centres
+static PLAQUE_WH: std::sync::Mutex<Vec<(u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+static PANELS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// plaques replaced by the texture pack: drawn with their own colours (no PS1 2x)
+static PACKED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// textures uploaded converted to their PS1 colours (variant modes 0, 1, 3): BBLIT draws them in its PS1 path, whose gain is
+/// ps1_gain 2.0 instead of ps1_light 1.8 (render.c: g = u_gain; title light beams measured: 98 = BBLIT)
+static PS1VAR: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// the title's own menu frame under the port menu (user 2026-11-26 screenshot: two frames): its vertices are dropped
+fn hide_panel(t: u32) -> bool { crate::menuhost::OPEN_FLAG.load(std::sync::atomic::Ordering::Relaxed) && set_has(&PANELS, t) }
+fn set_has(s: &std::sync::Mutex<Vec<u32>>, n: u32) -> bool { s.lock().unwrap().contains(&n) }
+/// a title plaque texture (the logo and menu panel art, crate::menudraw::is_plaque)
+pub fn is_plaque_tex(t: u32) -> bool { set_has(&PLAQUES, t) }
+/// a piece of the title's menu panel (the two 128x128 plaque textures; the snapshot path's draw needs it too)
+pub fn is_panel_tex(t: u32) -> bool { set_has(&PANELS, t) }
+/// the GL name bit of a variant texture's unconverted copy (as the engine uploaded it; BBLIT's fragment shader converts)
+pub const RAW_TEX: u32 = 0x4000_0000;
+/// BBLIT's GPU path on (BBGPU=1, read at start): the swap also builds BBLIT's snapshot (GPU blend step 3)
+pub static BBGPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn set_put(s: &std::sync::Mutex<Vec<u32>>, n: u32, on: bool) { let mut v = s.lock().unwrap(); v.retain(|&x| x != n); if on { v.push(n); } }
+thread_local! { static PANELV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+/// glClear count: the frame id for crate::decal's per-frame table
+static DLF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+impl GlHost {
+    pub fn new(glslots_tsv: &str, r: Option<GlRenderer>) -> GlHost {
+        let mut names = HashMap::new();
+        let lines = glslots_tsv.lines().skip(1);
+        for line in lines {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() == 2 {
+                let slot = u32::from_str_radix(parts[0], 16).unwrap();
+                names.insert(slot, parts[1].to_string());
+            }
+        }
+        GlHost {
+            state: State::new(),
+            r,
+            names,
+            last_frame: None,
+            swaps: 0,
+            on_frame: None,
+            mute: false,
+            rec_mode: false,
+            rec_cam: [0; 6],
+            pool_obj: vec![0; 35016],
+            pool_tag: vec![0; 35016],
+            bbrec: None,
+            pool_local: vec![0; 35016],
+            pool_kind: vec![0; 35016],
+            frame_keys: Vec::new(),
+            splash_done: false,
+            scale_base: 1.0,
+            ps1_path: false,
+            fog_on: false,
+            splash: None,
+            frame_cam: None,
+            frame_fog_d: None,
+            pf: PrimFacts::default(),
+            prev_keys: None,
+            base: None,
+            sink: None,
+            capture: false,
+            counts: Default::default(),
+            ours: false,
+            rec_window: false,
+        }
+    }
+
+    pub fn is_gl_slot(&self, slot: u32) -> bool {
+        self.names.contains_key(&slot)
+    }
+
+    /// render thread: apply one message from the simulation thread's sink to this host's renderer
+    pub fn apply(&mut self, out: GlOut) {
+        let Some(r) = self.r.as_mut() else { return };
+        match out {
+            GlOut::Tex { name, w, h, rgba } => { let _ = r.tex_image(name, w, h, &rgba); }
+            GlOut::Del(name) => r.delete_texture(name),
+            GlOut::Rec { .. } => {}   // replayed by the render thread (rplay)
+            GlOut::Frame { v, ops, proj, vp: (x, y, w, h), base } => {
+                let vp = match base {
+                    Some((bw, bh)) if bw > 0 && bh > 0 && r.internal_size() != (bw, bh) => {
+                        let (iw, ih) = r.internal_size();
+                        let (sx, sy) = (iw as f64 / bw as f64, ih as f64 / bh as f64);
+                        ((x as f64 * sx).round() as i32, (y as f64 * sy).round() as i32, (w as f64 * sx).round() as i32, (h as f64 * sy).round() as i32)
+                    }
+                    _ => (x, y, w, h),
+                };
+                r.frame(&v, &ops, &proj, vp);
+                crate::menudraw::draw(r); crate::padglyph::draw(r);   // the port settings menu overlay (PLAN 7d)
+                let res = present_splash(r, &mut self.splash, !image_frame(&v), vp, self.capture);
+                if let Ok(Some(img)) = &res { self.last_frame = Some((img.width, img.height, img.rgba.clone())); }   // FRAMESHOT
+                if let Err(e) = res { thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } N.with(|c| { c.set(c.get() + 1); if c.get() <= 5 || c.get() % 500 == 0 { eprintln!("[gl] present failed ({}x): {e}", c.get()); } }); }
+                self.swaps += 1;
+            }
+        }
+    }
+    pub fn call(&mut self, mem: &Mem, slot: u32, w: &[u32]) -> u32 {
+        if self.mute { return 0; }
+        let name = match self.names.get(&slot) { Some(n) => n.clone(), None => panic!("glhost: unmapped GL slot {slot:08x}") };
+        // the PS1 preset (PLAN 7c, Research F15), set at each frame's clear: point sampling; the PS1's 2x texture
+        // modulation (vertex / 128 vs the PC's / 256) in gameplay only, cutscenes (letterbox counter game+0x10076) keep
+        // the PC lighting
+        if name == "glClear" { DLF.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        // PS1 brightness outside the PS1 style (settings ps1_light, on by default; BBLIT-Remaster's ps1_light=18): world
+        // vertex colours x 1.8 in gameplay, 2D/sprites unchanged (the state scales only vertices with a z); PS1LIGHT=0 = off
+        // R2 (2026-11-30): decided at every frame's clear, 1.0 when the conditions fail (it was only ever set to 1.8, so a
+        // loading picture inherited the scene before it: brightness differed per picture and per path)
+        if name == "glClear" && !PS1.load(std::sync::atomic::Ordering::Relaxed) { self.set_color_scale(1.0); }
+        if name == "glClear" && !PS1.load(std::sync::atomic::Ordering::Relaxed) && crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed)
+            && sim::env_var!("PS1LIGHT").as_deref() != Ok("0")
+            // only in BBLIT's steps (`ours`): the game's own frames (logos, loading pictures) are never brightened in BBLIT
+            // (2026-11-27, user: "recheck all loading screens for ps1 brightness": the docks picture came out x1.53)
+            && self.ours
+            // not on the startup logos (user 2026-11-26: "logos are too bright"; they come before the title scene loads)
+            && (crate::menuhost::IN_LEVEL.load(std::sync::atomic::Ordering::Relaxed) || crate::menuhost::title_loaded()) {
+            // BBLIT applies it to all world geometry (title scene and cutscenes too); only the title's plaques stay neutral
+            // (below, at the plaque's vertices; user 2026-11-26: "the title screen is for sure not bright enough")
+            self.set_color_scale(1.8);
+        }
+        // the PS1 semi-transparency modes (crate::ps1blend): the PS1 style and, by default, the playable build (BBLIT parity)
+        if name == "glClear" { crate::ps1blend::frame_start(self); }
+        if name == "glClear" && PS1.load(std::sync::atomic::Ordering::Relaxed) {
+            let game = mem.u32(0x52fd00);
+            let cut = game != 0 && mem.u8(game + 0x10076) != 0 || !crate::menuhost::IN_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
+            // PS1NEAREST / PS1SCALE / PS1SNAP = 0 (diagnostics, 2026-11-25): one part of the preset off
+            let off = |k: &str| std::env::var(k).as_deref() == Ok("0");
+            if off("PS1NEAREST") { self.state.nearest = false; } else { self.set_nearest(false); }
+            // the 2x modulation only in BBLIT's steps: the game's own frames (loading pictures) keep their colours (2026-11-27)
+            self.set_color_scale(if cut || off("PS1SCALE") || !self.ours { 1.0 } else { 2.0 });
+            // integer vertex positions on the game's screen (the PS1's vertex snapping)
+            let snap = !off("PS1SNAP");
+            self.state.snap = snap;
+        }
+        *self.counts.entry(name.clone()).or_insert(0) += 1;
+        if name.starts_with("glColor") && sim::env_var!("PANELLOG").is_ok() && set_has(&PLAQUES, self.state.bound_texture()) { eprintln!("PCOL {name} {:x?}", w); }
+        // GLPROG=<n> (diagnostics, hand-written): every n GL calls, the entry counts of the texture path so far
+        if let Some(every) = sim::env_var!("GLPROG").ok().and_then(|v| v.parse::<u32>().ok()) {
+            let tot: u32 = self.counts.values().sum();
+            if tot % every.max(1) == 0 {
+                let e = sim::gen::ENTRIES.with(|e| e.borrow().as_ref().map(|m| [0x422a40u32, 0x423490, 0x421770, 0x420d10, 0x4238e0].map(|f| m.get(&f).copied().unwrap_or(0))));
+                eprintln!("GLPROG {tot} calls, last {name}, entries 422a40/423490/421770/420d10/4238e0 = {e:?}");
+            }
+        }
+        // GLLOG=<n> (diagnostics, hand-written): the first n calls with their words (floats shown as f32)
+        if let Some(n) = sim::env_var!("GLLOG").ok().and_then(|v| v.parse::<u32>().ok()) {
+            let tot: u32 = self.counts.values().sum();
+            if tot <= n { eprintln!("GLLOG {tot} {name} {:x?} f{:?}", w, w.iter().take(4).map(|&x| f32::from_bits(x)).collect::<Vec<_>>()); }
+        }
+        // GLREC=<dir> (hand-written, 2026-11-24): the whole stream as text for the Mesa GL replayer (tools/glreplay.c):
+        // one line per call `<name> <hex words>`; glVertex3fv as `glVertex3f` with its three float words; texture
+        // images as `IMG <name> <w> <h> <file>` (RGBA8, written next to the stream) right after their glTexImage2D
+        if name == "glTexImage2D" && sim::env_var!("TEXWHO").is_ok() { eprintln!("TEXWHO {}x{} src {:#x} calls {:x?}", w[3], w[4], w[8], sim::gen::CALLS.with(|c| c.borrow().clone())); eprintln!("  clut {:02x?} out {:02x?} 4ac034 {:#x} mode {:#x} flag {:#x} 4b5b40 {:02x?}", (0..64).map(|k| mem.u8(0x548c80 + k)).collect::<Vec<_>>(), (0..48).map(|k| mem.u8(w[8] + k)).collect::<Vec<_>>(), mem.u32(0x4ac034), mem.u8(0x52fd72 + 0x10a * 0x18), mem.u8(0x52fd69 + 0x10a * 0x30), (0..256).step_by(16).map(|k| mem.u8(0x4b5b40 + k)).collect::<Vec<_>>()); }
+        if let Ok(d) = sim::env_var!("GLREC") {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(format!("{d}/stream.txt")).unwrap();
+            if name == "glVertex3fv" {
+                let p = w[0];
+                let _ = writeln!(f, "glVertex3f {:08x} {:08x} {:08x}", mem.u32(p), mem.u32(p + 4), mem.u32(p + 8));
+            } else {
+                let _ = writeln!(f, "{} {}", name, w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" "));
+            }
+            if name == "glTexImage2D" && w[0] == 0x0DE1 && w[1] == 0 && w[7] == 0x1401 && (w[6] == 0x1908 || w[6] == 0x1907) {
+                let (tw, th) = (w[3], w[4]); let bpp = if w[6] == 0x1908 { 4 } else { 3 };
+                let mut px: Vec<u8> = (0..tw * th * bpp).map(|i| mem.u8(w[8] + i)).collect();
+                if bpp == 3 { px = GlRenderer::rgb_to_rgba(&px); }
+                let tn = self.state.bound_texture();
+                let file = format!("{d}/tex_{}_{}.rgba", tn, self.counts.get("glTexImage2D").copied().unwrap_or(0));
+                std::fs::write(&file, &px).unwrap();
+                let _ = writeln!(f, "IMG {} {} {} {}", tn, tw, th, file);
+            }
+        }
+        // BBLIT's recorder shadows the GL state from start-up (glrec.c capture_state, hooks installed at LateInit): before the
+        // recorder mode starts (the game's init sets depth test, depth / alpha functions, the projection), the state calls
+        // go to the snapshot recorder too (2026-11-27, single build: the init's depth test was missing from the snapshots)
+        if (!self.rec_mode || !self.rec_window) && BBGPU.load(std::sync::atomic::Ordering::Relaxed) && matches!(name.as_str(), "glEnable" | "glDisable" | "glBlendFunc" | "glAlphaFunc"
+            | "glDepthFunc" | "glShadeModel" | "glMatrixMode" | "glLoadIdentity" | "glOrtho" | "glBindTexture" | "glColor3f" | "glColor4f" | "glTexCoord2f") {
+            self.bbrec.get_or_insert_with(Default::default).call(&name, w, None);
+        }
+        // recorder mode: inside BBLIT's record window every call is recorded; texture uploads also run now (sink), the swap
+        // sends the recording. Outside the window the calls are the game's own frame (state machine below).
+        if self.rec_mode && !self.ours && name == "wglSwapBuffers" {
+            // BBLIT: a step without `ours` publishes no snapshot and the engine's own swap is shown: our plain frame
+            return self.exec(mem, &name, w);
+        }
+        if self.rec_mode && (self.rec_window || name == "wglSwapBuffers") {
+            match name.as_str() {
+                "glTexImage2D" | "glDeleteTextures" | "glGenTextures" | "glTexParameterf" | "glTexParameteri" => return self.exec(mem, &name, w),
+                "glBindTexture" => { self.rec_feed(&name, w, None); return self.exec(mem, &name, w); }
+                "glVertex3fv" => {
+                    let p = w[0];
+                    let _ = self.exec(mem, &name, w);   // the key (frame_keys) and the state vertex (discarded at the swap)
+                    let key = self.frame_keys.last().copied().unwrap_or(0);
+                    if let Ok(l) = sim::env_var!("HIDETEX") { let t = self.state.bound_texture(); if l.split(',').any(|x| x.trim().parse::<u32>().ok() == Some(t)) { return 0; } }
+                    // w[3] = BBLIT's tag (pool vertex: its writer's; outside the pool: 15 IMM, glrec.c)
+                    let pi = if (0x734de0..0x7bd960).contains(&p) && (p - 0x734de0) & 15 == 0 { Some(((p - 0x734de0) >> 4) as usize) } else { None };
+                    let tag = pi.map_or(15, |i| self.pool_tag.get(i).copied().unwrap_or(0) as u32);
+                    // w[4] = BBLIT's vertex flags (glrec.h BB_VF_NOFOG 1, BB_VF_SKY 2) from the writer's actor flags (pool_kind 0x20 / 0x10)
+                    let kf = pi.map_or(0, |i| self.pool_kind.get(i).copied().unwrap_or(0));
+                    let vf = (kf & 0x20 != 0) as u32 | ((kf & 0x10 != 0) as u32) << 1;
+                    let (x, y, z, k) = (mem.f32(p), mem.f32(p + 4), crate::decal::LAST_Z.with(|c| c.get()), if key > 1 { key } else { 0 });
+                    self.rec_feed("glVertex3f", &[], Some((x, y, z, tag as u8, k, vf as u8)));
+                    return 0;
+                }
+                "wglSwapBuffers" => {
+                    // BBLIT glrec.c bb_rec_publish: the step's snapshot, recorded call by call (rec_feed)
+                    let mut snap = if BBGPU.load(std::sync::atomic::Ordering::Relaxed) { Some(Box::new(self.bbrec.get_or_insert_with(Default::default).take())) } else { None };
+                    let cam8 = self.frame_cam.take();
+                    if sim::env_var!("CAMLOG").is_ok() { eprintln!("[cam8] {}", cam8.is_some()); }
+                    // the snapshot's per-step fields and BBLIT's push-out (it reads the live actors, so here on the game thread)
+                    if let Some(sn) = snap.as_mut() {
+                        sn.build = mem.u32(0x4b18fc);
+                        sn.t = t0().elapsed().as_secs_f64();
+                        sn.level_gen = crate::renderhost::LEVEL_GEN.load(std::sync::atomic::Ordering::Relaxed);
+                        sn.cam8 = cam8;
+                        if sim::env_var!("BBSNAPLOG").is_ok() { eprintln!("[bbsnap] swap cam {} verts {}", cam8.is_some(), sn.verts.len()); }
+                        let p = mem.u32(0x4b324c);
+                        if p > 0x10000 { sn.ply = [mem.i32(p + 0xe4) as f64, mem.i32(p + 0xe8) as f64, mem.i32(p + 0xec) as f64]; }
+                        let cam = cam8.and_then(|w| crate::spin::Cam::from_words(&w));
+                        let (d, parts) = crate::bbgpu::pu_compute(mem, sn, cam.as_ref(), sim::env_var!("PUSHR").ok().and_then(|v| v.parse().ok()).unwrap_or(50.0));
+                        sn.pu_d = d; sn.pu_parts = parts;
+                        sn.variants = scan_variants(mem);
+                        let g = mem.u32(0x52fd00);
+                        sn.level = if g != 0 { Some(mem.u32(g + 0x10000)) } else { None };
+                        sn.paused = mem.u8(0x4b226c) != 0;
+                        sn.fog_d = self.frame_fog_d.filter(|&d| d > 0 && self.fog_on && sim::env_var!("FOG").as_deref() != Ok("0")).map_or(0.0, |d| d as f64);
+                        // our Hor+ expands 3D x by xscale3d (aspect / 4:3); BBLIT's F_cull is the camera's compression, its inverse
+                        sn.fcull = if self.state.xscale3d > 1.0 { 1.0 / self.state.xscale3d as f64 } else { 1.0 };
+                    }
+                    let hz = { let g = mem.u32(0x52fd00); let p = mem.u32(0x4b324c); (if g != 0 { mem.u32(g + 0x10000) } else { 0 }, if p > 0x10000 { mem.i32(p + 0xe8) } else { 0 }, crate::renderhost::LEVEL_GEN.load(std::sync::atomic::Ordering::Relaxed)) };
+                    let _ = self.state.take_frame(); self.frame_keys.clear();
+                    self.ours = false;
+                    let xs = self.state.xscale3d;
+                    if let Some(sk) = self.sink.as_ref() { let build = mem.u32(0x4b18fc); let _ = sk.send(GlOut::Rec { cam: self.rec_cam, base: self.base, xs, cam8, hz, build, snap }); }
+                    self.swaps += 1;
+                    return 0;
+                }
+                _ => { self.rec_feed(&name, w, None); return self.exec(mem, &name, w); }
+            }
+        }
+        self.exec(mem, &name, w)
+    }
+    /// host draw option: the following draws sample nearest-neighbour (pixel-art sprites, the title restyle's icons);
+    /// travels in the recorded stream as the pseudo call rnNearest so the render thread's replay applies it too
+    pub fn set_nearest(&mut self, on: bool) {
+        let on = on || PS1.load(std::sync::atomic::Ordering::Relaxed);   // the PS1 preset samples everything nearest
+        self.state.nearest = on;
+    }
+    /// host draw option: the blend override of the following draws (the PS1 preset's modes, crate::ps1blend); pseudo
+    /// call rnBlend; 0xff = none
+    pub fn set_blend_mode(&mut self, m: u8) {
+        self.state.blend_mode = m;
+    }
+    /// host draw option: RGB factor on 3D vertices (the PS1 preset's 2x modulation in gameplay); pseudo call rnColorScale
+    pub fn set_color_scale(&mut self, k: f32) {
+        self.scale_base = k;
+        self.state.color_scale = self.scale_for(self.state.bound_texture());
+    }
+    /// a vertex with its key: billboards (tag 2) and the 3D HUD (tag 3) keep the neutral colour (BBLIT: sprites v_spr and
+    /// screen geometry v_w <= 0 get neither ps1_light nor the PS1 gain; audit B5)
+    fn vertex_keyed(&mut self, x: f32, y: f32, z: f32, key: u64) {
+        let tag = if key > 1 { (key >> 16) & 3 } else { 0 };
+        if (tag == 2 || tag == 3) && self.state.color_scale != 1.0 && sim::env_var!("SPRLIGHT").as_deref() != Ok("1") {
+            let k = self.state.color_scale;
+            self.state.color_scale = 1.0;
+            self.state.vertex(x, y, z);
+            self.state.color_scale = k;
+        } else {
+            self.state.vertex(x, y, z);
+        }
+    }
+    /// the colour scale for draws with texture `t`: the frame's; with the PS1 brightness (1.8, BBLIT ps1_light) a primitive in
+    /// BBLIT's PS1 path (crate::primsort rnPs1: abr >= 0) gets its gain 2.0 (ps1_gain 20)
+    fn scale_for(&self, _t: u32) -> f32 {
+        if self.scale_base == 1.8 && self.ps1_path { 2.0 } else { self.scale_base }
+    }
+    /// draws a frame (vertices and ops from the state machine) and presents it: the viewport scaled to the internal size
+    /// by `base`, the port menu overlay, the splash, the capture callback (the swap's present; also retained replay)
+    /// BBLIT glrec.c: a recorded call straight into the snapshot recorder (vertex = x, y, z, BBLIT tag, key, vertex flags)
+    fn rec_feed(&mut self, name: &str, w: &[u32], v: Option<(f32, f32, f32, u8, u64, u8)>) {
+        if !BBGPU.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        let vert = v.map(|(x, y, z, tag, k, vf)| { let (obj, local) = if k > 1 { ((k >> 16) as u32, k as u16) } else { (0, 0) }; (x, y, z, tag, obj, local, vf) });
+        self.bbrec.get_or_insert_with(Default::default).call(name, w, vert);
+    }
+    pub fn present_frame(&mut self, v: &[retro_gl11::state::Vertex], ops: &[retro_gl11::state::Op]) {
+        let Some(r) = self.r.as_mut() else { return };
+        let (x, y, w, h) = self.state.viewport_rect();
+        let vp = match self.base {
+            Some((bw, bh)) if bw > 0 && bh > 0 && r.internal_size() != (bw, bh) => {
+                let (iw, ih) = r.internal_size();
+                let (sx, sy) = (iw as f64 / bw as f64, ih as f64 / bh as f64);
+                ((x as f64 * sx).round() as i32, (y as f64 * sy).round() as i32, (w as f64 * sx).round() as i32, (h as f64 * sy).round() as i32)
+            }
+            _ => (x, y, w, h),
+        };
+        r.frame(v, ops, &self.state.matrix(0x1701), vp);
+        crate::menudraw::draw(r); crate::padglyph::draw(r);   // the port settings menu overlay (PLAN 7d)
+        match present_splash(r, &mut self.splash, !image_frame(v), vp, self.capture) {
+            Ok(Some(img)) => { if let Some(cb) = self.on_frame.as_mut() { cb(img.width, img.height, &img.rgba); } self.last_frame = Some((img.width, img.height, img.rgba)) }
+            _ => {}
+        }
+    }
+    fn exec(&mut self, mem: &Mem, name: &str, w: &[u32]) -> u32 {
+        match name {
+            "rnNearest" => { self.state.nearest = w.first().is_some_and(|&v| v != 0); return 0; }
+            "rnBlend" => { self.state.blend_mode = w.first().map_or(0xff, |&v| v as u8); return 0; }
+            "rnGhost" => { return 0; }
+            "rnFogCopy" => { self.state.fog_copy(); return 0; }
+            "rnFogOn" => { self.state.fog = (w.len() == 2).then(|| (f32::from_bits(w[0]), f32::from_bits(w[1]))); return 0; }
+            "rnFogOff" => { self.state.fog = None; return 0; }
+            // the late shadow pass (crate::primsort::sort_frame_late): 0 off, 1 mark, 2 only where marked, 3 clear
+            // BBLIT trans: polygon offset (-1, -4) for the translucent world and list 4 (crate::primsort)
+            "rnPs1" => { self.ps1_path = w.first().is_some_and(|&v| v != 0); self.state.color_scale = self.scale_for(self.state.bound_texture()); return 0; }
+            "rnTrans" => { self.state.offset = w.first().is_some_and(|&v| v != 0); return 0; }
+            "rnStencil" => { match w.first().copied().unwrap_or(0) { 3 => self.state.stencil_clear(), m => self.state.stencil = m as u8 } return 0; }
+            "rnClamp" => { self.state.clamp = w.first().is_some_and(|&v| v != 0); return 0; }   // the ghost-face marker (rplay draws the faces there)
+            "rnSnap" => { self.state.snap = w.first().is_some_and(|&v| v != 0); return 0; }
+            "rnColorScale" => { self.scale_base = w.first().map_or(1.0, |&v| f32::from_bits(v)); self.state.color_scale = self.scale_for(self.state.bound_texture()); return 0; }
+            "glEnable" => {
+                if w[0] == 0x0B71 && sim::env_var!("NODEPTH").is_ok() { return 0; }   // diagnostics (hand-written)
+                self.state.enable(w[0]);
+                0
+            }
+            "glDisable" => {
+                self.state.disable(w[0]);
+                0
+            }
+            "glBlendFunc" => {
+                self.state.blend_func(w[0], w[1]);
+                0
+            }
+            "glAlphaFunc" => {
+                self.state.alpha_func(w[0], f32::from_bits(w[1]));
+                0
+            }
+            "glDepthFunc" => {
+                self.state.depth_func(w[0]);
+                0
+            }
+            "glDepthMask" => {
+                self.state.depth_mask(w[0] & 0xff != 0);
+                0
+            }
+            "glClearColor" => {
+                self.state.clear_color(f32::from_bits(w[0]), f32::from_bits(w[1]), f32::from_bits(w[2]), f32::from_bits(w[3]));
+                0
+            }
+            "glClear" => {
+                self.state.clear(w[0]);
+                0
+            }
+            "glViewport" => {
+                self.state.viewport(w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
+                0
+            }
+            "glMatrixMode" => {
+                self.state.matrix_mode(w[0]);
+                0
+            }
+            "glLoadIdentity" => {
+                self.state.load_identity();
+                0
+            }
+            "glOrtho" => {
+                let d = |i| f64::from_bits((w[i] as u64) | ((w[i+1] as u64) << 32));
+                self.state.ortho(d(0), d(2), d(4), d(6), d(8), d(10));
+                0
+            }
+            "glBindTexture" => {
+                if w[0] == 0x0DE1 {
+                    self.state.bind_texture(w[1]);
+                    self.state.color_scale = self.scale_for(w[1]);
+                }
+                0
+            }
+            "glColor3f" => {
+                self.state.color(f32::from_bits(w[0]), f32::from_bits(w[1]), f32::from_bits(w[2]), 1.0);
+                crate::decal::LAST_ALPHA.with(|c| c.set(1.0));
+                0
+            }
+            "glColor4f" => {
+                // the title's plaques: the menu panel as on the PS1: its TMD (title #3) gives vertex colour 255 there and the
+                // PS1 modulates with 128 = neutral, so 255/128 (the PC draws it at 1.0); the logo stays at the PC's 1.0 (open:
+                // its PS1 TMD also says 255); playable build
+                if crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && sim::env_var!("PLAQUEDEPTH").as_deref() != Ok("0")
+                    && set_has(&PLAQUES, self.state.bound_texture()) {
+                    let t = self.state.bound_texture(); let k = if set_has(&PANELS, t) && !set_has(&PACKED, t) { 255.0 / 128.0 } else { 1.0 };   // pack art: its own colours (user 2026-11-26: "decrease the brightness")
+                    self.state.color(k, k, k, f32::from_bits(w[3]));
+                    crate::decal::LAST_ALPHA.with(|c| c.set(f32::from_bits(w[3])));
+                    return 0;
+                }
+                self.state.color(f32::from_bits(w[0]), f32::from_bits(w[1]), f32::from_bits(w[2]), f32::from_bits(w[3]));
+                crate::decal::LAST_ALPHA.with(|c| c.set(f32::from_bits(w[3])));
+                0
+            }
+            "glColor3ub" => {
+                let r = (w[0] & 0xff) as f32 / 255.0;
+                let g = (w[1] & 0xff) as f32 / 255.0;
+                let b = (w[2] & 0xff) as f32 / 255.0;
+                self.state.color(r, g, b, 1.0);
+                crate::decal::LAST_ALPHA.with(|c| c.set(1.0));
+                0
+            }
+            "glColor4ub" => {
+                let r = (w[0] & 0xff) as f32 / 255.0;
+                let g = (w[1] & 0xff) as f32 / 255.0;
+                let b = (w[2] & 0xff) as f32 / 255.0;
+                let a = (w[3] & 0xff) as f32 / 255.0;
+                self.state.color(r, g, b, a);
+                crate::decal::LAST_ALPHA.with(|c| c.set(a));
+                0
+            }
+            "glTexCoord2f" => {
+                // PANELLOG=<tex,tex> (diagnostics 2026-11-25): uv and the next vertex of draws with those textures bound
+                if let Ok(v) = sim::env_var!("PANELLOG") { let t = self.state.bound_texture(); if v.split(',').any(|x| x.parse::<u32>().ok() == Some(t)) { eprint!("PANEL t{} uv {:.4} {:.4} ", t, f32::from_bits(w[0]), f32::from_bits(w[1])); PANELV.with(|c| c.set(true)); } }
+                // the title's plaques (logo, menu panel) sample their whole texture as on the PS1: 0x422050's card paths 1, 2
+                // and 5 (ours, the capture machine's) clamp the uv table 0x468350 to [4.5/255, 250.5/255] (0x3c909071 /
+                // 0x3f7b7b7c), which cut the panel's outer gold line (user 2026-11-25: "the frame is cut"); the PS1 and the
+                // unclamped table 0x467f50 give byte / 255. The plaques' uv bytes are 0 and 255 only, so the clamp ends are
+                // undone exactly (0 and 1); playable build
+                if crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && sim::env_var!("PLAQUEDEPTH").as_deref() != Ok("0")
+                    && set_has(&PLAQUES, self.state.bound_texture()) {
+                    // ends at the edge texels' centres (0.5 / size): bilinear filtering with the renderer's repeat wrap then
+                    // reads the edge texel only, no bleed from the opposite edge (user 2026-11-25: seams between the pieces
+                    // at 0 / 1); the PS1 point-samples the same texels
+                    let (tw, th) = PLAQUE_WH.lock().unwrap().iter().find(|e| e.0 == self.state.bound_texture()).map_or((128, 128), |e| (e.1, e.2));
+                    let full = |t: f32, n: u32| { let h = 0.5 / n as f32; if t <= f32::from_bits(0x3c909071) { h } else if t >= f32::from_bits(0x3f7b7b7c) { 1.0 - h } else { t } };
+                    self.state.tex_coord(full(f32::from_bits(w[0]), tw), full(f32::from_bits(w[1]), th));
+                    return 0;
+                }
+                self.state.tex_coord(f32::from_bits(w[0]), f32::from_bits(w[1]));
+                0
+            }
+            "glVertex2f" => {
+                self.state.vertex(f32::from_bits(w[0]), f32::from_bits(w[1]), 0.0);
+                0
+            }
+            "glVertex3f" => {
+                if PANELV.with(|c| c.replace(false)) { eprintln!("v {:.1} {:.1} {:.1}", f32::from_bits(w[0]), f32::from_bits(w[1]), f32::from_bits(w[2])); }
+                self.state.vertex(f32::from_bits(w[0]), f32::from_bits(w[1]), f32::from_bits(w[2]));
+                0
+            }
+            "glVertex3fv" => {
+                let p = w[0];
+                // the vertex's identity: pool pointer -> (writer key, index within the write); outside the pool = 0 (immediate)
+                let key = if (0x734de0..0x7bd960).contains(&p) && (p - 0x734de0) & 15 == 0 {
+                    let i = ((p - 0x734de0) >> 4) as usize;
+                    let o = self.pool_obj.get(i).copied().unwrap_or(0);
+                    // BBLIT marks only slot writes (mark.c): a direct 0x411350 call's vertices stay unmarked (no key; advisor
+                    // 2026-11-26: the PART_STARTS inheritance was a wrong-partner heuristic)
+                    if o != 0 { (o as u64) << 16 | self.pool_local[i] as u64 } else { 0 }
+                } else { 0 };
+                if key == 0 && sim::env_var!("KEYSTAT").as_deref() == Ok("2") { thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } N.with(|c| { c.set(c.get() + 1); if c.get() % 5000 == 1 { eprintln!("[keystat] unkeyed pool vertex at {p:#x} calls {:x?}", sim::gen::CALLS.with(|c| c.borrow().clone())); } }); }
+                self.frame_keys.push(if key == 0 && !(0x734de0..0x7bd960).contains(&p) { 1 } else { key });   // 1 = outside the pool (KEYSTAT)
+                // VTXLOG (diagnostics, hand-written): every glVertex3fv position
+                if sim::env_var!("VTXLOG").is_ok() { eprintln!("VTX {} {} {}", mem.f32(p), mem.f32(p+4), mem.f32(p+8)); }
+                // VTXWHO=<hex word> (diagnostics, hand-written 2026-11-24): the generated call stack when a vertex word equals it
+                if let Some(v) = sim::env_var!("VTXWHO").ok().and_then(|x| u32::from_str_radix(&x, 16).ok()) {
+                    if (0..3).any(|k| mem.u32(p + 4 * k) == v) { eprintln!("VTXWHO {p:#x} {:x?}", sim::gen::CALLS.with(|c| c.borrow().clone())); }
+                }
+                let (x, y, mut z) = (mem.f32(p), mem.f32(p + 4), mem.f32(p + 8));
+                let mut decal = false;
+                // flat-actor decals (crate::decal): pulled toward the eye, no depth writes for the primitive
+                if key > 1 && (key >> 16) & 3 == 1 && crate::decal::on() && !self.rec_mode {
+                    if let Some(d) = crate::decal::is_decal(mem, &self.pool_obj, (key >> 16) as u32, DLF.load(std::sync::atomic::Ordering::Relaxed)) {
+                        // pulled along the view ray by the part's pull (crate::decal)
+                        z = crate::decal::pulled(x, y, z, d);
+                        decal = true;
+                        if crate::decal::mark_prim() {
+                            
+                            self.state.depth_mask(false);
+                        }
+                    }
+                }
+                // translucent layers (crate::decal::trans_on): blended world primitives with a semi-transparency variant
+                // texture or a vertex alpha under 1: no depth writes, a small pull toward the eye
+                // (with BBLIT's list sort the sort's trans markers do it as BBLIT: no depth write and polygon offset, no pull;
+                // audit M6)
+                if !decal && z < 0.0 && crate::decal::trans_on() && self.state.is_enabled(0x0BE2) && !self.rec_mode {
+                    let t = self.state.bound_texture();
+                    let variant = variant_mode(mem, t) >= 0;
+                    if variant || crate::decal::LAST_ALPHA.with(|c| c.get()) < 1.0 {
+                        if sim::env_var!("TRANSDBG").is_ok() { thread_local! { static N: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) }; } N.with(|n| { let (v, a) = n.get(); let c = if variant { (v + 1, a) } else { (v, a + 1) }; n.set(c); if (c.0 + c.1) % 20000 == 0 { eprintln!("TRANSDBG variant {} alpha {}", c.0, c.1); } }); }
+                        z = crate::decal::pulled(x, y, z, crate::decal::TRANS_PULL);
+                        if crate::decal::mark_prim() {
+                            
+                            self.state.depth_mask(false);
+                        }
+                    }
+                }
+                if self.rec_mode {
+                    // BBLIT prim_list facts (render.c): world = a view-space vertex; the writer's tag (0 room, 1 actor part,
+                    // 2 billboard) from the first vertex; translucent = blend on and a semi-transparency variant texture or
+                    // a vertex alpha under 1 (is_translucent); shadow = drawn by the shadow pass 0x44bb50 (BBLIT: return
+                    // 0x44be06); sky = an actor of type 9 with flag 0x2000000 (mark.c actor_fl; the dome lock is not ported);
+                    // ABR 2 actor quad = variant mode 2 (subtractive "painted shadow")
+                    let pf = &mut self.pf;
+                    pf.n += 1;
+                    // BBLIT is_translucent: any vertex of the prim with alpha < 255 (audit M2)
+                    if pf.n > 1 && self.state.is_enabled(0x0BE2) && crate::decal::LAST_ALPHA.with(|c| c.get()) < 1.0 { pf.trans = true; }
+                    if pf.n == 1 {
+                        pf.tag = if key > 1 { Some(((key >> 16) & 3) as u32) } else { None };
+                        // BBLIT is_world (render.c 312, first vertex, audit M8) on BBLIT's tag (pool_tag): HUD3D, text, overlays, bars,
+                        // HUD bar and vertices outside the pool (IMM) no; billboards only z < -8 (Z_NEAR); the rest yes
+                        let btag = if (0x734de0..0x7bd960).contains(&p) && (p - 0x734de0) & 15 == 0 { self.pool_tag.get(((p - 0x734de0) >> 4) as usize).copied().unwrap_or(0) } else { 15 };
+                        pf.world = match btag { 5 | 7 | 8 | 9 | 10 | 15 => false, 6 => z < -8.0, _ => true };
+                        let blend = self.state.is_enabled(0x0BE2);
+                        let t = self.state.bound_texture();
+                        let vm = variant_mode(mem, t);
+                        // BBLIT is_translucent: a variant texture only with the texture cap on (audit M2); the vertex
+                        // alpha test runs on every vertex below
+                        pf.trans = blend && ((self.state.is_enabled(0x0DE1) && (0..=3).contains(&vm)) || crate::decal::LAST_ALPHA.with(|c| c.get()) < 1.0);
+                        pf.abr2 = blend && self.state.is_enabled(0x0DE1) && vm == 2;
+                        pf.abr = if blend && self.state.is_enabled(0x0DE1) && (0..=3).contains(&vm) { vm as i8 } else { -1 };
+                        let pi = if (0x734de0..0x7bd960).contains(&p) { ((p - 0x734de0) >> 4) as usize } else { usize::MAX };
+                        pf.kind = self.pool_kind.get(pi).copied().unwrap_or(0);
+                        let mut kfl = pf.kind & 0xf0; pf.kind &= 0x0f;   // billboards carry their flags here (audit B11)
+                        pf.nofog = kfl & 0x20 != 0;
+                        pf.shadow = pf.kind == 2;
+                        if pf.kind == 1 && self.frame_cam.is_none() { self.frame_cam = Some(crate::decal::camera_words(mem)); }
+                        if sim::env_var!("KINDDBG").is_ok() { thread_local! { static H: std::cell::RefCell<[u32; 16]> = const { std::cell::RefCell::new([0; 16]) }; static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } H.with(|h| h.borrow_mut()[pf.kind as usize & 15] += 1); N.with(|n| { n.set(n.get() + 1); if n.get() % 20000 == 0 { H.with(|h| eprintln!("[kinddbg] {:?}", h.borrow())); } }); }
+                        // the fog range of this build as BBLIT (fog.c bb_fog_build_begin / fog_params, audit B9): the level's stock D
+                        // fog_stock_d(4 u) (u = u16[0x4b38a0], + (9 f >> 1) u for fogDist f 0..2, capped 0xffff) x draw_dist
+                        // (draw_dist 200 %), not the live per-zone [0x4efb40]
+                        if z < 0.0 && self.frame_fog_d.is_none() {
+                            let u = mem.u16(0x4b38a0) as i32;
+                            let f = mem.i32(0x9ca83c);
+                            let b = 4 * u;
+                            let d = if (0..=2).contains(&f) { (b + ((9 * f) >> 1) * u).min(0xffff) } else { b };
+                            let m = crate::renderhost::DRAW_DIST as f64 / 100.0;
+                            self.frame_fog_d = Some((d as f64 * m).round() as i32);
+                        }
+                        // the backdrop actor (flags recorded at part-write time, sim PART_KINDS + 0x10; reading the current
+                        // object here at draw time saw a later object, 2026-11-26)
+                        pf.sky = kfl & 0x10 != 0;
+                    }
+                    if decal { pf.decal = true; }
+                }
+                if PANELV.with(|c| c.replace(false)) { eprintln!("v {:.1} {:.1} {:.1} key {key:#x} calls {:x?}", x, y, z, sim::gen::CALLS.with(|c| c.borrow().clone())); }
+                // the title's plaques (logo, menu panel): closer to the eye (crate::menudraw::is_plaque); playable build
+                // (recorder mode: rplay does it at replay, with BBLIT's title_scan of the same frame; audit M13)
+                if z < 0.0 && !self.rec_mode && crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && sim::env_var!("PLAQUEDEPTH").as_deref() != Ok("0")
+                    && set_has(&PLAQUES, self.state.bound_texture()) {
+                    z *= crate::menudraw::PLAQUE_DEPTH;
+                    // BBLIT: the plaques carry the sprite flag, so ps1_light does not burn them out; neutral for the primitive
+                    if self.state.color_scale != 1.0 && PLAQUE_SCALE.with(|c| c.get()).is_none() {
+                        PLAQUE_SCALE.with(|c| c.set(Some(self.state.color_scale)));
+                        self.set_color_scale(1.0);
+                    }
+                    // drawn over the scene as on the PS1 (no depth buffer there): the depth test is off for the primitive
+                    // (user 2026-11-25: the panel was still cut by scene geometry at z x 0.85)
+                    if self.state.is_enabled(0x0B71) && !PLAQUE_PRIM.with(|c| c.replace(true)) {
+                        
+                        self.state.disable(0x0B71);
+                    }
+                }
+                crate::decal::LAST_Z.with(|c| c.set(z));
+                if hide_panel(self.state.bound_texture()) { return 0; }
+                // HIDETEX=<id,..> (diagnostics): vertices drawn with these textures are dropped
+                if let Ok(l) = sim::env_var!("HIDETEX") { let t = self.state.bound_texture(); if l.split(',').any(|x| x.trim().parse::<u32>().ok() == Some(t)) { return 0; } }
+                self.vertex_keyed(x, y, z, key as u64);
+                0
+            }
+            "glEnd" if { thread_local! { static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } let n = self.state.overflow_resets; SEEN.with(|c| { let new = n != c.get(); if new { c.set(n); eprintln!("[gl] frame overflow #{n}: 4M vertices without a swap; drawing in {:x?}", sim::gen::CALLS.with(|c| c.borrow().clone())); } false }) } => 0,
+            "glBegin" => {
+                // quads: BBLIT's painted-shadow rule tests p->nverts == 4 per quad (audit M8), not the body's vertex count
+                if self.rec_mode {
+                    // the PS1 mode from the state at glBegin (BBLIT abr0, render.c 3028), also for primitives without pool
+                    // vertices (screen list; audit M12)
+                    let vm = variant_mode(mem, self.state.bound_texture());
+                    let abr = if self.state.is_enabled(0x0BE2) && self.state.is_enabled(0x0DE1) && (0..=3).contains(&vm) { vm as i8 } else { -1 };
+                    self.pf = PrimFacts { quads: w[0] == 7, abr, ..Default::default() };
+                }
+                self.state.begin(w[0]);
+                0
+            }
+            "glEnd" => {
+                // PRIMLOG (diagnostics, hand-written): one line per primitive: texture, alpha test / blend / texture enable
+                if sim::env_var!("PRIMLOG").is_ok() { eprintln!("PRIM tex {} at {} bl {} t2d {}", self.state.bound_texture(), self.state.is_enabled(0x0BC0), self.state.is_enabled(0x0BE2), self.state.is_enabled(0x0DE1)); }
+                self.state.end();
+                if let Some(k) = PLAQUE_SCALE.with(|c| c.take()) { self.set_color_scale(k); }
+                if PLAQUE_PRIM.with(|c| c.replace(false)) {
+                    
+                    self.state.enable(0x0B71);
+                }
+                if crate::decal::take_prim() {
+                    
+                    self.state.depth_mask(true);
+                }
+                0
+            }
+            "glTexImage2D" => {
+                if sim::env_var!("MIPLOG").is_ok() { thread_local! { static S: std::cell::RefCell<std::collections::BTreeMap<(u32, u32), u32>> = Default::default(); static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } S.with(|m| *m.borrow_mut().entry((w[1], w[6])).or_insert(0) += 1); N.with(|n| { n.set(n.get() + 1); if n.get() % 200 == 0 { S.with(|m| eprintln!("[miplog] (level, format) counts {:?}", m.borrow())); } }); }
+                // BBLIT glrec.c: a level-0 upload numbers its texture name (bb_tex_seq, for scan_variants)
+                if w[1] == 0 { let t = self.state.bound_texture(); if t < 0x800 { TEX_SEQ.with(|q| { let mut q = q.borrow_mut(); q.1 += 1; let n = q.1; q.0[t as usize] = n; }); } }
+                // (target, level, internalformat, width, height, border, format, type, pixels); review fix 2026-11-23: the draft
+                // checked format and type in swapped positions, so nothing was uploaded. Mip levels > 0 are not kept yet.
+                if w[0] == 0x0DE1 && w[1] == 0 && w[7] == 0x1401 && (w[6] == 0x1908 || w[6] == 0x1907) {
+                    let name = self.state.bound_texture();
+                    if name != 0 {
+                        let width = w[3] as u32;
+                        let height = w[4] as u32;
+                        let format = w[6];
+                        let pixels = w[8];
+                        let size = width * height * if format == 0x1908 { 4 } else { 3 };
+                        let mut rgba = Vec::with_capacity(size as usize);
+                        for i in 0..size {
+                            rgba.push(mem.u8(pixels + i));
+                        }
+                        // ALPHAHIST=<id,id,..> (diagnostics): the alpha values of these textures as the game uploads them
+                        if let Ok(l) = sim::env_var!("ALPHAHIST") { if (l == "all" && variant_mode(mem, name) >= 0 || l.split(',').any(|x| x.trim().parse::<u32>().ok() == Some(name))) && format == 0x1908 {
+                            let mut h = std::collections::BTreeMap::new(); for px in rgba.chunks(4) { *h.entry(px[3]).or_insert(0u32) += 1; }
+                            eprintln!("ALPHAHIST tex {name} {width}x{height} vm {} {:?}", variant_mode(mem, name), h);
+                        } }
+                        if format == 0x1907 {
+                            rgba = GlRenderer::rgb_to_rgba(&rgba);
+                        }
+                        // TEXDUMP=<dir> (diagnostics, hand-written): every uploaded level-0 image as <name>_<w>x<h>.rgba
+                        crate::menudraw::offer_texture(width, height, &rgba);   // the title panel for the port menu (PLAN 7d)
+                        set_put(&PLAQUES, name, crate::menudraw::is_plaque(width, height, &rgba));
+                        let plaque = crate::menudraw::is_plaque(width, height, &rgba);
+                        set_put(&PANELS, name, (width, height) == (128, 128) && crate::menudraw::is_plaque(width, height, &rgba));
+                        if let Ok(d) = sim::env_var!("TEXDUMP") { let _ = std::fs::write(format!("{d}/{name}_{width}x{height}.rgba"), &rgba); }
+                        // playable-build replacements (the copyright notice at 4x); harnesses keep the originals
+                        let (w0, h0) = (width, height);
+                        let (width, height, rgba) = crate::menudraw::replace_texture(width, height, &rgba).unwrap_or((width, height, rgba));
+                        // PS1 semi-transparency (crate::primsort::ps1_split): a variant texture's colour back to the PS1 texel's
+                        // (BBLIT's ps1_color, the inverse of the PC's conversion 0x420d90): m = min(1, a x (2, 4/3, 4) for mode
+                        // 0, 1, 3), rgb = (max(rgb^1.2 - (1 - m), 0))^(1/1.2); mode 2 keeps its colour. Only while the frame
+                        // sort draws every variant in its PS1 mode.
+                        let rgba = {
+                            let m = variant_mode(mem, name);
+                            set_put(&PS1VAR, name, crate::ps1blend::enabled() && matches!(m, 0 | 1 | 3));
+                            if sim::env_var!("TEXCOUNT").ok().and_then(|v| v.parse::<u32>().ok()) == Some(name) { eprintln!("TEXUPLOAD {name} vm {m} on {}", crate::ps1blend::enabled()); }
+                            if crate::ps1blend::enabled() && matches!(m, 0 | 1 | 3) {
+                                // BBLIT's GPU path converts per texel in its fragment shader (ps1_color): the texture as the
+                                // engine uploaded it, under RAW_TEX | name (GPU blend step 2, advisor 2026-11-26)
+                                if let Some(s) = self.sink.as_ref() { let _ = s.send(GlOut::Tex { name: RAW_TEX | name, w: width, h: height, rgba: rgba.clone() }); }
+                                else if let Some(r) = self.r.as_mut() { let _ = r.tex_image(RAW_TEX | name, width, height, &rgba); }
+                                let k = match m { 0 => 2.0f32, 1 => 4.0 / 3.0, _ => 4.0 };
+                                let mut v = rgba;
+                                for px in v.chunks_mut(4) {
+                                    let mm = (px[3] as f32 / 255.0 * k).min(1.0);
+                                    for c in &mut px[..3] {
+                                        let x = (*c as f32 / 255.0).powf(1.2) - (1.0 - mm);
+                                        *c = (x.max(0.0).powf(1.0 / 1.2) * 255.0).round() as u8;
+                                    }
+                                }
+                                v
+                            } else { rgba }
+                        };
+                        set_put(&PACKED, name, plaque && (width, height) != (w0, h0));   // a texture-pack version (its own colours)
+                        { let mut v = PLAQUE_WH.lock().unwrap(); v.retain(|e| e.0 != name); if plaque { v.push((name, width, height)); } }   // the size as drawn (a texture-pack upscale is larger)
+                        if let Some(s) = self.sink.as_ref() { let _ = s.send(GlOut::Tex { name, w: width, h: height, rgba }); }
+                        else if let Some(r) = self.r.as_mut() {
+                            let _ = r.tex_image(name, width, height, &rgba);
+                        }
+                    }
+                }
+                0
+            }
+            "glDeleteTextures" => {
+                let n = w[0];
+                let ptr = w[1];
+                if let Some(s) = self.sink.as_ref() { for i in 0..n { let t = mem.u32(ptr + 4 * i); let _ = s.send(GlOut::Del(t)); let _ = s.send(GlOut::Del(RAW_TEX | t)); } }
+                else if let Some(r) = self.r.as_mut() {
+                    for i in 0..n {
+                        let name = mem.u32(ptr + 4 * i);
+                        r.delete_texture(name);
+                        r.delete_texture(RAW_TEX | name);   // its unconverted copy, if any
+                    }
+                }
+                0
+            }
+            "glTexParameterf" | "glTexParameteri" if sim::env_var!("MIPLOG").is_ok() => { thread_local! { static S: std::cell::RefCell<std::collections::BTreeSet<(u32, u32)>> = Default::default(); } let v = if name == "glTexParameterf" { f32::from_bits(w[2]) as u32 } else { w[2] }; if S.with(|m| m.borrow_mut().insert((w[1], v))) { eprintln!("[miplog] {name} pname {:#x} value {:#x}", w[1], v); } 0 }
+            "glDepthRange" | "glTexParameterf" | "glTexParameteri" | "glTexEnvf" | "glTexEnvi" | "glHint" | "glShadeModel"
+            | "glPolygonMode" | "glFinish" | "glFlush" | "glPixelStorei" | "glCullFace" | "glFrontFace" => 0,
+            "glGetError" => 0,
+            "glGetString" => 0,
+            "wglSwapBuffers" => {
+                self.swaps += 1;
+                // KEYSTAT: how many keyed vertices of this frame had the same key in the previous frame (match quality)
+                let keys = std::mem::take(&mut self.frame_keys);
+                if sim::env_var!("KEYSTAT").is_ok() {
+                    let set: std::collections::HashSet<u64> = keys.iter().copied().filter(|k| *k > 1).collect();
+                    let keyed = keys.iter().filter(|k| **k > 1).count(); let outside = keys.iter().filter(|k| **k == 1).count(); eprintln!("[keystat] outside the pool {outside}, in the pool unkeyed {}", keys.iter().filter(|k| **k == 0).count());
+                    let dup = keyed - set.len();
+                    if let Some(pk) = self.prev_keys.as_ref() { let m = set.iter().filter(|k| pk.contains(k)).count(); eprintln!("[keystat] vertices {} keyed {} unique {} dup {} matched-prev {} ({:.1}%)", keys.len(), keyed, set.len(), dup, m, 100.0 * m as f64 / set.len().max(1) as f64); }
+                    self.prev_keys = Some(set);
+                }
+                if sim::env_var!("SWAPLOG").is_ok() { thread_local! { static T0: std::time::Instant = std::time::Instant::now(); } T0.with(|t| eprintln!("[swap] {:.3}", t.elapsed().as_secs_f64() * 1000.0)); }
+                let (v, ops) = self.state.take_frame();
+                if sim::env_var!("SWAPLOG").as_deref() == Ok("2") && self.sink.is_some() && self.swaps % 200 == 0 { eprintln!("[swap-sink] {} calls {:x?} ops {}", self.swaps, sim::gen::CALLS.with(|c| c.borrow().clone()), ops.len()); }
+                // the loading picture's first frame (the hold counts from it)
+                { let mut lp = crate::menuhost::LOADPIC.lock().unwrap(); if *lp == Some(None) { *lp = Some(Some(std::time::Instant::now())); } }
+                if let Some(s) = self.sink.as_ref() {
+                    let _ = s.send(GlOut::Frame { v, ops, proj: self.state.matrix(0x1701), vp: self.state.viewport_rect(), base: self.base });
+                } else { self.present_frame(&v, &ops); }
+                1
+            }
+            "wglChoosePixelFormat" => 1,
+            "wglSetPixelFormat" => 1,
+            "wglMakeCurrent" => 1,
+            "wglDeleteContext" => 1,
+            "wglCreateContext" => 1,
+            _ => panic!("glhost: unhandled GL call {name}"),
+        }
+    }
+}

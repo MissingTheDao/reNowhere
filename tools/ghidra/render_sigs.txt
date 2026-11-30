@@ -1,0 +1,2 @@
+# forced signatures for RenderDecomp.java (module 4): the original decompile's parameter types
+00420d10 ptr ptr int int int

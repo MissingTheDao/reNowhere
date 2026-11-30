@@ -1,0 +1,10 @@
+refpatch 1
+src dfc92617be2705bfbeefd639134f87423f12f28e573515ad9a0cbd6f1c23075c
+out 15111cb1944e011bb97bc828e01484eb2bae5ec5fff7dba264d5a61dc2562b3b
+lines 23
+:
+=2-6
+: @9.2.14 "HOST_DRAW_DIST" @8.5.13 ");"
+=7-16
+: "  HOST_FOG_POST();"
+=17-21
