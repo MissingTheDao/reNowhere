@@ -4,6 +4,7 @@ dec3, dec5, globaltypes.tsv, scripts/gl_protos.txt), with Ghidra 12.2 headless a
 globaltypes.tsv (the decompiler's type of each global per function) is made here from the player's exe, never shipped.
 Usage: decompile_game.py --ghidra GHIDRA_DIR --exe bugs.exe [--work ../decomp] [--keep-project]
 Drafted by the local model from a spec; reviewed (Windows launcher, absolute project path, step lines)."""
+import tempfile
 import os
 import sys
 import hashlib
@@ -49,12 +50,13 @@ def main():
             shutil.rmtree(d)
     os.makedirs(f'{work_dir}/proj', exist_ok=True)
     shutil.copy(exe_path, f'{work_dir}/proj/bugs.exe')
+    proj = project_location(f'{work_dir}/proj')
 
     # Step 3: Import + analysis + post-scripts
     print('decompile: 3/9 Ghidra import, analysis, full decompile (minutes)', flush=True)
     cmd = [
         headless,
-        f'{work_dir}/proj',
+        proj,
         'game',
         '-import',
         os.path.abspath(f'{work_dir}/proj/bugs.exe'),
@@ -74,7 +76,7 @@ def main():
     print('decompile: 4/9 render re-decompile', flush=True)
     cmd = [
         headless,
-        f'{work_dir}/proj',
+        proj,
         'game',
         '-process',
         'bugs.exe',
@@ -101,7 +103,7 @@ def main():
     print('decompile: 5/9 loader re-decompile', flush=True)
     cmd = [
         headless,
-        f'{work_dir}/proj',
+        proj,
         'game',
         '-process',
         'bugs.exe',
@@ -126,7 +128,7 @@ def main():
 
     # Step 5b: the functions with x87 compares again with the NaN terms kept (c2rs reads their NaN results there)
     print('decompile: 5/9 NaN compares', flush=True)
-    cmd = [headless, f'{work_dir}/proj', 'game', '-process', 'bugs.exe', '-readOnly', '-noanalysis',
+    cmd = [headless, proj, 'game', '-process', 'bugs.exe', '-readOnly', '-noanalysis',
            '-scriptPath', os.path.abspath('tools/ghidra'), '-postScript', 'NanDecomp.java',
            os.path.abspath('tools/ghidra/nan_fns.txt'), os.path.abspath(f'{work_dir}/dec2n')]
     run_with_log(cmd, f'{work_dir}/ghidra_5b.log')
@@ -152,7 +154,7 @@ def main():
     # Step 7: Type tables
     print('decompile: 7/9 type tables', flush=True)
     # the decompiler's type of each global per function, made here from the player's own exe (never shipped)
-    cmd = [headless, f'{work_dir}/proj', 'game', '-process', 'bugs.exe', '-readOnly', '-noanalysis',
+    cmd = [headless, proj, 'game', '-process', 'bugs.exe', '-readOnly', '-noanalysis',
            '-scriptPath', os.path.abspath('tools/ghidra'), '-postScript', 'GlobalTypes.java',
            os.path.abspath('tools/ghidra/globaltypes_fns.txt'), os.path.abspath(f'{work_dir}/globaltypes.tsv')]
     run_with_log(cmd, f'{work_dir}/ghidra_7.log')
@@ -185,8 +187,25 @@ def main():
 
     # Step 9: Cleanup
     print('decompile: 9/9 done', flush=True)
+    if proj != f'{work_dir}/proj':
+        os.unlink(proj)
     if not keep_project:
         shutil.rmtree(f'{work_dir}/proj')
+
+def project_location(path):
+    """Ghidra 12.2 refuses a project location with a path element starting with '.' ("Path element starting with '.' is
+    not permitted"), and the default Linux data folder is ~/.local/share/renowhere. Such a location gets a dot-free
+    symlink in the temp folder (the project itself stays in the build cache)."""
+    path = os.path.abspath(path)
+    if not any(part.startswith('.') for part in path.split(os.sep)):
+        return path
+    if os.name == 'nt':
+        sys.exit("The build cache path has a folder starting with '.', which Ghidra cannot use: " + path)
+    link = os.path.join(tempfile.gettempdir(), 'renowhere-ghidra-%d-%s' % (os.getuid(), hashlib.sha1(path.encode()).hexdigest()[:8]))
+    if os.path.lexists(link):
+        os.unlink(link)
+    os.symlink(path, link)
+    return link
 
 def run_with_log(cmd, log_path):
     env = os.environ.copy()
