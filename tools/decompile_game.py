@@ -50,7 +50,7 @@ def main():
             shutil.rmtree(d)
     os.makedirs(f'{work_dir}/proj', exist_ok=True)
     shutil.copy(exe_path, f'{work_dir}/proj/bugs.exe')
-    proj = project_location(f'{work_dir}/proj')
+    proj, link_dir = project_location(f'{work_dir}/proj')
 
     # Step 3: Import + analysis + post-scripts
     print('decompile: 3/9 Ghidra import, analysis, full decompile (minutes)', flush=True)
@@ -187,25 +187,32 @@ def main():
 
     # Step 9: Cleanup
     print('decompile: 9/9 done', flush=True)
-    if proj != f'{work_dir}/proj':
-        os.unlink(proj)
+    if link_dir:
+        shutil.rmtree(link_dir)   # the link folder only (rmtree does not follow the symlink inside)
     if not keep_project:
         shutil.rmtree(f'{work_dir}/proj')
 
+def has_dot_part(path):
+    return any(part.startswith('.') for part in os.path.abspath(path).split(os.sep))
+
+
 def project_location(path):
     """Ghidra 12.2 refuses a project location with a path element starting with '.' ("Path element starting with '.' is
-    not permitted"), and the default Linux data folder is ~/.local/share/renowhere. Such a location gets a dot-free
-    symlink in the temp folder (the project itself stays in the build cache)."""
+    not permitted"), and the default Linux data folder is ~/.local/share/renowhere. Returns (location, link folder or
+    None): such a location is reached through a symlink in a fresh dot-free temporary folder (the project itself stays in
+    the build cache). Review 2026-12-01: the caller removes only that link folder, never the project."""
     path = os.path.abspath(path)
-    if not any(part.startswith('.') for part in path.split(os.sep)):
-        return path
+    if not has_dot_part(path):
+        return path, None
     if os.name == 'nt':
         sys.exit("The build cache path has a folder starting with '.', which Ghidra cannot use: " + path)
-    link = os.path.join(tempfile.gettempdir(), 'renowhere-ghidra-%d-%s' % (os.getuid(), hashlib.sha1(path.encode()).hexdigest()[:8]))
-    if os.path.lexists(link):
-        os.unlink(link)
+    base = next((d for d in (tempfile.gettempdir(), '/tmp', '/var/tmp') if os.path.isdir(d) and not has_dot_part(d)), None)
+    if base is None:
+        sys.exit("No temporary folder without a '.' folder in its path for Ghidra's project link")
+    link_dir = tempfile.mkdtemp(prefix='renowhere-ghidra-', dir=base)
+    link = os.path.join(link_dir, 'proj')
     os.symlink(path, link)
-    return link
+    return link, link_dir
 
 def run_with_log(cmd, log_path):
     env = os.environ.copy()
