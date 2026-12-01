@@ -119,7 +119,15 @@ fn main() {
     let prof = rec_prof.unwrap_or_else(|| render::profile::Profile::from_host(render::sdlwin::with(|w| w.display_size()).unwrap_or((0, 0)), render::profile::host_cpu_mhz()));
     let r = host.boot(&mut mem, &prof, &cmdline);
     eprintln!("boot -> {r:#x} cow {}", sim::pages::COW_COPIES.load(std::sync::atomic::Ordering::Relaxed));
-    if r == 0 { return; }
+    if r == 0 {
+        // the game's start-up (WinMain's init 0x405951) gave up: closed by the user during start-up (exit 0), else an error with
+        // what failed (exit 1); both leave through the same teardown as a normal quit
+        let closed = render::sdlwin::with(|w| w.quit()).unwrap_or(false);
+        if closed { eprintln!("rplay: the window was closed during start-up"); } else {
+            eprintln!("rplay: error: the game's start-up (0x405951) returned 0, the game did not start (game folder {}); check that the game files are complete", sim::env_var!("GAMEDIR").unwrap_or_else(|_| ".".into())); }
+        close_window(host);
+        std::process::exit(if closed { 0 } else { 1 });
+    }
     // PADREC=<file> / PADPLAY=<file> (2026-11-24, user: "record my inputs and rerun my runs"): the input of every poll is
     // recorded / replayed; both seed rand from the profile recording (as rrun SEEDRAND) so a replay takes the same choices
     // perspective-correct texturing (2026-11-24, user: "textures warp depending on viewport"): on by default, PERSP=0 =
@@ -365,8 +373,16 @@ fn main() {
     if let Some(c) = ctl_tx.as_ref() { let _ = c.send(Ctl::Quit); }
     if let Some(j) = render_join.take() { let _ = j.join(); }
     eprintln!("main loop iterations: {calls}, frames shown: {}, elapsed: {:.3}s, game run flag 0x45f2b0 = {}, window quit = {:?}", host.gl.swaps, elapsed.as_secs_f64(), mem.u32(0x45f2b0), render::sdlwin::with(|w| w.quit()));
-    // drop the window (SDL_DestroyWindow + SDL_Quit) before the process exits: left to Windows' thread-local teardown it
-    // ended DX12 runs with exit code 2170 (0x87A raised in KERNELBASE; N150 run3b: exit 0 once the window is dropped first)
+    // the renderer, then the window, then exit (close_window; N150 run3b: exit 0 once the window is dropped first)
+    close_window(host);
+}
+
+/// the end of every run after the window exists: the renderer (wgpu surface and swapchain) is dropped first, then the window
+/// (SDL_DestroyWindow + SDL_Quit) before the process exits. The other order ended quits with SIGSEGV (Vulkan swapchain
+/// teardown into the closed Wayland display, 2026-12-01); an early exit without the window teardown hung (the boot -> 0
+/// path, 2026-12-01); left to Windows' thread-local teardown it ended DX12 runs with exit code 2170
+fn close_window<T>(host: T) {
+    drop(host);
     render::sdlwin::uninstall();
 }
 

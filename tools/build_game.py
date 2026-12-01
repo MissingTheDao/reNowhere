@@ -117,14 +117,15 @@ class Build:
             e['JAVA_HOME'] = self.root(jdk)
         return e
 
-    def run(self, cmd, stage, cwd=None):
+    def run(self, cmd, stage, cwd=None, ok=()):
         log = os.path.join(self.logs, stage + '.log')
         with open(log, 'a', encoding='utf-8', errors='replace') as f:
             f.write('\n$ %s\n' % ' '.join(cmd))
             f.flush()
             r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=self.env(), cwd=cwd)
-        if r.returncode:
+        if r.returncode and r.returncode not in ok:
             raise Fail('%s failed (exit %d), see %s' % (stage, r.returncode, log))
+        return r.returncode
 
     def staged(self, name, key, fn, have=None):
         """run fn unless the stage's key is recorded and (`have`) its output is still there (2026-11-30: the source tree
@@ -228,9 +229,22 @@ class Build:
         """the decompile lives in the cache (next to its stage record), not beside the source tree"""
         return os.path.join(self.cache, 'decomp')
 
+    def drop_decompile(self):
+        """a decompile that did not generate the reference sources: its record and folder go, the next run makes a new one"""
+        for k in ('decompile', 'gen', 'decompile_note'):
+            self.state.pop(k, None)
+        self.save()
+        shutil.rmtree(self.decomp(), ignore_errors=True)
+
     def decompile(self):
-        self.run([sys.executable, 'tools/decompile_game.py', '--ghidra', self.root('ghidra'), '--exe', self.exe, '--work', self.decomp()],
-                 'decompile', PORT4)
+        """one fresh decompile. Its manifest result (tools/ghidra/decomp.sha256, a diagnostic) is kept for the error
+        report; whether the decompile is usable is decided by the generated sources (gen, hotfix 0.2.4)"""
+        shutil.rmtree(self.decomp(), ignore_errors=True)
+        self.run([sys.executable, 'tools/decompile_game.py', '--ghidra', self.root('ghidra'), '--exe', self.exe,
+                  '--work', self.decomp()], 'decompile', PORT4)
+        notes = [l.strip() for l in open(os.path.join(self.logs, 'decompile.log'), encoding='utf-8', errors='replace')
+                 if l.startswith(('decompile differs from the reference', 'decompile matches the reference'))]
+        self.state['decompile_note'] = notes[-1] if notes else 'no manifest result in the log'
 
     def gen(self):
         e = self.env()
@@ -289,9 +303,28 @@ class Build:
         gh = os.path.join(PORT4, 'tools', 'ghidra')
         scripts = sorted((f, sha_file(os.path.join(gh, f))) for f in os.listdir(gh) if f.endswith(('.java', '.txt', '.tsv')))
         k_dec = key_of('decompile', self.exe_sha, k_tools, scripts, sha_file(os.path.join(PORT4, 'tools', 'decompile_game.py')))
-        if on('decompile'): self.staged('decompile', k_dec, self.decompile, lambda: all(os.path.isdir(os.path.join(self.decomp(), d)) for d in ('dec2', 'dec2n')))
+        have_dec = lambda: all(os.path.isdir(os.path.join(self.decomp(), d)) for d in ('dec2', 'dec2n'))
+        if on('decompile'): self.staged('decompile', k_dec, self.decompile, have_dec)
         k_gen = key_of('gen', k_dec, sha_file(os.path.join(gh, 'gen.sha256')))
-        if on('gen'): self.staged('gen', k_gen, self.gen, lambda: os.path.isfile(os.path.join(PORT4, 'render', 'src', 'gen_render.rs')))
+        have_gen = lambda: os.path.isfile(os.path.join(PORT4, 'render', 'src', 'gen_render.rs'))
+        if on('gen'):
+            # the generated sources are the check (tools/ghidra/gen.sha256): Ghidra's analysis can vary between runs and
+            # machines, gen absorbs the known variants, anything else differs there. A decompile whose generation does
+            # not match is dropped and made again from scratch, up to 3 attempts (hotfix 0.2.4)
+            tried = []
+            for attempt in range(1, 4):
+                try:
+                    self.staged('gen', k_gen, self.gen, have_gen)
+                    break
+                except Fail as e:
+                    tried.append('attempt %d: %s; decompile manifest: %s'
+                                 % (attempt, e, self.state.get('decompile_note', 'not recorded (decompile from an earlier start)')))
+                    say('PROGRESS gen %d 3 %s' % (attempt, tried[-1]))
+                    self.drop_decompile()
+                    if not on('decompile') or attempt == 3:
+                        raise Fail('the generated sources differ from the release in %d attempts; please report it '
+                                   '(logs: %s)\n%s' % (attempt, self.logs, '\n'.join(tried)))
+                    self.staged('decompile', k_dec, self.decompile, have_dec)
         k_cargo = key_of('cargo', k_gen, k_rust, sha_file(os.path.join(PORT4, 'Cargo.lock')), ' '.join(cargo_flags()), source_key())
         rplay = os.path.join(self.target_dir(), 'release', 'examples', 'rplay' + EXT)
         if on('cargo'): self.staged('cargo', k_cargo, self.cargo, lambda: os.path.isfile(rplay))

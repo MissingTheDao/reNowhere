@@ -72,9 +72,22 @@ def reason(rel, gen):
     return None
 
 
+# files that hold addresses, widths and hashes only: every line of them must match this grammar (hotfix 0.2.4)
+GRAMMAR = {
+    'tools/ghidra/pins.txt': re.compile(r'(#.*|data [0-9a-f]{8} [124-]|func [+-][0-9a-f]{8})?'),
+    'tools/ghidra/decomp.sha256': re.compile(r'([0-9a-f]{64}  (?:dec[235]n?/(?:[0-9a-f]{8}\.c)?|globaltypes\.tsv|scripts/gl_protos\.txt))?'),
+}
+
+
 def lint(outdir, files):
     found, names = collections.defaultdict(list), names_rule()
     for rel in files:
+        gram = GRAMMAR.get(rel)
+        if gram is not None:
+            for n, line in enumerate(open(os.path.join(outdir, 'port4', rel), encoding='utf-8').read().split('\n'), 1):
+                if not gram.fullmatch(line) or any(rx.search(line) for rx in list(RULES.values()) + [names]):
+                    found['grammar'].append((rel, n, line.strip()[:120]))
+            continue
         raw = open(os.path.join(outdir, 'port4', rel), 'rb').read()
         try:
             text = raw.decode('utf-8')

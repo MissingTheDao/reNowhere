@@ -18,6 +18,8 @@ def main():
     parser.add_argument('--exe', required=True)
     parser.add_argument('--work', default='../decomp')
     parser.add_argument('--keep-project', action='store_true')
+    parser.add_argument('--write-manifest', nargs=2, metavar=('PATHS', 'OUT'),
+                        help='developer: write the decompile manifest of the paths listed in PATHS (one per line; dir/ = its .c names)')
     args = parser.parse_args()
 
     ghidra_dir = args.ghidra
@@ -65,12 +67,20 @@ def main():
         os.path.abspath('tools/ghidra'),
         '-postScript',
         'AddMissing.java',
+        # the listing facts Ghidra's analysis does not settle the same way on every run (tools/ghidra/pins.txt)
+        '-postScript',
+        'ApplyPins.java',
+        os.path.abspath('tools/ghidra/pins.txt'),
         '-postScript',
         'DecompAll.java',
         os.path.abspath(f'{work_dir}/dec2')
     ]
     log_path = f'{work_dir}/ghidra_3.log'
     run_with_log(cmd, log_path)
+    log3 = open(log_path, encoding='utf-8', errors='replace').read()
+    if 'ApplyPins: data' not in log3 or 'pins not applied' in log3:
+        print(f"Ghidra did not apply the listing pins; see log: {log_path}")
+        sys.exit(1)
 
     # Step 4: Render re-decompile
     print('decompile: 4/9 render re-decompile', flush=True)
@@ -191,6 +201,37 @@ def main():
         shutil.rmtree(link_dir)   # the link folder only (rmtree does not follow the symlink inside)
     if not keep_project:
         shutil.rmtree(f'{work_dir}/proj')
+
+    # the decompile manifest (tools/ghidra/decomp.sha256) is a diagnostic: the generated sources are the check
+    # (tools/ghidra/gen.sha256, build_game.py), and gen absorbs known per-machine variants of its inputs (Windows:
+    # 0x41da00's stack frame, globaltypes row order; 2026-12-01). The build logs which manifest rows differed per attempt.
+    if args.write_manifest:
+        paths = [l.strip() for l in open(args.write_manifest[0]) if l.strip()]
+        with open(args.write_manifest[1], 'w', newline='\n') as f:
+            f.write(''.join('%s  %s\n' % (manifest_hash(work_dir, p), p) for p in paths))
+        print('decompile manifest: %d entries' % len(paths))
+        return
+    ref = 'tools/ghidra/decomp.sha256'
+    if os.path.isfile(ref):
+        bad = [p for h, p in (l.rstrip('\n').split('  ', 1) for l in open(ref) if l.strip()) if manifest_hash(work_dir, p) != h]
+        if bad:
+            print('decompile differs from the reference in %d files: %s' % (len(bad), ' '.join(bad)), flush=True)
+            return
+        print('decompile matches the reference', flush=True)
+
+
+def manifest_hash(work, rel):
+    """sha256 of a decompile file; for 'dir/' the sorted names of its .c files (the generation derives function
+    ranges from them); 'missing' when absent"""
+    p = os.path.join(work, rel)
+    if rel.endswith('/'):
+        if not os.path.isdir(p):
+            return 'missing'
+        names = '\n'.join(sorted(f for f in os.listdir(p) if f.endswith('.c')))
+        return hashlib.sha256(names.encode()).hexdigest()
+    if not os.path.isfile(p):
+        return 'missing'
+    return hashlib.sha256(open(p, 'rb').read()).hexdigest()
 
 def has_dot_part(path):
     return any(part.startswith('.') for part in os.path.abspath(path).split(os.sep))

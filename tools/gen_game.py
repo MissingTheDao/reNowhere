@@ -520,8 +520,12 @@ def main():
         sys.exit(check_manifest())
 
 
-GENERATED = ['sim/src/gen/mod.rs', 'sim/src/gen/script.rs', 'sim/src/gen/stale.rs', 'sim/src/gen/fns/*.rs', 'render/src/gen_render.rs', 'render/src/gen_loader.rs',
+# every file gen writes that the build reads: whole folders (any file, not only the expected names), so a missing or an
+# extra file changes the list and fails the check like a changed one (hotfix 0.2.4); sim/src/gen/selftest.rs is
+# hand-written (the translator's tests), not generated
+GENERATED = ['sim/src/gen/*', 'sim/src/gen/fns/*', 'render/src/gen_render.rs', 'render/src/gen_loader.rs',
              'render/src/byaddr.rs', 'render/src/byaddr.tsv', 'tools/c2rs_in/*.c']
+NOT_GENERATED = {'sim/src/gen/selftest.rs', 'sim/src/gen/fns'}
 
 
 def check_manifest():
@@ -530,6 +534,8 @@ def check_manifest():
     rows = []
     for pat in GENERATED:
         for p in sorted(glob.glob(pat)):
+            if p.replace(os.sep, '/') in NOT_GENERATED:
+                continue
             rows.append('%s  %s' % (hashlib.sha256(open(p, 'rb').read()).hexdigest(), p.replace(os.sep, '/')))
     got = '\n'.join(rows) + '\n'
     open('gen.sha256', 'w', newline='\n').write(got)

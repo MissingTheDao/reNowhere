@@ -1,0 +1,4 @@
+# Listing pins for the US v1.6 bugs.exe (tools/ghidra/ApplyPins.java): Ghidra 12.2's analysis types the global 0x4b2384
+# 2 bytes wide on some runs and 4 on others (2026-12-01, two runs of the same exe), which changes the decompile of the
+# functions using it and stopped the build's generation step. The width the reference generated sources were made with:
+data 004b2384 2
