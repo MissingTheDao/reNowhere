@@ -37,8 +37,8 @@ Nothing from the game is downloaded, and nothing from the game is in this reposi
   The tested disc is the US release, version 1.6, serial 47031-301BUG, verified against
   [Redump entry 41857](http://redump.org/disc/41857/):
   - as a raw track (`.bin`, 2352-byte sectors, 618,639,504 bytes): MD5 `647df8452f2850a6fc5f70221086cf27`,
-    SHA-1 `d49c02d8e7ddce02975d7300ca6c70a2e80d5752` (the Redump track checksums; the launcher of release 0.2.1
-    reads only the `.iso` form, `.bin`/`.cue` comes with the next release);
+    SHA-1 `d49c02d8e7ddce02975d7300ca6c70a2e80d5752` (the Redump track checksums; the launchers up to release
+    0.2.2 read only the `.iso` form, `.bin`/`.cue` comes with a later release);
   - as an `.iso` (2048-byte sectors, volume label `BBLIT`, 538,679,296 bytes): MD5 `0e27fd965a462e68a91570865105a85a`,
     SHA-256 `063843cd1c67347cc7dc5aba04b0c66167cc81d5fe78d836bb2308a17d47ae78`.
 
