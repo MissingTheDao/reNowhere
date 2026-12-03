@@ -31,7 +31,7 @@ static LOADS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0
 /// the percent (100 = off)
 pub fn percent() -> i64 {
     static P: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *P.get_or_init(|| sim::env_var!("ACTDIST").ok().and_then(|v| v.parse().ok()).filter(|&p| (100..=400).contains(&p)).unwrap_or(400))
+    *P.get_or_init(|| sim::env_var!("ACTDIST").ok().and_then(|v| v.parse().ok()).filter(|&p| (100..=400).contains(&p)).unwrap_or(100))
 }
 pub fn on() -> bool { percent() > 100 }
 /// a level was loaded (renderhost r_level_load)

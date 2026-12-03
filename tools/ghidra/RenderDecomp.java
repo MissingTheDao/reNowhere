@@ -15,6 +15,12 @@ public class RenderDecomp extends GhidraScript {
       case "double": return DoubleDataType.dataType; case "byte": return ByteDataType.dataType;
       default: return new PointerDataType(VoidDataType.dataType); }
   }
+  // another edition's exe (tools/edition.py): its CRT helpers sit elsewhere; RENOWHERE_CRT_MAP = "us=ed,..." (hex), unset = US
+  long ed(long us) {
+    String m = System.getenv("RENOWHERE_CRT_MAP"); if (m == null) return us;
+    for (String kv : m.split(",")) { String[] f = kv.split("="); if (Long.parseLong(f[0], 16) == us) return Long.parseLong(f[1], 16); }
+    throw new RuntimeException("RENOWHERE_CRT_MAP has no entry for " + Long.toHexString(us));
+  }
   public void run() throws Exception {
     String[] a = getScriptArgs();
     Map<String, String[]> protos = new HashMap<>();
@@ -34,18 +40,18 @@ public class RenderDecomp extends GhidraScript {
       typed++;
     }
     println("GL slots typed: " + typed);
-    getFunctionAt(toAddr(0x450e20L)).setCallFixup("alloca_probe");
+    getFunctionAt(toAddr(ed(0x450e20L))).setCallFixup("alloca_probe");
     var st0 = currentProgram.getRegister("ST0");
-    Function acos = getFunctionAt(toAddr(0x451530L)); acos.setCustomVariableStorage(true);
+    Function acos = getFunctionAt(toAddr(ed(0x451530L))); acos.setCustomVariableStorage(true);
     acos.setReturn(DoubleDataType.dataType, new VariableStorage(currentProgram, st0), SourceType.USER_DEFINED);
     acos.replaceParameters(Function.FunctionUpdateType.CUSTOM_STORAGE, true, SourceType.USER_DEFINED,
         new ParameterImpl("x", DoubleDataType.dataType, new VariableStorage(currentProgram, st0), currentProgram));
-    Function ftol = getFunctionAt(toAddr(0x44fd40L)); ftol.setCustomVariableStorage(true);
+    Function ftol = getFunctionAt(toAddr(ed(0x44fd40L))); ftol.setCustomVariableStorage(true);
     ftol.setReturn(LongLongDataType.dataType, new VariableStorage(currentProgram, currentProgram.getRegister("EDX"), currentProgram.getRegister("EAX")), SourceType.USER_DEFINED);
     ftol.replaceParameters(Function.FunctionUpdateType.CUSTOM_STORAGE, true, SourceType.USER_DEFINED,
         new ParameterImpl("x", DoubleDataType.dataType, new VariableStorage(currentProgram, st0), currentProgram));
     // 0x451310 = CRT pow front end: base in ST1, exponent in ST0, result in ST0 (module 4 texture sizes 2^n, 0x422a40)
-    Function pw = getFunctionAt(toAddr(0x451310L)); pw.setCustomVariableStorage(true);
+    Function pw = getFunctionAt(toAddr(ed(0x451310L))); pw.setCustomVariableStorage(true);
     pw.setReturn(DoubleDataType.dataType, new VariableStorage(currentProgram, st0), SourceType.USER_DEFINED);
     pw.replaceParameters(Function.FunctionUpdateType.CUSTOM_STORAGE, true, SourceType.USER_DEFINED,
         new ParameterImpl("base", DoubleDataType.dataType, new VariableStorage(currentProgram, currentProgram.getRegister("ST1")), currentProgram),

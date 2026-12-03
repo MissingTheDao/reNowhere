@@ -3,12 +3,27 @@
 player's own bugs.exe: fetch the pinned tools (tools/build_tools.json, official sources, sha256 checked) into CACHE,
 unpack, install the pinned Rust toolchain inside CACHE, decompile (tools/decompile_game.py), generate (tools/gen_game.py),
 cargo build, install the binaries into OUTDIR. Nothing outside CACHE / OUTDIR is changed (no PATH, no registry).
-Usage: build_game.py --exe EXE --cache CACHE --out OUTDIR [--delete-cache] [--jobs N] [--only STAGE ...]
+Usage: build_game.py --exe EXE --cache CACHE --out OUTDIR [--delete-cache] [--jobs N] [--only STAGE ...] [--tool NAME=DIR ...]
+       build_game.py --check-tools [--tool NAME=DIR ...]
 Protocol on stdout: `STAGE <name> start|done|skip`, `PROGRESS <name> <done> <total> <text>`, `ERROR <text>` (exit 1),
-`BUILD <build id>` (exit 0). Child output: CACHE/logs/<stage>.log.
+`BUILD <build id>` (exit 0), `TOOL <name> ok|warn|error <version> <text>` (a player's own tool, checked),
+`MISSING <file> <sha256> <url>` (a download that failed: the file to put into CACHE/downloads by hand).
+Child output: CACHE/logs/<stage>.log.
+Own tools (0.2.5): `--tool ghidra=DIR` (or RENOWHERE_TOOL_GHIDRA=DIR) uses the player's own tool instead of the pinned
+download; names: ghidra, java, rust (a toolchain folder with bin/rustc and bin/cargo), on Windows also python,
+llvm-mingw, cmake. tools/own_tools.py checks each; a version other than the pin is allowed with a warning. Offline: a
+file in CACHE/downloads whose sha256 matches the pin is used without downloading.
 Drafted by the local model from a spec (stage list, protocol, keys); rewritten in review (tool names / roots, keys
 chained to their inputs, env carried between stages, exec bits, logs appended, build id kept on skip)."""
 import argparse, hashlib, json, os, shutil, subprocess, sys, tarfile, time, zipfile
+
+# the example folder of the messages that ask for a plain data folder (per system; launcher build::PLAIN_EXAMPLE)
+PLAIN_EXAMPLE = 'C:\\Games\\reNowhere' if os.name == 'nt' else '~/Games/reNowhere'
+
+# the embeddable Python of the Windows build (python313._pth) does not put the script's folder on sys.path (N150 test of
+# 9078e3a: "No module named 'own_tools'")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import own_tools
 
 PORT4 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIN = os.name == 'nt'
@@ -17,8 +32,46 @@ EXT = '.exe' if WIN else ''
 HOST = 'x86_64-pc-windows-gnullvm' if WIN else 'x86_64-unknown-linux-gnu'
 
 
+# downloads over HTTPS only, redirects included (QA S4, 2026-12-02; every file is sha256-checked as well)
+CURL_HTTPS = ['--proto', '=https', '--proto-redir', '=https']
+
+
 def say(*a):
     print(*a, flush=True)
+
+
+def dir_size(d):
+    """the bytes of the files below `d` (links not followed)"""
+    n = 0
+    for root, _dirs, files in os.walk(d):
+        for f in files:
+            try:
+                n += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return n
+
+
+def build_path(path, short, windows):
+    """(the form of `path` the build uses, None) or (None, the offending character). Windows: a path with a non-ASCII
+    character goes through its 8.3 short form (N150 S5-10, 2026-12-02: "Bob’s" reached SDL's CMake + mingw32-make as
+    "Bobâ€™s" and the build failed; analyzeHeadless.bat broke the same way on an umlaut); without a plain-ASCII short
+    form the build cannot run there. Elsewhere, and for plain-ASCII paths, the path as it is."""
+    if not windows or path.isascii():
+        return path, None
+    if short and short.isascii():
+        return short, None
+    return None, next(ch for ch in path if not ch.isascii())
+
+
+def build_safe(path):
+    """build_path for an existing folder or file, stopping the build with the character named"""
+    import decompile_game
+    use, bad = build_path(os.path.abspath(path), decompile_game.short_path(os.path.abspath(path)), WIN)
+    if use is None:
+        raise Fail("The data folder's path contains the character \"%s\" (U+%04X), which the build tools cannot use: %s\n"
+                   "Move reNowhere's data folder to a folder without it (e.g. %s)." % (bad, ord(bad), path, PLAIN_EXAMPLE))
+    return use
 
 
 def cargo_flags():
@@ -31,6 +84,40 @@ def cargo_flags():
 
 class Fail(Exception):
     pass
+
+
+def rmtree_rw(path, ignore_errors=False):
+    """shutil.rmtree that also deletes read-only files (Windows refuses those; the disc stores and the game folder's
+    hard links into them are read-only, and a copied game file can keep the mode: N150 rc1 2026-12-02 WinError 5)"""
+    import stat
+    def fix(func, p, _exc):
+        try:
+            # the file (Windows: its read-only attribute) and its folder (POSIX: a read-only folder refuses the unlink)
+            os.chmod(os.path.dirname(p) or '.', stat.S_IRWXU)
+            os.chmod(p, stat.S_IRWXU if os.path.isdir(p) else stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        except OSError:
+            if not ignore_errors:
+                raise
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=fix)
+    else:
+        shutil.rmtree(path, onerror=fix)
+
+
+class DecompileDiffers(Fail):
+    """the generation failed because of the decompile (its sources differ from the release's or a reference patch does
+    not fit it): a new decompile may succeed; every other failure is reported at once (review 2026-12-01)"""
+
+
+def pins(cfg):
+    """the pinned versions an own tool is compared with (build_tools.json `version`, the Rust toolchain, the host)"""
+    p = {'rust': cfg['rust_toolchain'], 'host': HOST}
+    for logical, by_os in own_tools.LOGICAL.items():
+        t = cfg['tools'].get(by_os.get(OS, ''))
+        if t and 'version' in t:
+            p[logical] = t['version']
+    return p
 
 
 def sha_file(p):
@@ -56,6 +143,21 @@ def source_key():
     return key_of('sources', rows)
 
 
+def gen_matches(manifest):
+    """the generated sources in the tree are exactly the ones `manifest` lists (sha256  path, relative to port4)"""
+    try:
+        rows = [l.split(None, 1) for l in open(manifest, encoding='utf-8') if l.strip()]
+    except OSError:
+        return False
+    if not rows:
+        return False
+    for sha, rel in rows:
+        p = os.path.join(PORT4, rel.strip())
+        if not os.path.isfile(p) or sha_file(p) != sha:
+            return False
+    return True
+
+
 def key_of(*parts):
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
@@ -63,16 +165,28 @@ def key_of(*parts):
 class Build:
     def __init__(self, a):
         self.a = a
-        self.cache = os.path.abspath(a.cache)
+        # every build path in its plain-ASCII form (build_safe; short names exist only for existing folders)
+        os.makedirs(os.path.abspath(a.cache), exist_ok=True)
+        os.makedirs(os.path.abspath(a.out), exist_ok=True)
+        self.cache_long = os.path.abspath(a.cache)   # as the player chose it (target_dir decides on this form)
+        self.cache = build_safe(a.cache)
+        # the output folder and the exe are only read and written by Python (Unicode-safe): as they are
         self.out = os.path.abspath(a.out)
         self.exe = os.path.abspath(a.exe)
+        global PORT4
+        PORT4 = build_safe(PORT4)   # the source tree (its build scripts and the generated sources)
         self.logs = os.path.join(self.cache, 'logs')
         os.makedirs(self.logs, exist_ok=True)
-        os.makedirs(self.out, exist_ok=True)
         cfg = json.load(open(os.path.join(PORT4, 'tools', 'build_tools.json')))
         self.rust = cfg['rust_toolchain']
         self.tools = {n: t for n, t in cfg['tools'].items() if OS in t['os']}
         self.toolchain = '%s-%s' % (self.rust, HOST)
+        try:
+            self.own_paths = own_tools.parse(a.tool, os.environ, OS)
+        except ValueError as e:
+            raise Fail(str(e))
+        self.pins = pins(cfg)
+        self.own = {}   # pin name -> own_tools.Result of the player's own tool (checked in preflight)
         self.state_path = os.path.join(self.cache, 'state.json')
         try:
             self.state = json.load(open(self.state_path))
@@ -87,33 +201,60 @@ class Build:
         os.replace(self.state_path + '.new', self.state_path)
 
     def root(self, name):
+        if name in self.own:
+            return self.own[name].root
         d = os.path.join(self.cache, 'tools', name)
         e = os.listdir(d)
         return os.path.join(d, e[0]) if len(e) == 1 and os.path.isdir(os.path.join(d, e[0])) else d
 
+    def has(self, name):
+        return name in self.own or os.path.isdir(os.path.join(self.cache, 'tools', name))
+
+    def fetched(self):
+        """the pinned tools this build downloads: all but the player's own"""
+        return {n: t for n, t in self.tools.items() if n not in self.own}
+
+    def own_rust(self):
+        r = self.own.get(own_tools.LOGICAL['rust'][OS])
+        return r.root if r else None
+
+    def tool_id(self, logical):
+        """what a stage key records of a tool: the pin's sha256, or the own tool's folder and version"""
+        n = own_tools.LOGICAL[logical][OS]
+        return ('own', self.own[n].root, self.own[n].version) if n in self.own else self.tools[n]['sha256']
+
     def target_dir(self):
         """cargo's target dir. The sdl3 build script's link path breaks at a space (N150 c-test 6: "C:\\cold cache"), and
-        an 8.3 short form did not survive cargo; so on Windows a cache path with a space uses %SystemDrive%\\renowhere-target."""
+        an 8.3 short form did not survive cargo; so on Windows a cache path with a space (or, before its short form is taken,
+        a non-ASCII character) uses %SystemDrive%\\renowhere-target-<hash of the cache path>."""
         t = os.path.join(self.cache, 'target')
-        if not WIN or ' ' not in t:
+        if not WIN or (' ' not in self.cache_long and self.cache_long.isascii()):
             return t
-        return os.path.join(os.environ.get('SystemDrive', 'C:') + os.sep, 'renowhere-target')
+        # review B5: one folder per cache (a hash of its path), so one install's cleanup never deletes another's target
+        tag = hashlib.sha256(self.cache_long.lower().encode('utf-8')).hexdigest()[:8]
+        return os.path.join(os.environ.get('SystemDrive', 'C:') + os.sep, 'renowhere-target-' + tag)
 
     def env(self):
         e = dict(os.environ)
-        e['RUSTUP_HOME'] = os.path.join(self.cache, 'rustup')
-        e['CARGO_HOME'] = os.path.join(self.cache, 'cargo')
+        e['CARGO_HOME'] = os.path.join(self.cache, 'cargo')   # the crate downloads stay in the cache, also with own Rust
         e['CARGO_TARGET_DIR'] = self.target_dir()
         e['RENOWHERE_DECOMP'] = self.decomp()   # tools/gen_game.py reads the decompile there
-        e.pop('RUSTUP_TOOLCHAIN', None)
-        paths = [os.path.join(e['CARGO_HOME'], 'bin')]
+        rust = self.own_rust()
+        if rust:
+            # the player's toolchain first on PATH; their RUSTUP_HOME / RUSTUP_TOOLCHAIN stay (a rustup proxy folder)
+            paths = [os.path.join(rust, 'bin')]
+            e['RUSTC'] = os.path.join(rust, 'bin', 'rustc' + EXT)
+        else:
+            e['RUSTUP_HOME'] = os.path.join(self.cache, 'rustup')
+            e.pop('RUSTUP_TOOLCHAIN', None)
+            paths = [os.path.join(e['CARGO_HOME'], 'bin')]
         if WIN:
             for n in ('llvm-mingw', 'cmake-windows'):
-                if os.path.isdir(os.path.join(self.cache, 'tools', n)):
+                if self.has(n):
                     paths.append(os.path.join(self.root(n), 'bin'))
         e['PATH'] = os.pathsep.join(paths + [e.get('PATH', '')])
         jdk = 'jdk-windows' if WIN else 'jdk-linux'
-        if os.path.isdir(os.path.join(self.cache, 'tools', jdk)):
+        if self.has(jdk):
             e['JAVA_HOME'] = self.root(jdk)
         return e
 
@@ -145,24 +286,59 @@ class Build:
             self.save()
         say('STAGE', name, 'done', '%.0fs' % (time.time() - t0))
 
+    def edition(self):
+        """the exe's edition (tools/edition.py), None when unsupported"""
+        sys.path.insert(0, os.path.join(PORT4, 'tools'))
+        import edition
+        return edition.identify(self.exe)
+
+    def manifest(self):
+        """the edition's reference list of generated sources (tools/gen_game.py manifest_of)"""
+        ed = self.edition()
+        return os.path.join(PORT4, 'tools', 'ghidra', 'gen.sha256') if ed == 'us16' else \
+            os.path.join(PORT4, 'tools', 'editions', 'gen.%s.sha256' % ed)
+
     # stages
+    def check_own(self):
+        """the player's own tools: checked and reported (TOOL lines, logs/tools.log); an unusable one stops the build,
+        a version other than the pin is used with a warning"""
+        with open(os.path.join(self.logs, 'tools.log'), 'w', encoding='utf-8') as f:
+            for r in own_tools.check_all(self.own_paths, self.pins, OS):
+                say(r.line())
+                f.write('%s: %s (%s) %s version %s %s\n' % (r.name, r.path, r.root, r.status, r.version, r.text))
+                if r.status == 'error':
+                    raise Fail('your own %s (%s): %s' % (r.name, r.path, r.text))
+                self.own[own_tools.LOGICAL[r.name][OS]] = r
+
     def preflight(self):
+        self.check_own()
         free = shutil.disk_usage(self.cache).free
+        # the target folder of an earlier (failed) build is reused or overwritten by cargo: its size counts as free (N150
+        # S5-10: after a failed build, every retry stopped at "4.4 GiB, 5 GiB needed"); only when it is on the same drive
+        t = self.target_dir()
+        try:
+            if os.path.isdir(t) and os.stat(t).st_dev == os.stat(self.cache).st_dev:
+                free += dir_size(t)
+        except OSError:
+            pass
         if free < 5 << 30:
             raise Fail('not enough free disk space in %s: %.1f GiB, 5 GiB needed' % (self.cache, free / (1 << 30)))
         if not os.path.isfile(self.exe):
             raise Fail('bugs.exe not found: %s' % self.exe)
         self.exe_sha = sha_file(self.exe)
-        want = open(os.path.join(PORT4, 'tools', 'ghidra', 'bugs.exe.sha256')).read().strip()[:64]
-        if self.exe_sha != want:
-            raise Fail('unsupported bugs.exe (sha256 %s); this build needs the US v1.6 executable' % self.exe_sha)
+        if self.edition() is None:
+            raise Fail('unsupported bugs.exe (sha256 %s); this build needs the US v1.6 or Europe v1.0 executable' % self.exe_sha)
         tree = os.path.join(PORT4, 'tree.sha256')
         if os.path.isfile(tree):   # the shipped tree (export_public.py); a developer tree has none
             bad = [rel for h, rel in (l.split('  ', 1) for l in open(tree, encoding='utf-8').read().split('\n') if l)
                    if not os.path.isfile(os.path.join(PORT4, rel)) or sha_file(os.path.join(PORT4, rel)) != h]
             if bad:
-                raise Fail('the source files are damaged or changed (%d files, first: %s); reinstall reNowhere' % (len(bad), bad[0]))
-        need = ['curl'] if WIN else ['cc', 'curl', 'tar', 'cmake', 'pkg-config']
+                # review 2026-12-01: drop the launcher's sync marker of this copy, so the next start copies it again
+                marker = os.path.join(os.path.dirname(PORT4), '.tree.sha256')
+                if os.path.isfile(marker):
+                    os.remove(marker)
+                raise Fail('the source files are damaged or changed (%d files, first: %s); start reNowhere again to repair them, or reinstall it' % (len(bad), bad[0]))
+        need = [] if WIN else ['cc', 'tar', 'cmake', 'pkg-config']   # curl: only when something is downloaded (fetch)
         missing = [p for p in need if not shutil.which(p)]
         if missing:
             raise Fail('missing programs: %s; install them with your package manager' % ', '.join(missing))
@@ -170,29 +346,49 @@ class Build:
     def fetch(self):
         dl = os.path.join(self.cache, 'downloads')
         os.makedirs(dl, exist_ok=True)
-        for name, t in self.tools.items():
+        for name, t in self.fetched().items():
             target = os.path.join(dl, os.path.basename(t['url']))
             if os.path.exists(target) and sha_file(target) == t['sha256']:
                 continue
+            if not shutil.which('curl'):
+                self.offline(dl, '%s: no curl to download it' % name)
             part = target + '.part'
-            p = subprocess.Popen(['curl', '-L', '--fail', '--retry', '3', '-C', '-', '-s', '-S', '-o', part, t['url']],
+            p = subprocess.Popen(['curl', '-L', *CURL_HTTPS, '--fail', '--retry', '3', '-C', '-', '-s', '-S', '-o', part, t['url']],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             while p.poll() is None:
                 say('PROGRESS fetch %d %d %s' % (os.path.getsize(part) if os.path.exists(part) else 0, t.get('size', 0), name))
                 time.sleep(1)
             if p.returncode:
-                raise Fail('%s: download failed (curl exit %d: %s)' % (name, p.returncode, p.stderr.read().decode(errors='replace').strip()[:200]))
+                self.offline(dl, '%s: download failed (curl exit %d: %s)' % (name, p.returncode, p.stderr.read().decode(errors='replace').strip()[:200]))
             if sha_file(part) != t['sha256']:
                 os.remove(part)
-                raise Fail('%s: checksum mismatch' % name)
+                self.offline(dl, '%s: the download does not match its checksum' % name)
             os.replace(part, target)
 
+    def offline(self, dl, why):
+        """a download failed: list every pinned file still missing (MISSING lines and downloads/MISSING.txt: name,
+        sha256, official URL), so the player can fetch them elsewhere and put them into the downloads folder, then stop"""
+        rows = []
+        for name, t in self.fetched().items():
+            f = os.path.join(dl, os.path.basename(t['url']))
+            if not (os.path.isfile(f) and sha_file(f) == t['sha256']):
+                rows.append((os.path.basename(t['url']), t['sha256'], t['url']))
+        with open(os.path.join(dl, 'MISSING.txt'), 'w', encoding='utf-8') as f:
+            f.write('Put these files into this folder (%s), then build again. Each must match its sha256.\n\n' % dl)
+            for r in rows:
+                f.write('%s\n  sha256 %s\n  from   %s\n\n' % r)
+        for r in rows:
+            say('MISSING', *r)
+        raise Fail('%s. Without a download: put the files listed in %s into %s, or use your own tools; then build again'
+                   % (why, os.path.join(dl, 'MISSING.txt'), dl))
+
     def unpack(self):
-        for i, (name, t) in enumerate(self.tools.items()):
-            say('PROGRESS unpack %d %d %s' % (i, len(self.tools), name))
+        tools = self.fetched()
+        for i, (name, t) in enumerate(tools.items()):
+            say('PROGRESS unpack %d %d %s' % (i, len(tools), name))
             src = os.path.join(self.cache, 'downloads', os.path.basename(t['url']))
             dest = os.path.join(self.cache, 'tools', name)
-            shutil.rmtree(dest, ignore_errors=True)
+            rmtree_rw(dest, ignore_errors=True)
             os.makedirs(dest)
             if t['unpack'] == 'zip':
                 with zipfile.ZipFile(src) as z:
@@ -234,12 +430,12 @@ class Build:
         for k in ('decompile', 'gen', 'decompile_note'):
             self.state.pop(k, None)
         self.save()
-        shutil.rmtree(self.decomp(), ignore_errors=True)
+        rmtree_rw(self.decomp(), ignore_errors=True)
 
     def decompile(self):
         """one fresh decompile. Its manifest result (tools/ghidra/decomp.sha256, a diagnostic) is kept for the error
         report; whether the decompile is usable is decided by the generated sources (gen, hotfix 0.2.4)"""
-        shutil.rmtree(self.decomp(), ignore_errors=True)
+        rmtree_rw(self.decomp(), ignore_errors=True)
         self.run([sys.executable, 'tools/decompile_game.py', '--ghidra', self.root('ghidra'), '--exe', self.exe,
                   '--work', self.decomp()], 'decompile', PORT4)
         notes = [l.strip() for l in open(os.path.join(self.logs, 'decompile.log'), encoding='utf-8', errors='replace')
@@ -248,25 +444,31 @@ class Build:
 
     def gen(self):
         e = self.env()
+        rust = self.own_rust()
         if not WIN and not os.environ.get('C2RS_OBJDUMP'):
-            os.environ['C2RS_OBJDUMP'] = os.path.join(e['RUSTUP_HOME'], 'toolchains', self.toolchain, 'lib', 'rustlib',
-                                                      HOST, 'bin', 'llvm-objdump')
-        self.run([sys.executable, 'tools/gen_game.py', '--exe', self.exe, '--jobs', str(self.a.jobs)], 'gen', PORT4)
+            od = os.path.join(rust, 'lib', 'rustlib', HOST, 'bin', 'llvm-objdump') if rust else \
+                os.path.join(e['RUSTUP_HOME'], 'toolchains', self.toolchain, 'lib', 'rustlib', HOST, 'bin', 'llvm-objdump')
+            if not rust or os.path.isfile(od):   # own Rust without llvm-tools: gen_game.py picks the system objdump
+                os.environ['C2RS_OBJDUMP'] = od
+        r = self.run([sys.executable, 'tools/gen_game.py', '--exe', self.exe, '--jobs', str(self.a.jobs)], 'gen', PORT4, ok=(3, 5))
         last = [l for l in open(os.path.join(self.logs, 'gen.log'), encoding='utf-8', errors='replace').read().split('\n') if l.strip()][-1]
+        if r in (3, 5):
+            raise DecompileDiffers('generated sources: %s' % last)
         if not last.startswith('generated sources match the reference: build '):
             raise Fail('generated sources: %s' % last)
         self.build_id = last.split()[-1]
         self.state['build_id'] = self.build_id
 
     def cargo(self):
-        cargo = os.path.join(self.cache, 'cargo', 'bin', 'cargo' + EXT)
+        rust = self.own_rust()
+        cargo = os.path.join(rust or os.path.join(self.cache, 'cargo'), 'bin', 'cargo' + EXT)
         feat = cargo_flags()
-        tc = '+' + self.toolchain
+        tc = [] if rust else ['+' + self.toolchain]
         # fetch first (download errors surface here); the build stays --locked but not --offline: an offline Windows
         # build with the sdl3 source feature did not find the `cc` crate in the index cache (N150 c-test 6)
-        self.run([cargo, tc, 'fetch', '--locked'], 'cargo', PORT4)
-        self.run([cargo, tc, 'build', '--release', '--locked', '--bins'] + feat, 'cargo', PORT4)
-        self.run([cargo, tc, 'build', '--release', '--locked', '-p', 'render', '--example', 'rplay'] + feat,
+        self.run([cargo] + tc + ['fetch', '--locked'], 'cargo', PORT4)
+        self.run([cargo] + tc + ['build', '--release', '--locked', '--bins'] + feat, 'cargo', PORT4)
+        self.run([cargo] + tc + ['build', '--release', '--locked', '-p', 'render', '--example', 'rplay'] + feat,
                  'cargo', PORT4)
 
     def install(self):
@@ -283,10 +485,10 @@ class Build:
         open(os.path.join(self.out, 'build-id.txt'), 'w').write(self.build_id + '\n')   # last: the install is complete
 
     def cleanup(self):
-        if self.a.delete_cache:
+        if self.a.delete_cache:   # cache folders only: the player's own tools are never touched
             for d in ('tools', 'downloads', 'rustup', 'cargo', 'target'):
-                shutil.rmtree(os.path.join(self.cache, d), ignore_errors=True)
-            shutil.rmtree(self.target_dir(), ignore_errors=True)
+                rmtree_rw(os.path.join(self.cache, d), ignore_errors=True)
+            rmtree_rw(self.target_dir(), ignore_errors=True)
             self.state = {'build_id': self.build_id}
             self.save()
 
@@ -296,36 +498,58 @@ class Build:
         tool_shas = sorted(t['sha256'] for t in self.tools.values())
         self.staged('preflight', None, self.preflight)
         k_tools = key_of('tools', tool_shas)
+        k_dec_tools = k_tools
+        if self.own:
+            # own tools: the keys follow what is downloaded and which own tool (folder, version) is used; without own
+            # tools the keys stay those of 0.2.4 (no rebuild after an update)
+            k_tools = key_of('tools', sorted(t['sha256'] for t in self.fetched().values()),
+                             sorted((n, r.root, r.version) for n, r in self.own.items()))
+            k_dec_tools = key_of('decompile-tools', self.tool_id('ghidra'), self.tool_id('java'))
         if on('fetch'): self.staged('fetch', k_tools, self.fetch)
         if on('unpack'): self.staged('unpack', k_tools, self.unpack)
         k_rust = key_of('rust', self.toolchain, k_tools)
-        if on('rust'): self.staged('rust', k_rust, self.rustup)
+        if self.own_rust():
+            k_rust = key_of('rust', self.tool_id('rust'))
+            if on('rust'): say('STAGE', 'rust', 'skip')
+        elif on('rust'): self.staged('rust', k_rust, self.rustup)
         gh = os.path.join(PORT4, 'tools', 'ghidra')
         scripts = sorted((f, sha_file(os.path.join(gh, f))) for f in os.listdir(gh) if f.endswith(('.java', '.txt', '.tsv')))
-        k_dec = key_of('decompile', self.exe_sha, k_tools, scripts, sha_file(os.path.join(PORT4, 'tools', 'decompile_game.py')))
-        have_dec = lambda: all(os.path.isdir(os.path.join(self.decomp(), d)) for d in ('dec2', 'dec2n'))
-        if on('decompile'): self.staged('decompile', k_dec, self.decompile, have_dec)
-        k_gen = key_of('gen', k_dec, sha_file(os.path.join(gh, 'gen.sha256')))
-        have_gen = lambda: os.path.isfile(os.path.join(PORT4, 'render', 'src', 'gen_render.rs'))
-        if on('gen'):
-            # the generated sources are the check (tools/ghidra/gen.sha256): Ghidra's analysis can vary between runs and
-            # machines, gen absorbs the known variants, anything else differs there. A decompile whose generation does
-            # not match is dropped and made again from scratch, up to 3 attempts (hotfix 0.2.4)
-            tried = []
-            for attempt in range(1, 4):
-                try:
-                    self.staged('gen', k_gen, self.gen, have_gen)
-                    break
-                except Fail as e:
-                    tried.append('attempt %d: %s; decompile manifest: %s'
-                                 % (attempt, e, self.state.get('decompile_note', 'not recorded (decompile from an earlier start)')))
-                    say('PROGRESS gen %d 3 %s' % (attempt, tried[-1]))
-                    self.drop_decompile()
-                    if not on('decompile') or attempt == 3:
-                        raise Fail('the generated sources differ from the release in %d attempts; please report it '
-                                   '(logs: %s)\n%s' % (attempt, self.logs, '\n'.join(tried)))
-                    self.staged('decompile', k_dec, self.decompile, have_dec)
-        k_cargo = key_of('cargo', k_gen, k_rust, sha_file(os.path.join(PORT4, 'Cargo.lock')), ' '.join(cargo_flags()), source_key())
+        manifest = self.manifest()
+        if on('decompile') and on('gen') and gen_matches(manifest):
+            # the generated sources on disk already are this version's (an update that does not change them, user
+            # 2026-12-01 "only rebuild changed files"): no decompile, no generation
+            say('STAGE', 'decompile', 'skip')
+            say('STAGE', 'gen', 'skip')
+            self.build_id = hashlib.sha256(open(manifest, 'rb').read()).hexdigest()[:16]
+            self.state['build_id'] = self.build_id
+            self.save()
+        else:
+            k_dec = key_of('decompile', self.exe_sha, k_dec_tools, scripts, sha_file(os.path.join(PORT4, 'tools', 'decompile_game.py')))
+            have_dec = lambda: all(os.path.isdir(os.path.join(self.decomp(), d)) for d in ('dec2', 'dec2n'))
+            if on('decompile'): self.staged('decompile', k_dec, self.decompile, have_dec)
+            k_gen = key_of('gen', k_dec, sha_file(manifest))
+            have_gen = lambda: os.path.isfile(os.path.join(PORT4, 'render', 'src', 'gen_render.rs'))
+            if on('gen'):
+                # the generated sources are the check (the edition's gen manifest): Ghidra's analysis can vary between
+                # runs and machines, gen absorbs the known variants, anything else differs there. A decompile whose
+                # generation does not match is dropped and made again from scratch, up to 3 attempts (hotfix 0.2.4)
+                tried = []
+                for attempt in range(1, 4):
+                    try:
+                        self.staged('gen', k_gen, self.gen, have_gen)
+                        break
+                    except DecompileDiffers as e:   # a failure the decompile did not cause stops at once (no retry)
+                        tried.append('attempt %d: %s; decompile manifest: %s'
+                                     % (attempt, e, self.state.get('decompile_note', 'not recorded (decompile from an earlier start)')))
+                        say('PROGRESS gen %d 3 %s' % (attempt, tried[-1]))
+                        self.drop_decompile()
+                        if not on('decompile') or attempt == 3:
+                            raise Fail('the generated sources differ from the release in %d attempts; please report it '
+                                       '(logs: %s)\n%s' % (attempt, self.logs, '\n'.join(tried)))
+                        self.staged('decompile', k_dec, self.decompile, have_dec)
+        # cargo follows what it compiles: the generated sources (their manifest) and the port's own sources; cargo itself
+        # then recompiles only the crates whose files changed (the source sync keeps unchanged files' times)
+        k_cargo = key_of('cargo', sha_file(manifest), k_rust, sha_file(os.path.join(PORT4, 'Cargo.lock')), ' '.join(cargo_flags()), source_key())
         rplay = os.path.join(self.target_dir(), 'release', 'examples', 'rplay' + EXT)
         if on('cargo'): self.staged('cargo', k_cargo, self.cargo, lambda: os.path.isfile(rplay))
         if on('install'): self.staged('install', None, self.install)
@@ -341,13 +565,26 @@ def main():
         except (AttributeError, ValueError):
             pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--exe', required=True)
-    ap.add_argument('--cache', required=True)
-    ap.add_argument('--out', required=True)
+    ap.add_argument('--exe')
+    ap.add_argument('--cache')
+    ap.add_argument('--out')
     ap.add_argument('--delete-cache', action='store_true')
     ap.add_argument('--jobs', type=int, default=os.cpu_count() or 1)
     ap.add_argument('--only', nargs='*')
+    ap.add_argument('--tool', action='append', metavar='NAME=DIR', help='use your own tool folder instead of the pinned download')
+    ap.add_argument('--check-tools', action='store_true', help='check the --tool folders (TOOL lines) and exit')
     a = ap.parse_args()
+    if a.check_tools:   # the launcher's "Test" button: no build, nothing written
+        try:
+            own = own_tools.parse(a.tool, os.environ, OS)
+        except ValueError as e:
+            say('ERROR', e)
+            sys.exit(1)
+        for r in own_tools.check_all(own, pins(json.load(open(os.path.join(PORT4, 'tools', 'build_tools.json')))), OS):
+            say(r.line())
+        return
+    if not (a.exe and a.cache and a.out):
+        ap.error('--exe, --cache and --out are required')
     try:
         Build(a).main()
     except Fail as e:

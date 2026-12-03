@@ -167,6 +167,9 @@ fn batch(tex: &str, pack: &str, weights: Option<&str>) -> i32 {
         Ok(m) => m, Err(e) => { eprintln!("[upscale] weights: {e}"); return 1; } };
     let up = match upscale::gpu::Upscaler::new(&model, 1 << 27) { Ok(u) => u, Err(e) => { eprintln!("[upscale] {e}"); return 3; } };
     if let Err(e) = std::fs::create_dir_all(pack) { eprintln!("[upscale] {pack}: {e}"); return 1; }
+    // the pack's colour tag from the dump (texdump writes colour.txt; missing = pc): the game uses only a pack of its colours
+    let colour = std::fs::read_to_string(std::path::Path::new(tex).join("colour.txt")).map(|t| t.trim().to_string()).unwrap_or_else(|_| "pc".into());
+    if let Err(e) = std::fs::write(std::path::Path::new(pack).join("colour.txt"), format!("{colour}\n")) { eprintln!("[upscale] {pack}: {e}"); return 1; }
     let list = ordered(tex);
     let total = list.len();
     let nlevels = list.iter().filter(|x| x.4 != 999).map(|x| x.4).collect::<std::collections::BTreeSet<_>>();
@@ -216,4 +219,22 @@ fn batch(tex: &str, pack: &str, weights: Option<&str>) -> i32 {
     eprintln!("[upscale] {runs} model runs (deduped) for {total} textures");
     eprintln!("[upscale] {total} textures in {:.1} s", t0.elapsed().as_secs_f32());
     0
+}
+
+#[cfg(test)]
+mod estimate_tests {
+    /// the launcher's ETA (bench a s per run + b s per padded texel over these units) against the N150's measured times
+    /// (2026-12-01, 0.2.3 log: bench a 0.174039, b 0.0009322; a 512x128 texture 153994 ms, a 4x4 texture 548..573 ms)
+    #[test]
+    fn units_match_the_n150_times() {
+        let (a, b) = (0.174039, 0.0009322);
+        let pad = |n: usize| n + 2 * upscale::PAD;
+        let (r, t) = super::units(pad(512), pad(128));
+        assert_eq!((r, t), (10.0, 163_072.0));
+        let est = a * r + b * t;
+        assert!((est - 153.994).abs() / 153.994 < 0.02, "512x128: {est:.1} s vs 154.0 s measured");
+        let (r, t) = super::units(pad(4), pad(4));
+        let est = a * r + b * t;
+        assert!((0.53..0.58).contains(&est), "4x4: {est:.3} s vs 0.55..0.57 s measured");
+    }
 }

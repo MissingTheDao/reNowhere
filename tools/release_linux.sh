@@ -6,6 +6,9 @@ set -e
 V=$1 RUNTIME=$2 OUT=$3
 [ -n "$V" ] && [ -f "$RUNTIME" ] && [ -n "$OUT" ] || { echo "usage: $0 <version> <type2 runtime> <out dir>" >&2; exit 2; }
 cd "$(dirname "$0")/.."
+# no builder paths in the binary (QA S2): the home, cargo and rustup folders and the tree are remapped (later flags win)
+CH=${CARGO_HOME:-$HOME/.cargo} RH=${RUSTUP_HOME:-$HOME/.rustup}
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=home --remap-path-prefix=$CH=cargo --remap-path-prefix=$RH=rustup --remap-path-prefix=$PWD=renowhere"
 cargo build --release -p launcher
 mkdir -p "$OUT"
 python3 tools/package.py --version "$V" --os linux --launcher target/release/renowhere --out "$OUT"

@@ -415,6 +415,7 @@ name = "launcher"
 version = "0.1.0"
 dependencies = [
  "fontdue",
+ "formats",
  "sdl3-sys",
 ]
 
@@ -776,7 +777,9 @@ name = "render"
 version = "0.1.0"
 dependencies = [
  "fontdue",
+ "formats",
  "libc",
+ "log",
  "retro-audio",
  "retro-gl11",
  "retro-sdl",
@@ -801,8 +804,8 @@ dependencies = [
 
 [[package]]
 name = "retro-gl11"
-version = "0.1.1"
-source = "git+https://github.com/MissingTheDao/retro-gl11?rev=df8a124ce76d637c3ab2d0bdbf259c0c4a444123#df8a124ce76d637c3ab2d0bdbf259c0c4a444123"
+version = "0.1.2"
+source = "git+https://github.com/MissingTheDao/retro-gl11?rev=6a85754c0c36812d8be4f7b294d56060622c8891#6a85754c0c36812d8be4f7b294d56060622c8891"
 dependencies = [
  "retro-wgpu",
 ]

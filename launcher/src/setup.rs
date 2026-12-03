@@ -2,6 +2,7 @@
 //! Drafted by the local model from spec/setup.md; identify / extract / installed_ok rewritten in review (Claude).
 use std::path::{Path, PathBuf};
 use std::collections::BTreeMap;
+use crate::installrec::{InstallRecord, RecDisc, files_present, offered_languages, store_present};
 use crate::manifest::{Disc, DISCS};
 use std::sync::{Arc, Mutex};
 use std::fs::{self, File};
@@ -20,6 +21,66 @@ pub fn fnv1a64(h: u64, bytes: &[u8]) -> u64 {
 
 pub const FNV_START: u64 = 0xcbf29ce484222325;
 
+/// portable mode: a file `portable.txt` next to the launcher (the AppImage's folder on Linux) keeps everything in
+/// `renowhere-data` beside it (the build cache, the game, saves and settings) instead of %APPDATA% / ~/.local/share,
+/// and no Start menu or app menu entry is written. RENOWHERE_HOME still wins.
+pub fn portable_root() -> Option<PathBuf> {
+    let exe = appimage().or_else(|| env::current_exe().ok())?;
+    portable_root_for(&exe, &user_root())
+}
+
+/// the AppImage file this launcher runs from, and its mounted folder (QA X1, 2026-12-02): $APPIMAGE / $APPDIR are trusted
+/// only when this program itself lies under $APPDIR (a launcher started from another AppImage, e.g. a game manager,
+/// inherits that one's variables)
+pub fn appimage() -> Option<PathBuf> { appimage_of(env::var_os("APPIMAGE"), env::var_os("APPDIR"), env::current_exe().ok()).map(|x| x.0) }
+pub fn appdir() -> Option<PathBuf> { appimage_of(env::var_os("APPIMAGE"), env::var_os("APPDIR"), env::current_exe().ok()).map(|x| x.1) }
+
+fn appimage_of(image: Option<std::ffi::OsString>, dir: Option<std::ffi::OsString>, exe: Option<PathBuf>) -> Option<(PathBuf, PathBuf)> {
+    let (image, dir, exe) = (PathBuf::from(image?), PathBuf::from(dir?), exe?);
+    let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    (image.is_absolute() && dir.is_absolute() && canon(&exe).starts_with(canon(&dir))).then_some((image, dir))
+}
+
+/// review 2026-12-01: a player who already has a per-user install (0.2.2 and older) keeps it, saves and build included,
+/// even with portable.txt; portable mode starts only when renowhere-data exists or there is no older install
+fn portable_root_for(exe: &std::path::Path, user: &std::path::Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let data = dir.join("renowhere-data");
+    (dir.join("portable.txt").is_file() && (data.is_dir() || !user.join("launcher.cfg").is_file())).then_some(data)
+}
+
+/// the per-user data folder: %APPDATA%\renowhere on Windows, $XDG_DATA_HOME/renowhere or ~/.local/share/renowhere
+pub fn user_root() -> PathBuf {
+    if cfg!(windows) {
+        // QA X5: no APPDATA -> an empty (relative) root, refused by main (never the current folder)
+        env::var_os("APPDATA").map(PathBuf::from).filter(|p| p.is_absolute()).map(|p| p.join("renowhere")).unwrap_or_default()
+    } else if let Some(xdg) = env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        // review B7: the XDG spec says an empty or relative XDG_DATA_HOME is ignored
+        xdg.join("renowhere")
+    } else {
+        env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).map(|h| h.join(".local/share/renowhere")).unwrap_or_default()
+    }
+}
+
+/// QA X4 (2026-12-02): one launcher per data folder: an OS lock on <root>/launcher.lock, held while the launcher runs
+/// (released by the OS when it ends or crashes; not inherited by the game it starts). Err: another launcher holds it.
+pub fn lock_instance(root: &Path) -> Result<File, String> {
+    fs::create_dir_all(root).map_err(|e| format!("Cannot create {}: {e}", root.display()))?;
+    let p = root.join("launcher.lock");
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).map_err(|e| format!("Cannot open {}: {e}", p.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(fs::TryLockError::WouldBlock) => Err("reNowhere is already running (another launcher uses this data folder). Close it first.".into()),
+        Err(fs::TryLockError::Error(e)) => { eprintln!("[launcher] {} cannot be locked ({e}); going on without the lock", p.display()); Ok(f) }
+    }
+}
+
+/// QA X5 (2026-12-02): the data folder must be an absolute path; an empty or relative one (RENOWHERE_HOME="", no
+/// APPDATA / HOME) would create and delete the stores relative to the current folder
+pub fn root_problem(root: &Path) -> Option<String> {
+    (!root.is_absolute()).then(|| format!("The data folder is not a full path ({:?}). Set RENOWHERE_HOME to a full path, or start reNowhere from a normal user session.", root.display().to_string()))
+}
+
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub root: PathBuf,
@@ -35,14 +96,10 @@ impl Paths {
     pub fn new() -> Paths {
         let root = if let Ok(home) = env::var("RENOWHERE_HOME") {
             PathBuf::from(home)
-        } else if cfg!(windows) {
-            PathBuf::from(env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("renowhere")
+        } else if let Some(p) = portable_root() {
+            p
         } else {
-            if let Ok(xdg) = env::var("XDG_DATA_HOME") {
-                PathBuf::from(xdg).join("renowhere")
-            } else {
-                env::var("HOME").map(|home| PathBuf::from(home).join(".local/share/renowhere")).unwrap_or_else(|_| PathBuf::from("."))
-            }
+            user_root()
         };
 
         let game_bin = root.join("run").join("game").join("bin");
@@ -62,6 +119,13 @@ impl Paths {
             saves,
         }
     }
+
+    /// the install record (crate::installrec): the imported discs and their files, next to launcher.cfg
+    pub fn record(&self) -> PathBuf { self.root.join("discs.tsv") }
+    /// the per-disc stores (crate::discstore): run/discs/<disc id>
+    pub fn stores(&self) -> PathBuf { self.root.join("run").join("discs") }
+    /// what the last assembly of the game folder placed (crate::discstore::reconcile)
+    pub fn view_state(&self) -> PathBuf { self.root.join("view.tsv") }
 
     pub fn game_root(&self) -> PathBuf {
         self.root.join("run").join("game")
@@ -116,6 +180,10 @@ pub struct Progress {
     pub file: String,
     pub finished: bool,
     pub error: Option<String>,
+    /// the build's warnings about the player's own tools (driver TOOL lines with status warn)
+    pub warn: Vec<String>,
+    /// pinned files a failed download left missing (driver MISSING lines: file names for <build cache>/downloads)
+    pub missing: Vec<String>,
 }
 
 pub type Shared = Arc<Mutex<Progress>>;
@@ -191,7 +259,7 @@ pub fn identify(src: &Source) -> Result<&'static Disc, String> {
         best.map(|b| b.1).unwrap_or_else(|| "no known disc".into())))
 }
 
-fn hash_file(path: &Path) -> io::Result<u64> {
+pub fn hash_file(path: &Path) -> io::Result<u64> {
     let mut f = File::open(path)?;
     let mut buf = vec![0u8; 1 << 20];
     let mut h = FNV_START;
@@ -220,7 +288,16 @@ pub fn extract(src: Source, disc: &'static Disc, paths: &Paths, p: Shared) {
 fn extract_inner(src: Source, disc: &'static Disc, paths: &Paths, p: &Shared) -> Result<(), String> {
     let mut o = open_source(&src)?;
     { let mut g = p.lock().map_err(|_| "lock")?; g.total = disc.files.iter().map(|f| f.size).sum(); g.done = 0; }
-    let root = paths.game_root();
+    // the record before anything is written (QA L1, 2026-12-02): an older install's other discs move into their stores;
+    // the disc being imported is not migrated (its files come from the disc now: the recovery when a file of an older
+    // install differs, and --setup on an older install)
+    let mut rec = record_migrated(paths, Some(disc.name))?;
+    // into the disc's staged store (run/discs/<id>.part), verified file by file; it becomes the store when complete
+    let root = crate::discstore::part_dir(&paths.stores(), disc.id);
+    let need: u64 = disc.files.iter().filter(|f| fs::metadata(root.join(f.path)).map(|m| m.len() != f.size).unwrap_or(true)).map(|f| f.size).sum();
+    if let Some(free) = crate::discstore::free_bytes(&paths.root) {
+        if free < need + (64 << 20) { return Err(format!("Not enough free disk space for the game files: {} MB needed, {} MB free.", (need >> 20) + 64, free >> 20)); }
+    }
     for f in disc.files {
         if let Ok(mut g) = p.lock() { g.file = f.path.to_string(); }
         let dest = root.join(f.path);
@@ -264,19 +341,147 @@ fn extract_inner(src: Source, disc: &'static Disc, paths: &Paths, p: &Shared) ->
         if let Ok(mut g) = p.lock() { g.done = base + f.size; }
     }
     fs::create_dir_all(&paths.work).map_err(|e| format!("Cannot create {}: {}", paths.work.display(), e))?;
-    let mut cfg = Cfg::load(&paths.cfg);
-    cfg.set("disc", disc.name);
-    cfg.save(&paths.cfg).map_err(|e| format!("Cannot write {}: {}", paths.cfg.display(), e))?;
+    crate::discstore::commit_store(&paths.stores(), disc.id).map_err(|e| format!("Cannot store the disc files: {e}"))?;
+    // a re-import renews this disc's files in the game folder (review 2026-12-01)
+    crate::discstore::forget_disc(&paths.view_state(), disc.name)?;
+    // the record: this disc added (a re-import replaces its entry; the first disc of an install is the base), then the
+    // game folder assembled from the stores (edition gating step 2, advisor 2026-12-01)
+    rec.add_disc(RecDisc::from_disc(disc));
+    rec.save(&paths.record()).map_err(|e| format!("Cannot write {}: {}", paths.record().display(), e))?;
+    assemble(paths, &rec)?;
     Ok(())
 }
 
-/// fast check for later launches (sizes of every file, hash of bugs.exe)
-pub fn installed_ok(paths: &Paths, cfg: &Cfg) -> bool {
-    let Some(disc) = cfg.get("disc").and_then(|n| DISCS.iter().find(|d| d.name == n)) else { return false };
+/// the disc of a record entry
+pub fn disc_of(name: &str) -> Option<&'static Disc> { DISCS.iter().find(|d| d.name == name) }
+
+/// the install record as it is now. A pre-store install (record version 1 or none: the files of its one disc directly
+/// in the game folder) is migrated: the files that match the disc by size and hash move into its store; a file that
+/// does not match stops it (import the disc again). Unrecorded files stay in the game folder.
+pub fn current_record(paths: &Paths) -> Result<InstallRecord, String> { record_migrated(paths, None) }
+
+/// current_record, without migrating the disc `skip` (one being imported)
+fn record_migrated(paths: &Paths, skip: Option<&str>) -> Result<InstallRecord, String> {
+    let mut rec = match InstallRecord::load(&paths.record()) {
+        Some(r) => r,
+        None => match Cfg::load(&paths.cfg).get("disc").and_then(disc_of) {
+            Some(d) => InstallRecord { discs: vec![RecDisc::from_disc(d)], base: Some(d.name.to_string()) },
+            None => return Ok(InstallRecord::default()),
+        },
+    };
+    // QA X3: a recorded disc lists only files of its manifest (a hand-edited row cannot name another path)
+    for d in rec.discs.iter_mut() {
+        if let Some(m) = disc_of(&d.name) { d.files.retain(|f| m.files.iter().any(|x| x.path == f.path)); }
+    }
+    for d in rec.discs.iter().filter(|d| Some(d.name.as_str()) != skip) {
+        let id = disc_of(&d.name).map(|x| x.id).ok_or_else(|| format!("Unknown disc in the install record: {}", d.name))?;
+        if !crate::discstore::store_dir(&paths.stores(), id).exists() {
+            if let Err(e) = crate::discstore::migrate(d, id, &paths.stores(), &paths.game_root()) {
+                // a hand-edited bin/config.pc (review 2026-12-01): the disc's original cannot be rebuilt without the
+                // disc; the edit is kept as the save folder's config.pc (read first by the game) when there is none yet
+                let edited = paths.game_bin.join("config.pc");
+                if e.starts_with("bin/config.pc") && edited.is_file() && !paths.saves.join("config.pc").exists() {
+                    let kept = fs::create_dir_all(&paths.saves).and_then(|_| fs::copy(&edited, paths.saves.join("config.pc"))).is_ok();
+                    if kept { return Err(format!("{e} (your changed config.pc was kept in the save folder)")); }
+                }
+                return Err(e);
+            }
+        }
+    }
+    if rec.base.is_none() { rec.base = rec.base_disc().map(|d| d.name.clone()); }
+    // a record that cannot be written (read-only data folder, full disk) is still the record (QA L3): logged only
+    if let Err(e) = rec.save(&paths.record()) { eprintln!("[launcher] cannot write {}: {e}", paths.record().display()); }
+    Ok(rec)
+}
+
+/// the game folder assembled as the record's view (idempotent; also the recovery of an interrupted change): hard links
+/// into the stores where the file system allows them, else copies (reconcile checks the free space for what it copies)
+pub fn assemble(paths: &Paths, rec: &InstallRecord) -> Result<(), String> {
+    use crate::discstore::{reconcile, Mode};
+    let view = paths.game_root();
+    fs::create_dir_all(&view).map_err(|e| format!("Cannot create {}: {}", view.display(), e))?;
+    // link probe: a link from a store into the game folder
+    let mode = match rec.base_disc().and_then(|b| disc_of(&b.name)).map(|d| crate::discstore::store_dir(&paths.stores(), d.id)) {
+        Some(st) => {
+            let probe = view.join(".link-probe");
+            let _ = fs::remove_file(&probe);
+            let ok = crate::discstore::files_in(&st).first().is_some_and(|f| fs::hard_link(f, &probe).is_ok());
+            let _ = fs::remove_file(&probe);
+            if ok { Mode::Link } else { Mode::Copy }
+        }
+        None => Mode::Copy,
+    };
+    let id_of = |n: &str| disc_of(n).map(|d| d.id.to_string());
+    let r = reconcile(rec, &id_of, &paths.stores(), &view, &paths.view_state(), mode)?;
+    if r.placed + r.removed > 0 { eprintln!("[launcher] game folder ({mode:?}): {} placed, {} removed, {} kept, {} copied", r.placed, r.removed, r.kept, r.copied); }
+    let mut cfg = Cfg::load(&paths.cfg);
+    if let Some(b) = rec.base_disc() { cfg.set("disc", &b.name); }
+    cfg.save(&paths.cfg).map_err(|e| format!("Cannot write {}: {}", paths.cfg.display(), e))
+}
+
+/// check for later launches: the install record (migrated from an older install if needed), every disc's store, the
+/// game folder re-assembled from them (cheap when nothing changed: sizes only), and the base disc's bugs.exe hashed
+pub fn installed_ok(paths: &Paths, _cfg: &Cfg) -> bool {
+    let rec = match current_record(paths) { Ok(r) => r, Err(e) => { eprintln!("[launcher] {e}"); return false } };
+    let Some(base) = rec.base_disc() else { return false };
+    let stores_ok = rec.discs.iter().all(|d| disc_of(&d.name).is_some_and(|x| store_present(d, &crate::discstore::store_dir(&paths.stores(), x.id))));
+    if !stores_ok { eprintln!("[launcher] a disc's stored files are incomplete"); return false; }
+    // QA L3 (2026-12-02): a write error while re-assembling (read-only data folder, a locked file, full disk) does not make
+    // a complete install "not installed"; only missing or wrong game files below do
+    if let Err(e) = assemble(paths, &rec) { eprintln!("[launcher] {e}"); }
     let root = paths.game_root();
-    if !disc.files.iter().all(|f| fs::metadata(root.join(f.path)).map(|m| m.len() == f.size).unwrap_or(false)) { return false; }
-    let Some(exe) = disc.files.iter().find(|f| f.path.eq_ignore_ascii_case("bin/bugs.exe")) else { return false };
-    hash_file(&root.join(exe.path)).ok() == Some(exe.fnv) && paths.work.is_dir()
+    if !files_present(&rec, &root) { return false; }
+    let Some(exe) = base.files.iter().find(|f| f.path.eq_ignore_ascii_case("bin/bugs.exe")) else { return false };
+    hash_file(&root.join(&exe.path)).ok() == Some(exe.fnv) && paths.work.is_dir()
+}
+
+/// after a switch or a removal (never at a plain start: a hand-edited value is not clamped, as the original): a saved
+/// game language the new game folder does not offer goes back to the base disc's installed value
+pub fn reset_language_if_gone(paths: &Paths, rec: &InstallRecord) -> Result<(), String> {
+    let Some(l) = current_language(paths) else { return Ok(()) };
+    if paths.saves.join("config.pc").is_file() && !offered_languages(rec, &paths.game_root()).contains(&l) {
+        if let Some(b) = fs::read(paths.game_bin.join("config.pc")).ok().filter(|b| b.len() > 8).map(|b| b[8]) { set_language(paths, b)?; }
+    }
+    Ok(())
+}
+
+/// the built game is for the current base disc (launcher.cfg built_base = its id, written after a build)
+pub fn built_for_base(paths: &Paths) -> bool {
+    let Some(rec) = InstallRecord::load(&paths.record()) else { return false };
+    let Some(id) = rec.base_disc().and_then(|b| disc_of(&b.name)).map(|d| d.id) else { return false };
+    // no key: a game built before it existed, from the install's first disc (review 2026-12-01: adding a disc to such an
+    // install keeps that base and needs no rebuild)
+    let first = rec.discs.first().and_then(|d| disc_of(&d.name)).map(|d| d.id);
+    match Cfg::load(&paths.cfg).get("built_base") { Some(b) => b == id, None => first == Some(id) }
+}
+
+/// the game languages a player may choose in the launcher: only with a disc whose install offered a choice (the
+/// Europe disc; the US disc's installer fixed the language) and, of those, the languages whose speech and loading
+/// screens are installed (crate::installrec::offered_languages). Empty: no choice.
+pub fn language_choices(paths: &Paths) -> Vec<u8> {
+    let Some(rec) = InstallRecord::load(&paths.record()) else { return Vec::new() };
+    if !rec.discs.iter().any(|r| DISCS.iter().any(|d| d.name == r.name && d.choose_language)) { return Vec::new(); }
+    offered_languages(&rec, &paths.game_root())
+}
+
+/// the language the game will start in: config.pc byte 8 of the save folder's copy (the game reads it first), else of
+/// the installed one
+pub fn current_language(paths: &Paths) -> Option<u8> {
+    [paths.saves.join("config.pc"), paths.game_bin.join("config.pc")].iter()
+        .find_map(|p| fs::read(p).ok().filter(|b| b.len() > 8).map(|b| b[8]))
+}
+
+/// the player's language choice into config.pc byte 8 of the save folder's copy (made from the installed one when
+/// missing); the installed files stay as the disc wrote them
+pub fn set_language(paths: &Paths, lang: u8) -> Result<(), String> {
+    let dst = paths.saves.join("config.pc");
+    let src = if dst.is_file() { dst.clone() } else { paths.game_bin.join("config.pc") };
+    let mut b = fs::read(&src).map_err(|e| format!("Cannot read {}: {}", src.display(), e))?;
+    if b.len() <= 8 { return Err(format!("{} is too short", src.display())); }
+    b[8] = lang;
+    fs::create_dir_all(&paths.saves).map_err(|e| format!("Cannot create {}: {}", paths.saves.display(), e))?;
+    let part = dst.with_extension("pc.part");
+    fs::write(&part, &b).and_then(|_| fs::rename(&part, &dst)).map_err(|e| format!("Cannot write {}: {}", dst.display(), e))
 }
 
 /// a program the launcher built (option C: <home>/game, crate::build::game_dir)
@@ -395,13 +600,16 @@ pub fn model_ok(paths: &Paths) -> bool {
 /// then the sha256 check and the rename. Errors in Progress.error.
 pub fn download_model(paths: &Paths, p: Shared) {
     let dest = model_path(paths);
-    let part = dest.with_extension("safetensors.part");
+    // curl.exe reads its arguments in the ANSI code page (N150 S5 "テスト": the data folder became "???"): it writes into
+    // the build folder (crate::build::build_root, plain ASCII), and the checked file is moved into place from Rust
+    let part = crate::build::cache_dir(paths).join("downloads").join("4x-UltraSharp.safetensors.part");
     let r = (|| -> Result<(), String> {
         fs::create_dir_all(dest.parent().ok_or("bad path")?).map_err(|e| e.to_string())?;
+        fs::create_dir_all(part.parent().ok_or("bad path")?).map_err(|e| e.to_string())?;
         let _ = fs::remove_file(&part);
         if let Ok(mut g) = p.lock() { g.total = MODEL_SIZE; g.file = "huggingface.co/Kim2091/UltraSharp".into(); }
-        let mut child = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" })
-            .args(["--fail", "--location", "--proto", "=https", "--silent", "--show-error", "--output"]).arg(&part).arg(MODEL_URL)
+        let mut child = Command::new(crate::build::sys_tool("curl.exe"))
+            .args(["--fail", "--location", "--proto", "=https", "--proto-redir", "=https", "--silent", "--show-error", "--output"]).arg(&part).arg(MODEL_URL)
             .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn()
             .map_err(|e| format!("curl did not start ({e}). Download the file yourself and use \"Choose file\": {MODEL_URL}"))?;
         let st = loop {
@@ -417,7 +625,8 @@ pub fn download_model(paths: &Paths, p: Shared) {
         }
         let h = crate::sha256::file_hex(&part).map_err(|e| e.to_string())?;
         if h != MODEL_SHA256 { let _ = fs::remove_file(&part); return Err("The downloaded model does not match the expected file (sha256).".into()); }
-        fs::rename(&part, &dest).map_err(|e| e.to_string())
+        // another drive than the build folder: copied, then the part removed
+        fs::rename(&part, &dest).or_else(|_| fs::copy(&part, &dest).map(|_| { let _ = fs::remove_file(&part); })).map_err(|e| format!("{}: {e}", dest.display()))
     })();
     if let Ok(mut g) = p.lock() { if let Err(e) = r { g.error = Some(e); } else { g.done = MODEL_SIZE; } g.finished = true; }
 }
@@ -448,4 +657,104 @@ pub fn eta_text(secs: f64) -> String {
     let (lo, hi) = (secs * 0.8, secs * 1.3);
     if hi < 90.0 * 60.0 { format!("about {}-{} minutes", (lo / 60.0).floor().max(1.0), (hi / 60.0).ceil().max(2.0)) }
     else { format!("about {}-{} hours", (lo / 3600.0).floor().max(1.0), (hi / 3600.0).ceil().max(2.0)) }
+}
+
+#[cfg(test)]
+mod appimage_test {
+    /// QA X1: the AppImage variables count only for a program inside $APPDIR
+    #[test]
+    fn appimage_vars_only_for_our_own_appimage() {
+        use std::path::PathBuf;
+        let d = std::env::temp_dir().join(format!("rn-appdir-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("usr/bin")).unwrap();
+        std::fs::write(d.join("usr/bin/renowhere"), b"").unwrap();
+        let img = Some("/games/renowhere.AppImage".into());
+        let ours = super::appimage_of(img.clone(), Some(d.clone().into_os_string()), Some(d.join("usr/bin/renowhere")));
+        assert_eq!(ours, Some((PathBuf::from("/games/renowhere.AppImage"), d.clone())));
+        assert_eq!(super::appimage_of(img.clone(), Some(d.clone().into_os_string()), Some(PathBuf::from("/usr/bin/renowhere"))), None, "another AppImage's variables");
+        assert_eq!(super::appimage_of(img, None, Some(d.join("usr/bin/renowhere"))), None);
+        assert_eq!(super::appimage_of(Some("rel.AppImage".into()), Some(d.clone().into_os_string()), Some(d.join("usr/bin/renowhere"))), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod lock_test {
+    /// QA X4: a second launcher on the same data folder is refused until the first ends
+    #[test]
+    fn one_launcher_per_data_folder() {
+        let d = std::env::temp_dir().join(format!("rn-lock-{}", std::process::id()));
+        let first = super::lock_instance(&d).unwrap();
+        assert!(super::lock_instance(&d).unwrap_err().contains("already running"));
+        drop(first);
+        // a test on another thread that starts a process forks while the lock file is open: the child holds a copy of
+        // the descriptor (and so the flock) until its exec closes it (O_CLOEXEC), a window of microseconds; it made this
+        // check fail now and then in the parallel suite (2026-12-02). Free again within 2 s, as a launcher sees it.
+        let free = (0..100).any(|_| { let ok = super::lock_instance(&d).is_ok(); if !ok { std::thread::sleep(std::time::Duration::from_millis(20)); } ok });
+        assert!(free, "free again after the first ends");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod root_test {
+    /// QA X5: only an absolute data folder is accepted
+    #[test]
+    fn data_folder_must_be_absolute() {
+        use std::path::Path;
+        assert!(super::root_problem(Path::new("")).is_some());
+        assert!(super::root_problem(Path::new(".")).is_some());
+        assert!(super::root_problem(Path::new("data/renowhere")).is_some());
+        assert!(super::root_problem(&std::env::temp_dir().join("renowhere")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod portable_test {
+    /// portable.txt next to the launcher puts the root in renowhere-data beside it
+    #[test]
+    fn portable_root() {
+        let d = std::env::temp_dir().join(format!("rn-portable-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        let exe = d.join("renowhere.AppImage");
+        let user = d.join("user");
+        assert_eq!(super::portable_root_for(&exe, &user), None);
+        std::fs::write(d.join("portable.txt"), b"").unwrap();
+        assert_eq!(super::portable_root_for(&exe, &user), Some(d.join("renowhere-data")), "no older install: portable");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("launcher.cfg"), b"").unwrap();
+        assert_eq!(super::portable_root_for(&exe, &user), None, "an older per-user install is kept");
+        std::fs::create_dir_all(d.join("renowhere-data")).unwrap();
+        assert_eq!(super::portable_root_for(&exe, &user), Some(d.join("renowhere-data")), "an existing portable folder wins");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// the colour tag of a texture pack folder: None when it has no "*.rgba" file; Some("ps1") when <dir>/colour.txt (trimmed)
+/// is exactly "ps1"; otherwise Some("pc") (no tag file = a pack made before the tag, graded PC colours; 2026-12-02)
+pub fn texpack_colour(dir: &std::path::Path) -> Option<&'static str> {
+    let any = fs::read_dir(dir).ok()?.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".rgba"));
+    if !any { return None; }
+    Some(if fs::read_to_string(dir.join("colour.txt")).map(|t| t.trim() == "ps1").unwrap_or(false) { "ps1" } else { "pc" })
+}
+
+#[cfg(test)]
+mod texpack_colour_tests {
+    use super::texpack_colour;
+    use std::fs;
+    #[test]
+    fn tag_of_a_pack_folder() {
+        let d = std::env::temp_dir().join(format!("rn-texpack-colour-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        assert_eq!(texpack_colour(&d), None, "empty");
+        fs::write(d.join("abc_4x4.rgba"), "").unwrap();
+        assert_eq!(texpack_colour(&d), Some("pc"), "no tag");
+        fs::write(d.join("colour.txt"), "ps1\n").unwrap();
+        assert_eq!(texpack_colour(&d), Some("ps1"));
+        fs::write(d.join("colour.txt"), "pc").unwrap();
+        assert_eq!(texpack_colour(&d), Some("pc"));
+        fs::remove_dir_all(&d).unwrap();
+        assert_eq!(texpack_colour(&d), None, "missing folder");
+    }
 }

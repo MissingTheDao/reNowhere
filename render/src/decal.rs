@@ -2,7 +2,7 @@
 //! lie flat on the ground (the hub's hole, burrows) are drawn like shadows: without depth writes and pulled toward
 //! the eye by 0.35 · size + 8 view units, so they no longer lose the depth test against the ground they lie on.
 //! The original PC draws them the same way and loses too (the hollow hole); the PS1 has no depth buffer, so its
-//! decals always cover the ground. Playable build only (menudraw::ENHANCE); DECALS=0 switches it off for A/B.
+//! decals always cover the ground. Toggle Feature::Decals; DECALS=0 switches it off for A/B.
 //!
 //! Classification is by object, not by GL state: every actor part written by 0x411350 is recorded with its pool
 //! start (sim::mem::PART_STARTS); as in BBLIT the unit is the part (the hub hole is one 32-vertex part, a pit whose
@@ -32,7 +32,7 @@ const FOCAL: f64 = 400.0;
 
 pub fn on() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && !*OFF.get_or_init(|| std::env::var("DECALS").as_deref() == Ok("0"))
+    sim::features::on(sim::features::Feature::Decals) && !*OFF.get_or_init(|| std::env::var("DECALS").as_deref() == Ok("0"))
 }
 
 /// Translucent layers (2026-11-25, BBLIT-LESSONS rule 2): blended world primitives with a PS1 semi-transparency variant
@@ -42,7 +42,7 @@ pub fn on() -> bool {
 pub const TRANS_PULL: f32 = 2.0;
 pub fn trans_on() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && !*OFF.get_or_init(|| std::env::var("TRANSLAYER").as_deref() == Ok("0"))
+    sim::features::on(sim::features::Feature::TransLayers) && !*OFF.get_or_init(|| std::env::var("TRANSLAYER").as_deref() == Ok("0"))
 }
 
 /// true if this part is a flat decal in frame `frame` (BBLIT dc_scan / dc_is_flat, render.c)

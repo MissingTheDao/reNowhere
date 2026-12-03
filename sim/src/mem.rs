@@ -277,7 +277,7 @@ pub fn actor_fl(mem: &Mem, actor: u32) -> u8 {
     if actor < 0x10000 { return 0; }
     let f = mem.u32(actor.wrapping_add(0xc)); let ty = mem.i16(actor.wrapping_add(0x2c));
     if f & 0x200_0000 == 0 || !(ty == 9 || f & 0x2000_0000 != 0) { 0 }
-    else if ty == 9 || (crate::env_var!("SKYDOME").as_deref() != Ok("0") && dome_locked(mem, actor)) { 0x30 } else { 0x20 }
+    else if ty == 9 || (crate::env_var!("SKYDOME").as_deref() == Ok("1") && dome_locked(mem, actor)) { 0x30 } else { 0x20 }
 }
 fn dome_locked(mem: &Mem, actor: u32) -> bool {
     let d = |k: u32| mem.i32(actor.wrapping_add(0xe4 + 4 * k)).wrapping_sub(mem.i32(0x4b38c0 + 4 * k));
@@ -301,7 +301,63 @@ thread_local! { pub static PART_STARTS: std::cell::RefCell<Vec<(u32, u32)>> = co
 /// u32::MAX while open): the part's own range (flat-actor decals, render/src/decal.rs)
 thread_local! { pub static PART_ENDS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) }; }
 thread_local! { pub static PART_CTX: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) }; }
+const HUD_IDENT: [i16; 9] = [4096, 0, 0, 0, 4096, 0, 0, 0, 4096];
+
+/// the PS1's HUD tilt as the PC's part matrix (4096 = 1.0): RotX(50) x RotY(-78), angles in 4096ths of a turn (about
+/// 4.4 and -6.9 degrees). Measured on the running PS1 game (USA disc, attract-mode demo levels): its 3D HUD uses
+/// diag(1, 0.625, 1) x RotX(50) x RotY(-78) in every level checked. The 0.625 line scale is left out: it maps the
+/// PS1's 240 lines to a 4:3 picture, which the PC's 384-line view already does.
+fn hud_ps1() -> [i16; 9] {
+    let a = |n: f64| n * std::f64::consts::TAU / 4096.0;
+    let (sx, cx, sy, cy) = (a(50.0).sin(), a(50.0).cos(), a(-78.0).sin(), a(-78.0).cos());
+    let m = [cy, 0.0, sy, sx * sy, cx, -sx * cy, -cx * sy, sx, cx * cy];
+    m.map(|v| (v * 4096.0).round() as i16)
+}
+
+/// PS1 HUD tilt (Feature::Ps1Hud): the PS1's 3D HUD is drawn tilted (hud_ps1), the PC's with the identity. Only
+/// identity matrices are replaced and only ours restored, so an animated part is never touched. Drafted by the local
+/// model, reviewed.
+pub fn ps1_hud_tilt(mem: &mut Mem, list: u32, on: bool) {
+    let hud_ps1 = hud_ps1();
+    let mut node_count = 0;
+    let mut node = list;
+    while node != 0 && node_count < 256 {
+        let mut part_count = 0;
+        let mut part = mem.u32(node.wrapping_add(0x78));
+        while part != 0 && part_count < 64 {
+            let mut r = [0i16; 9];
+            for i in 0..9 {
+                r[i] = mem.i16(part.wrapping_add(0x94 + i as u32 * 2));
+            }
+            if on && r == HUD_IDENT {
+                for i in 0..9 {
+                    mem.set_i16(part.wrapping_add(0x94 + i as u32 * 2), hud_ps1[i]);
+                }
+            } else if !on && r == hud_ps1 {
+                for i in 0..9 {
+                    mem.set_i16(part.wrapping_add(0x94 + i as u32 * 2), HUD_IDENT[i]);
+                }
+            }
+            part = mem.u32(part);
+            part_count += 1;
+        }
+        node = mem.u32(node);
+        node_count += 1;
+    }
+}
+/// the tilt was written at least once (the list is walked to restore it after the toggle goes off; never walked before)
+static HUD_TILTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn dump_at(mem: &mut Mem, f: u32, args: &[u32]) {
+    if f == 0x44b370 {
+        // in levels only (BBLIT hud_gameplay's 2 < id < 100; the PS1 matrix was read in levels, menus not checked)
+        let g = mem.u32(0x52fd00);
+        let level = if g != 0 { mem.u32(g.wrapping_add(0x10000)) } else { 0 };
+        let on = crate::features::on(crate::features::Feature::Ps1Hud) && level > 2 && level < 100;
+        if on || HUD_TILTED.load(std::sync::atomic::Ordering::Relaxed) {
+            HUD_TILTED.store(on, std::sync::atomic::Ordering::Relaxed);
+            ps1_hud_tilt(mem, args.first().copied().unwrap_or(0), on);
+        }
+    }
     // vertex identity for the HFR rebuild (hand-written 2026-11-24): the part 0x411b10 is drawing and the pool fill index at
     // its entry; the GL host keys pool vertices not covered by a writer slot as (part, index - entry index)
     if f == 0x411b10 { PART_CTX.with(|c| c.set((args.first().copied().unwrap_or(0), mem.u32(0x623654)))); }
@@ -423,4 +479,36 @@ pub fn poke_tainted(mem: &mut Mem, f: u32) -> usize {
         TAINT.with(|t| { if let Some(set) = t.borrow_mut().as_mut() { set.insert(addr); } });
     }
     bytes_to_write.len()
+}
+
+#[cfg(test)]
+mod ps1_hud_tests {
+    use super::*;
+
+    #[test]
+    fn tilt_matrix_from_the_angles() {
+        // rows 1 and 3 as the PS1 shows them (+-1 rounding); row 2 is the PS1's divided by its 0.625 line scale
+        assert_eq!(hud_ps1(), [4067, 0, -489, -37, 4084, -312, 487, 314, 4055]);
+    }
+
+    #[test]
+    fn tilt_written_and_restored() {
+        // two nodes: node A (two parts), node B (one part, animated: not identity)
+        let mut m = Mem::default();
+        m.add(0x1000, vec![0u8; 0x1000]);
+        let (na, nb, p1, p2, p3) = (0x1000u32, 0x1100u32, 0x1200u32, 0x1300u32, 0x1400u32);
+        m.set_u32(na, nb); m.set_u32(na + 0x78, p1); m.set_u32(nb, 0); m.set_u32(nb + 0x78, p3);
+        m.set_u32(p1, p2); m.set_u32(p2, 0); m.set_u32(p3, 0);
+        let put = |m: &mut Mem, p: u32, r: [i16; 9]| for (i, v) in r.iter().enumerate() { m.set_i16(p + 0x94 + i as u32 * 2, *v); };
+        let get = |m: &Mem, p: u32| -> [i16; 9] { std::array::from_fn(|i| m.i16(p + 0x94 + i as u32 * 2)) };
+        let anim = [4000, 10, 0, 0, 4096, 0, 0, 0, 4096];
+        put(&mut m, p1, HUD_IDENT); put(&mut m, p2, HUD_IDENT); put(&mut m, p3, anim);
+        ps1_hud_tilt(&mut m, na, true);
+        assert_eq!((get(&m, p1), get(&m, p2), get(&m, p3)), (hud_ps1(), hud_ps1(), anim));
+        ps1_hud_tilt(&mut m, na, true);   // idempotent
+        assert_eq!(get(&m, p1), hud_ps1());
+        ps1_hud_tilt(&mut m, na, false);
+        assert_eq!((get(&m, p1), get(&m, p2), get(&m, p3)), (HUD_IDENT, HUD_IDENT, anim));
+        ps1_hud_tilt(&mut m, 0, true);    // no list: nothing to do
+    }
 }

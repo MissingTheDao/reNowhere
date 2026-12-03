@@ -43,7 +43,7 @@ impl HazeHost {
     pub fn frame(&mut self, gl: &mut retro_gl11::render::GlRenderer, level: u32, gen: u32, ply_y: i32, ca: Option<[u32; 8]>, cb: Option<[u32; 8]>, alpha: f64, xscale: f32) {
         gl.haze = None;
         let hz = strength(level);
-        if hz <= 0.0 || sim::env_var!("FOG").as_deref() == Ok("0") { return; }
+        if hz <= 0.0 || sim::env_var!("FOG").as_deref() != Ok("1") { return; }
         let Some(kb) = cb.and_then(|w| crate::hfrcam::decode(&w)) else { return };
         let ka = ca.and_then(|w| crate::hfrcam::decode(&w)).unwrap_or(kb);
         let t = alpha.clamp(0.0, ALPHA_MAX);

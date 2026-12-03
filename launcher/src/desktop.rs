@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 /// the launcher's icon: next to the AppImage's AppRun, else in the shipped source tree
 fn icon() -> Option<PathBuf> {
-    let appdir = env::var_os("APPDIR").map(|d| PathBuf::from(d).join("renowhere.png"));
+    let appdir = crate::setup::appdir().map(|d| d.join("renowhere.png"));   // QA X1: only our own AppImage's folder
     let tree = crate::build::source_tree().map(|t| t.join("launcher").join("assets").join("renowhere.png"));
     [appdir, tree].into_iter().flatten().find(|p| p.is_file())
 }
@@ -24,15 +24,19 @@ fn quote(s: &str) -> String {
         q.push(c);
     }
     q.push('"');
-    q
+    // then the string-value escape (a backslash is written twice) and the field code escape (% as %%)
+    q.replace('\\', "\\\\").replace('%', "%%")
 }
+
+/// a plain desktop-entry string value (TryExec): a backslash is written twice
+fn string_value(s: &str) -> String { s.replace('\\', "\\\\") }
 
 /// writes (or refreshes) the app menu entry; errors are only logged
 pub fn install() {
-    if env::var_os("RENOWHERE_NO_MENU").is_some() { return; }
+    if env::var_os("RENOWHERE_NO_MENU").is_some() || crate::setup::portable_root().is_some() { return; }
     if cfg!(windows) { start_menu(); return; }
     if !cfg!(target_os = "linux") { return; }
-    let Some(exe) = env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| env::current_exe().ok()) else { return };
+    let Some(exe) = crate::setup::appimage().or_else(|| env::current_exe().ok()) else { return };
     let data = env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")));
     let Some(data) = data else { return };
@@ -40,7 +44,7 @@ pub fn install() {
     let text = format!(
         "[Desktop Entry]\nType=Application\nName=reNowhere\nGenericName=Bugs Bunny: Lost in Time (native port)\n\
          Comment=Play Bugs Bunny: Lost in Time, built from your own copy\nExec={}\nTryExec={}\nIcon=renowhere\n\
-         Categories=Game;\nTerminal=false\n", quote(&path), path);
+         Categories=Game;\nTerminal=false\n", quote(&path), string_value(&path));
     let apps = data.join("applications");
     let file = apps.join("renowhere.desktop");
     if fs::read_to_string(&file).ok().as_deref() == Some(text.as_str()) { return; }
@@ -66,6 +70,13 @@ fn png_ico(png: &[u8]) -> Vec<u8> {
     v
 }
 
+/// the PowerShell script of the Start menu shortcut: constant text, the paths come from $env:RN_* (QA X2)
+fn shortcut_script(icon: bool) -> String {
+    format!("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:RN_LNK); $s.TargetPath = $env:RN_EXE; \
+             $s.WorkingDirectory = $env:RN_DIR; $s.Description = 'Bugs Bunny: Lost in Time, built from your own copy'; {}$s.Save()",
+            if icon { "$s.IconLocation = $env:RN_ICO; " } else { "" })
+}
+
 /// the Start menu shortcut (Windows); errors are only logged
 fn start_menu() {
     let (Some(appdata), Some(local), Ok(exe)) = (env::var_os("APPDATA"), env::var_os("LOCALAPPDATA"), env::current_exe()) else { return };
@@ -76,14 +87,12 @@ fn start_menu() {
     if lnk.is_file() && fs::read_to_string(&marker).ok().as_deref() == Some(target.as_str()) { return; }
     let _ = fs::create_dir_all(&own);
     let icon_ok = icon().and_then(|p| fs::read(p).ok()).map(|png| fs::write(&ico, png_ico(&png)).is_ok()).unwrap_or(false);
-    let q = |p: &std::path::Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
     let workdir = exe.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-    let script = format!(
-        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut({}); $s.TargetPath = {}; $s.WorkingDirectory = {}; \
-         $s.Description = 'Bugs Bunny: Lost in Time, built from your own copy'; {} $s.Save()",
-        q(&lnk), q(&exe), q(&workdir), if icon_ok { format!("$s.IconLocation = {};", q(&ico)) } else { String::new() });
-    let mut c = std::process::Command::new("powershell.exe");
-    c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
+    // the paths reach PowerShell as environment variables, never in the script text (QA X2: PowerShell also takes the
+    // curly quotes U+2018-U+201B as quotes, so a folder like "Bob’s games" broke a quoted literal or injected code)
+    let mut c = std::process::Command::new(crate::build::sys_tool("WindowsPowerShell\\v1.0\\powershell.exe"));
+    c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &shortcut_script(icon_ok)]);
+    c.env("RN_LNK", &lnk).env("RN_EXE", &exe).env("RN_DIR", &workdir).env("RN_ICO", &ico);
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; c.creation_flags(0x0800_0000); }   // CREATE_NO_WINDOW
     match c.status() {
@@ -102,11 +111,30 @@ mod t {
         let _ = std::fs::remove_dir_all(&d);
         std::env::set_var("XDG_DATA_HOME", &d);
         std::env::set_var("APPIMAGE", "/home/x/My Apps/renowhere-0.2.0-x86_64.AppImage");
+        std::env::set_var("APPDIR", std::env::current_exe().unwrap().parent().unwrap());   // our own AppImage (QA X1)
         super::install();
         let t = std::fs::read_to_string(d.join("applications").join("renowhere.desktop")).unwrap();
         assert!(t.contains("Exec=\"/home/x/My Apps/renowhere-0.2.0-x86_64.AppImage\"\n"));
         assert!(t.contains("TryExec=/home/x/My Apps/renowhere-0.2.0-x86_64.AppImage\n"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+    /// review B6: percent, backslash and quote in a path
+    #[test]
+    fn escapes() {
+        assert_eq!(super::quote("/a/100% b"), "\"/a/100%% b\"");
+        assert_eq!(super::quote("/a\\b"), "\"/a\\\\\\\\b\"");
+        assert_eq!(super::quote("/a\"$b"), "\"/a\\\\\"\\\\$b\"");
+        assert_eq!(super::string_value("/a\\b"), "/a\\\\b");
+    }
+    /// QA X2: the shortcut script never contains a path (quotes of any kind in a folder name cannot reach it)
+    #[test]
+    fn shortcut_script_has_no_paths() {
+        for icon in [false, true] {
+            let t = super::shortcut_script(icon);
+            assert!(t.contains("$env:RN_LNK") && t.contains("$env:RN_EXE") && t.contains("$env:RN_DIR"));
+            assert_eq!(t.contains("$env:RN_ICO"), icon);
+            assert!(!t.chars().any(|c| ('\u{2018}'..='\u{201b}').contains(&c)) && t.matches('\'').count() == 2, "{t}");
+        }
     }
     /// the ICO header around a PNG
     #[test]

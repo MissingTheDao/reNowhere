@@ -9,5 +9,10 @@ name = "renowhere"
 path = "src/main.rs"
 
 [dependencies]
+formats = { path = "../formats" }   # the PS1 disc import (formats::ps1transplant)
 sdl3-sys = "0.7"   # window, 2D renderer, file dialog, gamepad (already a dependency of render)
 fontdue = "0.9"    # text (already a dependency of render; the menu font asset of render)
+
+[features]
+# the PS1 disc import for the PS1 extras: off until tested (user 2026-12-01)
+ps1-extras = []

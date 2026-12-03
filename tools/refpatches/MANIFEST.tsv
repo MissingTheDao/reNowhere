@@ -21,6 +21,7 @@ dec5/fixed/0041edb0	dec5/0041edb0.c
 dec5/fixed/00423bd0	dec5/00423bd0.c
 dec5/fixed/00428af0	dec5/00428af0.c
 dec5/fixed/0042e7a0	dec5/0042e7a0.c
+dec5/fixed/0041e1e0	dec5/0041e1e0.c
 dec5/fixed/00448bd0	dec5/00448bd0.c
 c2rs_in/00405950	dec2/00405950.c
 c2rs_in/004065e0	dec2/004065e0.c
@@ -35,6 +36,7 @@ c2rs_in/0040fe90	dec2/0040fe90.c
 c2rs_in/00411350	dec2/00411350.c
 c2rs_in/00411b10	dec2/00411b10.c
 c2rs_in/004318f0	dec2/004318f0.c
+c2rs_in/0043a880	dec2/0043a880.c
 c2rs_in/00433500	dec2/00433500.c
 c2rs_in/00434cd0	dec2/00434cd0.c
 c2rs_in/00438280	dec2/00438280.c
@@ -56,3 +58,5 @@ c2rs_in/0044e400	dec2/0044e400.c
 c2rs_in/00414590	dec2/00414590.c
 c2rs_in/00414b40	dec2/00414b40.c
 c2rs_in/0044cfa0	dec3/0044cfa0.c
+c2rs_in/00420d10	dec3/00420d10.c
+c2rs_in/00421770	dec3/00421770.c

@@ -1,6 +1,6 @@
 refpatch 1
 src 7011cca066b593913dd223bc1ce1bf5dd7c23efd7a2ccdb19dd4a85a9ac9357d
-out 509ce5933b7192749dfb0e5e93cc42619a73781b69c1b61b3fb8ca766b62f8a7
+out a5812583f597fcb59fb6d3c3b8f7d7819fbe8be2049c89106728a532bac2327f
 lines 54
 : "void" @4.10.24 "void)"
 :
@@ -19,7 +19,7 @@ lines 54
 : @271.2.26
 : @271.0.6 "HOST_BEGIN_BUILD" @272.20.36
 : @273.2.35
-: @274.2.36
+: @274.2.36 " HOST_ARENA_RESET" @48.14.17
 : @275.2.35
 : @276.2.35
 : @277.2.36

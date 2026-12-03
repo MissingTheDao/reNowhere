@@ -73,9 +73,33 @@ def disasm(exe, start, stop):
                          capture_output=True, text=True, check=True).stdout
     if 'llvm' in os.path.basename(tool).lower():
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))   # the embeddable Python adds no script folder
         import objdump_compat
         out = objdump_compat.gnu_text(out)
     return out
+
+def fn_disasm(exe, func_addr, dec_dir):
+    """disasm of one function: from its entry to the next function of the decompile. C2RS_ADDRMAP = an edition name
+    (tools/edition.py): the decompile has US addresses, the exe that edition's; the range is the edition's (only data
+    operands are read from the listing, and data addresses are the same in every edition)."""
+    import os, glob
+    starts = sorted(int(os.path.basename(f)[:8], 16) for f in glob.glob(dec_dir + '/*.c') if re.match(r'[0-9a-f]{8}\.c$', os.path.basename(f)))
+    ed = os.environ.get('C2RS_ADDRMAP')
+    if ed:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import edition
+        m = _EDMAP.setdefault(ed, edition.AddrMap(ed))
+        nu = min([a for a in starts if a > func_addr] or [func_addr + 0x4000])
+        s, e = m.us2ed(func_addr), m.us2ed(nu)
+        if e is not None and e - s == nu - func_addr:
+            return disasm(exe, s, e)   # the same bytes as the US range (code the editions share): the same listing
+        starts = sorted(x for x in (m.us2ed(a) for a in starts) if x is not None)
+        func_addr = s
+    nxt = min([a for a in starts if a > func_addr] or [func_addr + 0x4000])
+    return disasm(exe, func_addr, nxt)
+
+_EDMAP = {}
+
 
 def parse_ctype(s):
     s = s.strip(); stars = s.count('*'); base = s.replace('*', '').strip()
@@ -1131,9 +1155,7 @@ def asm_global_types(exe, func_addr, dec_dir):
     2-byte global unsigned and a 4-byte one int. Returns ({name: T}, [notes]). Pointer-typed globals (element
     type) cannot be seen here: give them with --global."""
     import subprocess, os, glob
-    starts = sorted(int(os.path.basename(f)[:8], 16) for f in glob.glob(dec_dir + '/*.c') if re.match(r'[0-9a-f]{8}\.c$', os.path.basename(f)))
-    nxt = min([a for a in starts if a > func_addr] or [func_addr + 0x4000])
-    out = disasm(exe, func_addr, nxt)
+    out = fn_disasm(exe, func_addr, dec_dir)
     seen = {}
     lines = out.split('\n')
     def follow_sign(k, reg):
@@ -1215,9 +1237,7 @@ def asm_fi_disps(exe, func_addr, dec_dir):
     push / fld); on this x87-only code a conversion always needs an fi* instruction, so a displacement none of them
     uses marks a bit copy."""
     import subprocess, os, glob
-    starts = sorted(int(os.path.basename(f)[:8], 16) for f in glob.glob(dec_dir + '/*.c') if re.match(r'[0-9a-f]{8}\.c$', os.path.basename(f)))
-    nxt = min([a for a in starts if a > func_addr] or [func_addr + 0x4000])
-    out = disasm(exe, func_addr, nxt)
+    out = fn_disasm(exe, func_addr, dec_dir)
     ds, fs = set(), set()
     for op in re.findall(r':\t[0-9a-f ]+\tfstp?\s+DWORD PTR (\S+)', out):   # f32 stores (the bit-store side)
         m = re.match(r'ds:0x([0-9a-f]+)$', op)
@@ -1251,9 +1271,7 @@ def asm_param_signs(exe, func_addr, dec_dir):
     esp`) and maps every `movsx|movzx r, BYTE|WORD PTR [esp+d]` / `[ebp+d]` to (N, O, L) of the incoming arguments
     (param_N at entry esp + 4 * N). Returns {(N, O, L): True (signed) | False}; a piece loaded both ways is left out."""
     import subprocess, os, glob
-    starts = sorted(int(os.path.basename(f)[:8], 16) for f in glob.glob(dec_dir + '/*.c') if re.match(r'[0-9a-f]{8}\.c$', os.path.basename(f)))
-    nxt = min([a for a in starts if a > func_addr] or [func_addr + 0x4000])
-    out = disasm(exe, func_addr, nxt)
+    out = fn_disasm(exe, func_addr, dec_dir)
     delta, ebp, seen = 0, None, {}
     for line in out.split('\n'):
         m = re.search(r':\t[0-9a-f ]+\t(\w+)\s*(.*)$', line)
@@ -1282,9 +1300,7 @@ def asm_float_consts(exe, func_addr, dec_dir):
     """Values of the f32 / f64 constants this function's x87 instructions read from the exe's data (fld / fmul / fadd /
     fcomp ... DWORD|QWORD PTR ds:addr inside .rdata / .data): the exact values of the decompile's float literals."""
     import subprocess, os, glob
-    starts = sorted(int(os.path.basename(f)[:8], 16) for f in glob.glob(dec_dir + '/*.c') if re.match(r'[0-9a-f]{8}\.c$', os.path.basename(f)))
-    nxt = min([a for a in starts if a > func_addr] or [func_addr + 0x4000])
-    out = disasm(exe, func_addr, nxt)
+    out = fn_disasm(exe, func_addr, dec_dir)
     d = open(exe, 'rb').read()
     vals = set()
     for mn, sz, a in re.findall(r':\t[0-9a-f ]+\t(f\w+)\s+(DWORD|QWORD) PTR ds:0x([0-9a-f]+)', out):

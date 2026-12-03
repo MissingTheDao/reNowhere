@@ -49,6 +49,8 @@ fn vertex_bytes(up: &Upload) -> Vec<u8> {
 #[derive(Clone, Copy, Default)]
 struct Block {
     alpha: f32, xs_world: f32, xs_bb: f32, fadek: f32, szk: f32, fogs: i32, bgpass: i32,
+    /// depth as the original (Feature::GroundDepth): world depth linear in view distance; 0 = BBLIT's perspective depth
+    gdepth: i32,
     tex: i32, flat_: i32, afunc: i32, abr: i32, fadd: i32, stp: i32, centroid: i32, clampuv: i32,
     light: f32, akill: f32, aref: f32, gain: f32, fog_d: f32, fog_s: f32, hz: f32, hz_top: f32,
     hz_thick: f32, hz_near: f32, hz_far: f32, hz_max: f32, hz_a0: f32, hz_a1: f32, fbh: f32,
@@ -60,8 +62,7 @@ impl Block {
         let mut o = 0;
         let mut f = |v: f32, b: &mut [u8; BLOCK]| { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); o += 4; };
         for v in [self.alpha, self.xs_world, self.xs_bb, self.fadek, self.szk] { f(v, &mut b); }
-        for v in [self.fogs, self.bgpass] { f(f32::from_bits(v as u32), &mut b); }
-        f(0.0, &mut b);
+        for v in [self.fogs, self.bgpass, self.gdepth] { f(f32::from_bits(v as u32), &mut b); }
         for v in [self.tex, self.flat_, self.afunc, self.abr, self.fadd, self.stp, self.centroid, self.clampuv] { f(f32::from_bits(v as u32), &mut b); }
         for v in [self.light, self.akill, self.aref, self.gain, self.fog_d, self.fog_s, self.hz, self.hz_top,
                   self.hz_thick, self.hz_near, self.hz_far, self.hz_max, self.hz_a0, self.hz_a1, self.fbh, 0.0] { f(v, &mut b); }
@@ -179,6 +180,7 @@ impl BbDraw {
         } }
         let fog_d = if fi.b.fog_d > 0.0 && fi.cfg.fog != 0 { fi.b.fog_d } else { 0.0 };
         let mut blk = Block {
+            gdepth: sim::features::on(sim::features::Feature::GroundDepth) as i32,
             alpha: fi.alpha.clamp(0.0, ALPHA_MAX) as f32, xs_world: world_xscale as f32, xs_bb: bb_xscale as f32,
             fogs: if fog_d > 0.0 { 10 } else { fi.cfg.fog_sharp }, gain: fi.cfg.ps1_gain as f32 / 10.0, stp: fi.cfg.ps1_stp,
             light: fi.cfg.ps1_light as f32 / 10.0, centroid: fi.cfg.uv_centroid, fadek: 1.0 / FADE_TICKS, szk: 1.0,
@@ -255,6 +257,7 @@ impl BbDraw {
         let ch = fi.size.1 as i32;
         if world { r.set_viewport(Some(viewport(world_vp, ch))); }
         let mut wide_now = -1;
+        let layers = (list == 3 || list == 1) && crate::bblayers::enabled();
         for c in &fi.up.cmds[list] {
             let st = &s.states[c.state as usize];
             let abr = c.abr as i32;   // ps1_blend 1
@@ -269,7 +272,7 @@ impl BbDraw {
             // and drawn over the scene as glhost's path does since 2026-11-25 (the attic's geometry cut its left side)
             let panel = crate::glhost::is_panel_tex(st.tex);
             if panel && crate::menuhost::OPEN_FLAG.load(std::sync::atomic::Ordering::Relaxed) { continue; }
-            let panel_over = panel && crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && sim::env_var!("PLAQUEDEPTH").as_deref() != Ok("0");
+            let panel_over = panel && sim::features::on(sim::features::Feature::TitleLogoDepth) && sim::env_var!("PLAQUEDEPTH").as_deref() != Ok("0");
             // the title's menu on the pause panel (menudraw::title_panel_on): the panel writes its (near) depth; the logo stays
             // (user 2026-11-27: "you removed the title"), the panel sits below it (menudraw::panel_dy)
             let title_panel = crate::menudraw::title_panel_on();
@@ -286,6 +289,8 @@ impl BbDraw {
             if c.trans != 0 { rs.depth_bias = rw::DepthBias { constant: -4, slope: -1.0, clamp: 0.0 }; }
             else if list == 5 { rs.depth_bias = rw::DepthBias { constant: 16, slope: 2.0, clamp: 0.0 }; }
             if panel_over { rs.depth = rw::DepthState { compare: rw::CompareFunction::Always, write: title_panel }; }
+            // BBNODEPTH=1 (diagnostics, 2026-11-30 "sinking" check): list 1 (actors) drawn without the depth test
+            if list == 1 && sim::env_var!("BBNODEPTH").is_ok() { rs.depth.compare = rw::CompareFunction::Always; }
             // blend: PS1 commands premultiplied ONE / ONE_MINUS_SRC_ALPHA (reverse-subtract for mode 2), others the engine's
             let op = if abr == 2 { rw::BlendOperation::ReverseSubtract } else { rw::BlendOperation::Add };
             rs.blend = if abr >= 0 { Some(rw::Blend::same(rw::BlendEq { src: rw::BlendFactor::One, dst: rw::BlendFactor::OneMinusSrcAlpha, op })) }
@@ -297,9 +302,43 @@ impl BbDraw {
             // list 1's stencil mark: opaque commands write 1 (translucent ones not); the player's opaque parts write 0 (user-
             // decided deviation 2026-11-27: also clears a mark under his feet, e.g. a barrel he stands on)
             if mark { rs.stencil = rw::StencilState::both(rw::StencilFace { compare: rw::CompareFunction::Always, fail: rw::StencilOperation::Keep, depth_fail: rw::StencilOperation::Keep, pass: rw::StencilOperation::Replace }, 0xff, if c.trans != 0 { 0 } else { 0xff }); rs.stencil_reference = if c.player != 0 { 0 } else { 1 }; }
+            // floor layers (crate::bblayers): the world lists' opaque commands write the stencil where they pass the depth
+            // test (a layer base 0x80 | its group, any other 0, or list 1's mark above); a layer is drawn without the depth
+            // test where a base is the front surface, as the PS1 draws it (in order, over its base; the PC's screen-linear
+            // depth made the two z-fight: the hub floor's dark shapes), and with the depth test everywhere else
+            let sface = |compare, pass| rw::StencilFace { compare, fail: rw::StencilOperation::Keep, depth_fail: rw::StencilOperation::Keep, pass };
+            if layers && c.trans == 0 && (c.layer == 1 || !mark) {
+                rs.stencil = rw::StencilState::both(sface(rw::CompareFunction::Always, rw::StencilOperation::Replace), 0xff, 0xff);
+                rs.stencil_reference = if c.layer == 1 { 0x80 | c.lgroup } else { 0 };
+            }
+            if layers && c.layer == 2 {
+                let g = 0x80 | c.lgroup;
+                let mut rs1 = rs;
+                rs1.depth.compare = rw::CompareFunction::Always;
+                rs1.stencil = rw::StencilState::both(sface(rw::CompareFunction::Equal, rw::StencilOperation::Keep), 0xff, 0);
+                rs1.stencil_reference = g;
+                r.draw_program(gpu, &draw(vb, Some(ib), (c.first, c.count), &rs1), prog, &b.bytes());
+                rs.stencil = rw::StencilState::both(sface(rw::CompareFunction::NotEqual, rw::StencilOperation::Keep), 0xff, 0);
+                rs.stencil_reference = g;
+            }
             let range = (c.first, c.count);
+            // alpha to coverage for alpha-tested, unblended draws (cut-out leaves, fences): their alpha test keeps the
+            // edge texels and the coverage softens them (experiment, feature a2c)
+            #[cfg(feature = "a2c")]
+            if a2c_on() && st.caps & CAP_ALPHA != 0 && st.caps & CAP_BLEND == 0 { rs.alpha_to_coverage = true; a2c_count(0, st.afunc, st.aref); }
             // the alpha split: texture-alpha blended, no PS1 mode, not translucent: alpha >= 0.5 with depth, the fringe without
             if fi.cfg.alpha_split != 0 && abr < 0 && c.trans == 0 && st.caps & CAP_TEXTURE != 0 && st.caps & CAP_BLEND != 0 && st.bsrc == 0x302 && st.bdst == 0x303 {
+                // alpha to coverage (anti-aliasing option, 2026-11-30, advisor: replaces the split only when on and
+                // multisampled): one pass, blend off, depth as the split's first pass, nearly transparent texels killed,
+                // the texel alpha becomes the sample coverage; off = the split exactly as BBLIT
+                #[cfg(feature = "a2c")]   // the experiment needs the local retro-wgpu with alpha_to_coverage (not published)
+                if a2c_on() {
+                    a2c_count(1, st.afunc, st.aref);
+                    let mut rs1 = rs; rs1.blend = None; rs1.alpha_to_coverage = true;
+                    let mut b1 = b; b1.akill = 1.0 / 255.0;
+                    r.draw_program(gpu, &draw(vb, Some(ib), range, &rs1), prog, &b1.bytes());
+                    continue;
+                }
                 let mut b1 = b; b1.akill = 0.5;
                 r.draw_program(gpu, &draw(vb, Some(ib), range, &rs), prog, &b1.bytes());
                 let mut rs2 = rs; rs2.depth.write = false;
@@ -461,7 +500,8 @@ fn draw<'a>(vb: rw::BufferId, ib: Option<rw::BufferId>, range: (u32, u32), st: &
                params: PARAMS.get_or_init(rw::DrawParams::default), bones: None }
 }
 
-/// a GL viewport (x, y from the bottom, w, h) as retro-wgpu's (x, y from the top, w, h, depth 0..1)
+/// a GL viewport (x, y from the bottom, w, h) as retro-wgpu's (x, y from the top, w, h, depth 0..1). The frame's size
+/// (host_draw) is already the scene target's, supersampling included, so the viewports derived from it need no factor
 fn viewport(v: [i32; 4], ch: i32) -> [f32; 6] { [v[0] as f32, (ch - v[1] - v[3]) as f32, v[2] as f32, v[3] as f32, 0.0, 1.0] }
 fn gl_vp(v: [i32; 4], _ch: i32) -> [i32; 4] { v }
 
@@ -485,3 +525,20 @@ fn haze_cam(fi: &FrameIn, world_xscale: f64) -> Option<([[f32; 4]; 3], [f32; 4])
 
 #[allow(dead_code)]
 fn _cmd_unused(_c: &GpuCmd) -> usize { NLIST }
+
+#[cfg(feature = "a2c")]
+/// alpha to coverage is on: the A2C switch (settings, anti-aliasing "MSAA 4x + alpha coverage") with MSAA above 1
+fn a2c_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sim::env_var!("A2C").as_deref() == Ok("1") && sim::env_var!("MSAA").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4) > 1)
+}
+
+#[cfg(feature = "a2c")]
+/// A2CLOG=1 (diagnostics): commands per alpha-coverage branch (0 alpha-tested unblended, 1 alpha split) every 300 calls,
+/// with the alpha tests seen
+fn a2c_count(branch: usize, afunc: u32, aref: f32) {
+    if sim::env_var!("A2CLOG").is_err() { return; }
+    thread_local! { static C: std::cell::RefCell<([u64; 2], std::collections::BTreeSet<(u32, u32)>, u64)> = Default::default(); }
+    C.with(|c| { let mut c = c.borrow_mut(); c.0[branch] += 1; c.1.insert((afunc, aref.to_bits())); c.2 += 1;
+        if c.2 % 300 == 1 { eprintln!("[a2c] tested-unblended {} split {} tests {:?}", c.0[0], c.0[1], c.1.iter().map(|(f, r)| format!("{f:#x}/{}", f32::from_bits(*r))).collect::<Vec<_>>()); } });
+}

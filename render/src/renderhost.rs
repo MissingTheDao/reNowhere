@@ -48,16 +48,17 @@ static STALL_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 /// the game's first start (0x4b1a31 != 0, bugs.ini FirstTime): its logo waits cannot be skipped, nor the hold
 pub static FIRST_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// the loading picture's hold (user 2026-11-27: "at about the same level of 'fake' loading as the logos last";
-/// advisor ruling (a)): at the first main-loop iteration after a level's own load, the picture stays until LOGO_WAIT_MS after its first frame. The game
+/// advisor ruling (a)): at the first main-loop iteration after a level's own load, the picture (any loading picture the load
+/// drew: r_indirect 0x4b1a7c under 0x42e7a0, R1 2026-12-01; was L_P*_0.bze by name only) stays until LOGO_WAIT_MS after its first frame. The game
 /// never sees the wait (sdlwin::hold_add takes it out of every clock it reads). Real-time play only; not after the
 /// picture's own load, not for a reload of the same level; a key / button ends it as it ends a logo (0x406190: the
 /// key flag 0x7c95f8 counts unless it is the first start, 0x4b1a31).
 pub fn loading_hold() -> std::time::Duration {
     /// the original's logo wait (0x406190: while (now < start + 3000))
     const LOGO_WAIT_MS: u64 = 3000;
-    if !crate::sdlwin::active() { return std::time::Duration::ZERO; }
+    if !crate::sdlwin::active() || !sim::features::on(sim::features::Feature::LoadingHold) { return std::time::Duration::ZERO; }
     let file = crate::menuhost::LOADING_FILE.lock().unwrap().clone();
-    if file.starts_with("l_p") || !file.ends_with(".bze") { return std::time::Duration::ZERO; }
+    if !file.ends_with(".bze") { return std::time::Duration::ZERO; }
     // only once the picture has been shown: the next level's file can open before its first frame (title -> save ->
     // level: L_Merlin_0 then CCMerlin, 2026-11-27, the hold was lost when the pending state was taken here)
     let t_first = { let mut lp = crate::menuhost::LOADPIC.lock().unwrap(); match *lp { Some(Some(t)) => { *lp = None; t } _ => return std::time::Duration::ZERO } };
@@ -66,6 +67,10 @@ pub fn loading_hold() -> std::time::Duration {
     let until = t_first + std::time::Duration::from_millis(LOGO_WAIT_MS);
     let skippable = !FIRST_START.load(std::sync::atomic::Ordering::Relaxed);
     let t0 = std::time::Instant::now();
+    // the mixer stops with the game (2026-12-01, user: audio desync after the intro, the hub's music before the picture
+    // ended): it mixes on the real clock, so voices started by the load played on, and streams ran ~3 s ahead of the
+    // game's offset clock; paused, both sides resume where they stopped, as without a hold
+    crate::dsmix::PAUSED.store(true, std::sync::atomic::Ordering::Relaxed);
     while std::time::Instant::now() < until {
         let quit = crate::sdlwin::with(|w| w.pump()).unwrap_or(false);
         if quit || (skippable && crate::sdlwin::any_pressed()) { break; }
@@ -73,15 +78,21 @@ pub fn loading_hold() -> std::time::Duration {
     }
     let held = t0.elapsed();
     crate::sdlwin::hold_add(held);
+    crate::dsmix::PAUSED.store(false, std::sync::atomic::Ordering::Relaxed);
     if sim::env_var!("HOLDLOG").is_ok() { eprintln!("[hold] {file}: {:.0} ms held, picture shown {:.0} ms", held.as_secs_f64() * 1000.0, t_first.elapsed().as_secs_f64() * 1000.0); }
     held
 }
 
+/// a hold is running (r_redraw's re-entry guard)
+static HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// this main-loop iteration held the loading picture at its repaint (no STALL report for it)
+static HELD_ITER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn stall_check() {
     use std::sync::atomic::Ordering::Relaxed;
-    // the loading picture's hold runs here, at the first pacer entry after a level load (the generated loader has no host
-    // exit); its iteration is no STALL
-    if !loading_hold().is_zero() { return; }
+    // the loading picture's hold: at the first repaint after the load (r_redraw), else here at the first pacer entry
+    // after it (a load whose iteration draws nothing); its iteration is no STALL
+    if HELD_ITER.swap(false, Relaxed) || !loading_hold().is_zero() { return; }
     let now = sim::gen::mark_ns();
     let s = sim::gen::PACER_EXIT.load(Relaxed);
     let (tp_ns, tp_n) = (crate::menudraw::TP_NS.swap(0, Relaxed), crate::menudraw::TP_N.swap(0, Relaxed));
@@ -171,12 +182,23 @@ impl RenderHost {
     pub fn r_render_44b370(&mut self, mem: &mut Mem, a: u32) { self.run(mem, 0x44b370, &[a]); }
     pub fn r_render_44c4b0(&mut self, mem: &mut Mem, a: u32) { self.run(mem, 0x44c4b0, &[a]); }
     pub fn r_render_40cc10(&mut self, mem: &mut Mem, a: u32, b: u32, c: u32) { self.run(mem, 0x40cc10, &[a, b, c]); }
-    pub fn r_render_text(&mut self, mem: &mut Mem, a: u32) { if sim::env_var!("GLYPHDBG").as_deref() == Ok("2") { thread_local! { static K: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } if K.with(|k| { k.set(k.get() + 1); k.get() % 30 == 0 }) { eprintln!("GLYPHDBG render_text buf {a:#x} n {} in_level {}", mem.i32(0x4b39a8), crate::menuhost::IN_LEVEL.load(std::sync::atomic::Ordering::Relaxed)); } } if !crate::menuhost::title_render_text(self, mem, a) { self.run(mem, 0x44cfa0, &[a]); } crate::padglyph::end_text(); self.io.prep_done = true; }   // the frame preparation's last call (widescreen pass trigger)
+    pub fn r_render_text(&mut self, mem: &mut Mem, a: u32) { if sim::env_var!("GLYPHDBG").as_deref() == Ok("2") { thread_local! { static K: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } if K.with(|k| { k.set(k.get() + 1); k.get() % 30 == 0 }) { eprintln!("GLYPHDBG render_text buf {a:#x} n {} in_level {}", mem.i32(0x4b39a8), crate::menuhost::IN_LEVEL.load(std::sync::atomic::Ordering::Relaxed)); } } crate::menuhost::frame_end_log(mem); if !crate::menuhost::title_render_text(self, mem, a) { self.run(mem, 0x44cfa0, &[a]); } crate::padglyph::end_text(); self.io.prep_done = true; }   // the frame preparation's last call (widescreen pass trigger)
     pub fn r_present(&mut self, mem: &mut Mem) { self.run(mem, 0x40d440, &[]); }
     pub fn r_render_reset(&mut self, mem: &mut Mem) { self.run(mem, 0x413f00, &[]); }
     /// out.redraw = the window's repaint (0x40e270, WM_PAINT): the draw (*0x4b1a70)() = 0x4124b0 unless the byte 0x4b3e48
     /// is set, then in GL mode (0x4ac094 == 2) the wglSwapBuffers slot 0x7c9490 (its frame is the one the gate compares)
     pub fn r_redraw(&mut self, mem: &mut Mem) {
+        // the loading picture's hold at the first repaint after the load, before the new level's first frame is drawn
+        // (2026-12-01, user: the picture after New Game showed only briefly: in some loads the same main-loop iteration
+        // draws the new level before the pacer entry, and that dark first frame stayed up for the hold; advisor PROCEED).
+        // Not inside the load (0x42e7a0 on the generated call stack: its repaints present the picture itself); not
+        // re-entered while waiting. The pacer entry stays the fallback (whichever comes first holds; LOADPIC is taken once).
+        if !HOLDING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if !sim::gen::CALLS.with(|c| c.borrow().contains(&0x42e7a0)) && !loading_hold().is_zero() {
+                HELD_ITER.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            HOLDING.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         C80.store(sim::gen::mark_ns(), std::sync::atomic::Ordering::Relaxed);
         // BBLIT probe.c c8_draw: the engine's fill before the draw (vertex pool index, arena use, sort entries when the draw
         // runs), read by the next build's room-depth backoff (fog.c ft_yg_build_begin G4)
@@ -247,9 +269,19 @@ impl RenderHost {
     /// QUADSPLIT=1 = the original
     pub fn r_quad_split(&mut self, _m: &mut Mem) -> u32 { if self.io.wide.is_some() && sim::env_var!("QUADSPLIT").as_deref() != Ok("1") { 0 } else { 2 } }
     /// out.part_pool (make_0042e7a0.py): BBLIT's larger part pool in the playable build
-    pub fn r_part_pool(&mut self, m: &mut Mem) { if crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && crate::sdlwin::active() { crate::actdist::part_pool_extend(m); } }
+    pub fn r_part_pool(&mut self, m: &mut Mem) { if sim::features::on(sim::features::Feature::PartPool) && crate::sdlwin::active() { crate::actdist::part_pool_extend(m); } }
     /// BBLIT on_levelload (probe.c 522, the pre-detour at 0x42e7a0's entry): lvl_index++ = level_gen (audit M11)
-    pub fn r_level_entry(&mut self, m: &mut Mem) { let g = LEVEL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed); if sim::env_var!("LEVELGEN").is_ok() { eprintln!("LEVELGEN {} cow {} level {:#x}", g + 1, sim::pages::COW_COPIES.load(std::sync::atomic::Ordering::Relaxed), { let b = m.u32(0x52fd00); if b != 0 { m.u32(b + 0x10000) } else { 0 } }); } }
+    pub fn r_level_entry(&mut self, m: &mut Mem) {
+        // R1: a load starts without a loading picture; one drawn in this load arms the hold again (advisor: no stale
+        // first-frame time from a load whose hold returned early)
+        *crate::menuhost::LOADPIC.lock().unwrap() = None;
+        crate::menudraw::latch_title_new_menus();   // the title's "New menus" for this visit (frame art and layout alike)
+        // the title's menu overlay ends with the title (user 2026-12-01: it stayed over the loading picture after New
+        // Game): its lines and panel are published per frame by the game's text drawing (menuhost::title_render_text),
+        // which does not run during a load, so the last title frame's overlay lived on over the picture
+        crate::menudraw::set_title_lines(None);
+        crate::menudraw::set_title_panel(None);
+        let g = LEVEL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed); if sim::env_var!("LEVELGEN").is_ok() { eprintln!("LEVELGEN {} cow {} level {:#x}", g + 1, sim::pages::COW_COPIES.load(std::sync::atomic::Ordering::Relaxed), { let b = m.u32(0x52fd00); if b != 0 { m.u32(b + 0x10000) } else { 0 } }); } }
     /// out.cond_gate (sim::script::cond): BBLIT's dive gate, condition 0x34 false for an actor held beyond its stock range
     pub fn r_cond_gate(&mut self, _m: &mut Mem, id: u8, obj: u32, v: u32) -> u32 { if id == 0x34 && v != 0 && crate::actdist::dive_gated(obj) { 0 } else { v } }
     pub fn r_pad_post(&mut self, m: &mut Mem) {
@@ -274,10 +306,10 @@ impl RenderHost {
             });
         }
         // BBLIT M5-AR: this step's actor-distance state, before the object pass (render/src/actdist.rs)
-        if crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && crate::actdist::on() { crate::actdist::step_begin(m); }   // the real-time host only (as r_input_poll); JBLOG=1 logs it
+        if sim::features::on(sim::features::Feature::DrawDistance) && crate::actdist::on() { crate::actdist::step_begin(m); }   // the real-time host only (as r_input_poll); JBLOG=1 logs it
         thread_local! { static JB: std::cell::Cell<(i32, u16, u32, u16)> = const { std::cell::Cell::new((0, 0, 0, 0)) }; }
         static BUF: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-        let buf = *BUF.get_or_init(|| sim::env_var!("JUMPBUF").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(0, 10));
+        let buf = *BUF.get_or_init(|| sim::env_var!("JUMPBUF").ok().and_then(|v| v.parse().ok()).unwrap_or(0).clamp(0, 10));
         let ram = m.u32(0x52fd00);
         let p = m.u32(0x4b324c);
         let (mut left, mut prev, mut player, mut raw_prev) = JB.with(|c| c.get());
@@ -320,7 +352,7 @@ impl RenderHost {
         // is) and capped at 200000, written back with its derived words, and the engine's vertex fog is off ([0x4efb60] =
         // -3e38; the GPU path fogs per pixel)
         if DD_B.with(|c| c.get()) == 0xfffc { return; }
-        if !crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) || sim::env_var!("FOG").as_deref() == Ok("0") { return; }
+        if !sim::features::on(sim::features::Feature::DrawDistance) || sim::env_var!("FOG").as_deref() != Ok("1") { return; }
         let de = m.i32(0x4efb40);
         let dc = if DRAW_DIST != 100 { let x = de as f64 * DRAW_DIST as f64 / 100.0; if x > 200000.0 { 200000 } else { x as i32 } } else { de };
         let fd = dc as f32;
@@ -343,6 +375,29 @@ impl RenderHost {
     pub fn r_indirect(&mut self, mem: &mut Mem, ptr: u32, args: &[u32]) -> u32 {
         if ptr == 0x7c6304 { return self.io.gl_string(mem, args.first().copied().unwrap_or(0)); }   // glGetString: the host's strings (loadio)
         if self.gl.is_gl_slot(ptr) { return self.gl.call(mem, ptr, args); }
+        // R1 (BBLIT parity, 2026-12-01): 0x413be0, the file-load progress quad of 0x423bd0 (the only caller): the startup
+        // logos (under 0x42e370) and every loading picture (under the level load 0x42e7a0). It is the game's own 4:3
+        // picture: drawn without the Hor+ x expansion a wide build left in xscale3d (it stretched the quad to the wide
+        // width; BBLIT's engine draws it at its 4:3 client). In the level load it also starts the picture's 3 s hold
+        // (one recogniser for both, user: "every loading picture" held, no name filter)
+        if ptr == 0x4b1a7c {
+            // no menu overlay over a logo or a loading picture (see r_level_entry)
+            crate::menudraw::set_title_lines(None);
+            crate::menudraw::set_title_panel(None);
+            if sim::gen::CALLS.with(|c| c.borrow().contains(&0x42e7a0)) && crate::sdlwin::active() && sim::features::on(sim::features::Feature::LoadingHold) {
+                let mut lp = crate::menuhost::LOADPIC.lock().unwrap();
+                if lp.is_none() { *lp = Some(None); }   // its first frame is timed at the swap (glhost)
+            }
+            // wide: the bars beside the 4:3 picture. The game clears only at the first progress step (0x423bd0, 0x800): at its
+            // 4:3 client the picture covers the screen; here later steps left the previous wide frame in the bars (seen in the
+            // 2026-12-01 tour frames). Its own clear 0x413f00 before the full-screen quad (rect 0,0..639), not the bar quad.
+            if self.io.wide.is_some() && mem.f32(0x6235b0) == 0.0 && mem.f32(0x6235b8) == 639.0 { self.run(mem, 0x413f00, &[]); }
+            let xs = self.gl.state.xscale3d;
+            self.gl.state.xscale3d = 1.0;
+            let r = self.run(mem, 0x413be0, args);
+            self.gl.state.xscale3d = xs;
+            return r;
+        }
         // SLOTLOG (diagnostics, 2026-11-24): counts of back-end slot calls by the innermost pass, printed every 300
         if sim::env_var!("SLOTLOG").is_ok() {
             thread_local! { static N: std::cell::RefCell<std::collections::BTreeMap<(u32, u32), u32>> = Default::default(); static T: std::cell::Cell<u32> = Default::default(); }
@@ -471,6 +526,23 @@ impl RenderHost {
     pub fn r_command_line(&mut self, m: &mut Mem) -> u32 { self.io.command_line(m) }
     pub fn r_qpf_at(&mut self, m: &mut Mem, a: u32) { let q = self.io.qpf; m.set_u32(a, q as u32); m.set_u32(a + 4, (q >> 32) as u32); }
     pub fn r_lang_id(&mut self, _m: &mut Mem) -> u32 { self.io.lang }
+    /// `OemKeyScan(ch)` as Windows answers it, from the user's keyboard layout (SDL: the key that types `ch`, by its
+    /// physical position); QWERTY when SDL does not know the key. Only the Europe v1.0 key-map default asks (AZERTY test).
+    pub fn r_oem_key_scan(&mut self, _m: &mut Mem, ch: u32) -> u32 {
+        use sdl3_sys::{keyboard::SDL_GetScancodeFromKey, keycode::SDL_Keycode};
+        sim::edition::scan_via(ch, |c| {
+            // SDL keycodes of letters, digits and space are their lower-case characters; scancodes are USB HID usages
+            let sc = unsafe { SDL_GetScancodeFromKey(SDL_Keycode(c as u32), std::ptr::null_mut()) }.0 as u32;
+            match sc {
+                4..=29 => Some((b'a' + (sc - 4) as u8) as char),
+                30..=38 => Some((b'1' + (sc - 30) as u8) as char),
+                39 => Some('0'),
+                44 => Some(' '),
+                0 => sim::edition::qwerty_scan(c as u32).ne(&0xffff_ffff).then_some(c),   // unknown to SDL: QWERTY
+                _ => None,
+            }
+        })
+    }
     /// the machine-dependent init results (DirectInput device flag, GL probe, machine probe, display modes) come from
     /// the host's profile (LoadIo::probe: memory ranges); the GL probe reports a usable driver
     pub fn r_input_init(&mut self, m: &mut Mem) { self.io.apply_probe(m, "input") }
@@ -546,6 +618,12 @@ impl RenderHost {
                 if vk < 256 && a.parse::<u32>().map_or(false, |a| a <= t) && b.parse::<u32>().map_or(false, |b| t < b) { k[vk] = 0x80; }
             }
         }
+        // WASD keys (player feedback 2026-12-02; after the test aids above, which stand for physical keys): the modern layout pressed as the game's own key table names it
+        if crate::sdlwin::WASD.load(std::sync::atomic::Ordering::Relaxed) && crate::sdlwin::active() {
+            let table: [u8; 12] = std::array::from_fn(|i| m.u8(0x9ca866 + i as u32));
+            let mouse = crate::sdlwin::with(|w| w.mouse_buttons()).unwrap_or((false, false));
+            crate::sdlwin::wasd_keys(&mut k, table, mouse);
+        }
         for (i, b) in k.iter().enumerate() { m.set_u8(buf + i as u32, *b); }
         1
     }
@@ -607,7 +685,7 @@ impl RenderHost {
             let slot = |k: u32| { let j = m.u8(0x9ca85c + k) as usize; if j > 10 { k as usize } else { j } };
             const BIT3: [u8; 8] = [0x10, 0x20, 0x40, 0x80, 0x04, 0x08, 0x01, 0x02];
             let mut lo = 0u8;
-            let swap = sim::env_var!("CAMSWAP").as_deref() != Ok("0");
+            let swap = sim::env_var!("CAMSWAP").as_deref() == Ok("1");
             for k in 0..8u32 { let kk = if swap && (k == 6 || k == 7) { 13 - k } else { k }; if v[slot(kk)] { lo |= BIT3[k as usize]; } }
             let hi = (if v[slot(8)] { 0x04 } else { 0 }) | (if v[slot(9)] { 0x08 } else { 0 });
             ((b2 & !0x0c) | hi, lo | st)
@@ -731,19 +809,19 @@ impl RenderHost {
     /// stop 0x8002, 0 the original
     pub fn r_voice_off(&mut self, m: &mut Mem, v: u32, smp: u32) -> i32 {
         if sim::env_var!("VOICELOG").is_ok() { eprintln!("VOICELOG positional loop out of earshot keyed off: voice {v:#x} sample {smp}"); }
-        if !crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) { return 2; }
+        if !sim::features::on(sim::features::Feature::SoundFixes) { return 2; }
         let mode = crate::sfxfix::mode();
         if mode == crate::sfxfix::M_STOP { return 0x8002; }
         crate::sfxfix::on_keyoff(m, v, smp, mode, &mut |m, buf| { self.r_com_call(m, buf, 0x48, &[buf]); }) as i32
     }
     /// 0x41edb0's idle branch (asm 0x41f2e1): a sleeping voice (fix_sfx 1) starts again within earshot
     pub fn r_voice_idle(&mut self, m: &mut Mem, v: u32) {
-        if !crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) { return; }
+        if !sim::features::on(sim::features::Feature::SoundFixes) { return; }
         crate::sfxfix::on_idle(m, v, crate::sfxfix::mode(), &mut |m, owner, def| self.run(m, 0x41f620, &[owner, def]) as u16);
     }
     /// entry of 0x41da00 (DirectSound set up again): fix_sfx drops the voices of the last session
     pub fn r_sfx_init(&mut self, m: &mut Mem) {
-        if crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) { crate::sfxfix::on_init(m, crate::sfxfix::mode()); }
+        if sim::features::on(sim::features::Feature::SoundFixes) { crate::sfxfix::on_init(m, crate::sfxfix::mode()); }
     }
     /// 0x4470e0's re-layout string: the game's own (2026-11-30: the console-worded string copy kept hint objects alive -> the
     /// level 0x33 crate-hint freeze; button glyphs come from the >D key-name lookup instead)
@@ -755,9 +833,9 @@ impl RenderHost {
         if sim::env_var!("MENULOG").is_ok() { eprintln!("ACT {id} rec {rec:#x} {:02x?}", (0..12).map(|k| m.u8(rec + k)).collect::<Vec<_>>()); }
         crate::menuhost::menu_act(self, m, id, rec)
     }
-    pub fn r_menu_cond(&mut self, _m: &mut Mem, id: u8) -> Option<u32> {
+    pub fn r_menu_cond(&mut self, m: &mut Mem, id: u8) -> Option<u32> {
         if sim::env_var!("MENULOG").is_ok() { eprintln!("COND {id}"); }
-        crate::menuhost::menu_cond(id)
+        crate::menuhost::menu_cond(m, id)
     }
     /// Native boot (module 4 step 2, hand-written 2026-11-24, moved here from rboot.rs): the machine profile from a
     /// recording's step-0 record (what the original's Win32 probes produced on the capture machine: DirectInput flag,
@@ -840,6 +918,8 @@ impl RenderHost {
             0x41d5f0, 0x41d5c0, 0x41f7f0];
         // effects: stop an object's voices (0x41f5d0; was a no-op hook, so voices of removed objects never stopped)
         const SFX: &[u32] = &[0x41f5d0];
+        // 0x41f7f0 stops the speech stream: a PS1 clip playing in its place stops too ("PS1 speech")
+        if f == 0x41f7f0 { self.r_speech_stop(m, 0x5532a0); }
         if TABLES.contains(&f) || (self.io.gen_sound && MUSIC.contains(&f)) || (self.io.gen_sfx && SFX.contains(&f)) { self.run(m, f, args) } else { sim::phase_b::OutsideB::sound_call(&mut self.inner, m, f, args) }
     }
     /// DirectSound on the host (module 5): the device and buffer objects live in game memory (host heap); method calls
@@ -888,7 +968,7 @@ impl RenderHost {
     pub fn r_stream_pause(&mut self, m: &mut Mem) { if self.io.gen_sound { self.run(m, 0x41f510, &[]); } else { sim::phase_b::OutsideB::stream_pause(&mut self.inner, m) } }
     /// the per-frame sound-effect update 0x41edb0(arg): generated when gen_sfx
     pub fn r_sound_update(&mut self, m: &mut Mem, a: u32) { self.r_sound_update_body(m, a); self.ds_flush(m); }
-    fn r_sound_update_body(&mut self, m: &mut Mem, a: u32) { crate::actdist::step_end(); self.voice_log(m); if self.io.gen_sfx { if crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && crate::sfxfix::mode() == crate::sfxfix::M_VOICE { crate::sfxfix::pre_tick(m, &mut |m, owner, def| self.run(m, 0x41f620, &[owner, def]) as u16); } self.run(m, 0x41edb0, &[a]); } else { sim::phase_b::OutsideB::sound_update(&mut self.inner, m, a) } }
+    fn r_sound_update_body(&mut self, m: &mut Mem, a: u32) { crate::actdist::step_end(); self.voice_log(m); if self.io.gen_sfx { if sim::features::on(sim::features::Feature::SoundFixes) && crate::sfxfix::mode() == crate::sfxfix::M_VOICE { crate::sfxfix::pre_tick(m, &mut |m, owner, def| self.run(m, 0x41f620, &[owner, def]) as u16); } self.run(m, 0x41edb0, &[a]); } else { sim::phase_b::OutsideB::sound_update(&mut self.inner, m, a) } }
     /// the step's DirectSound changes to the audio thread right after the game's sound / stream / music updates, where it
     /// makes its DirectSound calls (plan item 14; render::dsmix)
     fn ds_flush(&mut self, m: &Mem) {
@@ -965,8 +1045,9 @@ impl RenderHost {
     pub fn r_cam_turn(&mut self, _m: &mut Mem) -> i32 { crate::sdlwin::turn_scale().unwrap_or(0x26) }
     /// BBLIT K2 (audit M10): the analog right stick's yaw step, only while the game drives the player (n1_post returns
     /// before K2 otherwise) and in live play
-    pub fn r_cam_step(&mut self, m: &mut Mem) -> i32 { if crate::sdlwin::active() && drives_player(m) && analog_on() { crate::sdlwin::cam_step() } else { 0 } }
-    pub fn r_cam_take(&mut self, m: &mut Mem) -> i32 { if crate::sdlwin::active() && drives_player(m) && analog_on() { crate::sdlwin::cam_take() } else { 0 } }
+    // the right stick's analog step and the mouse camera's (player feedback 2026-12-02) through the same turn
+    pub fn r_cam_step(&mut self, m: &mut Mem) -> i32 { if crate::sdlwin::active() && drives_player(m) && (analog_on() || crate::sdlwin::mouse_cam_on()) { crate::sdlwin::cam_step() } else { 0 } }
+    pub fn r_cam_take(&mut self, m: &mut Mem) -> i32 { if crate::sdlwin::active() && drives_player(m) && (analog_on() || crate::sdlwin::mouse_cam_on()) { crate::sdlwin::cam_take() } else { 0 } }
     pub fn r_cd_path(&mut self, m: &mut Mem) { self.io.apply_probe(m, "cd") }
     /// the window + GL set-up of the boot (0x40e790): r_init; the window handle is a nonzero token
     pub fn r_window_init(&mut self, m: &mut Mem) -> u32 {
@@ -1054,7 +1135,7 @@ pub fn drives_player(m: &Mem) -> bool {
 
 /// the analog walk is on: live play only (PADREC / PADPLAY record the packet, not the stick), ANALOG != 0
 pub fn analog_on() -> bool {
-    sim::env_var!("PADREC").is_err() && sim::env_var!("PADPLAY").is_err() && sim::env_var!("ANALOG").as_deref() != Ok("0")
+    sim::env_var!("PADREC").is_err() && sim::env_var!("PADPLAY").is_err() && sim::env_var!("ANALOG").as_deref() == Ok("1")
 }
 
 

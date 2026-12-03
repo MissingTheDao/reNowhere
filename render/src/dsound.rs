@@ -33,6 +33,9 @@ pub struct DSound {
     /// something the audio mirror copies changed since the last flush (advisor 2026-11-27: set by every call except
     /// the read-only ones; ds_flush skips its diff while clear)
     pub changed: bool,
+    /// review C4: COM reference counts of buffer objects beyond the first (AddRef +1, Release -1); the last Release
+    /// stops the buffer and forgets the object, as DirectSound frees it
+    pub extra_refs: HashMap<u32, u32>,
 }
 
 pub enum Kind {
@@ -47,6 +50,7 @@ impl DSound {
             buffers: Vec::new(),
             log: false,
             changed: true,
+            extra_refs: HashMap::new(),
         }
     }
 
@@ -149,6 +153,21 @@ impl DSound {
             }
             0x30 => { if sim::env_var!("PLAYLOG").is_ok() { eprintln!("[play] {} size {} obj {:#x} playing {} pos {:#x} loop {} freq {} vol {} pan {}", now, b.size, b.obj, b.playing, cur, a(3) & 1, b.freq, b.volume, b.pan); } if !b.playing { b.start_pos = cur; b.play_start = now; } b.playing = true; b.looping = a(3) & 1 != 0; }
             0x34 => { b.start_pos = a(1) % b.size; b.play_start = now; }
+            0x04 => { let n = self.extra_refs.entry(b.obj).or_insert(0); *n += 1; return *n + 1; }
+            0x08 => {
+                let obj = b.obj;
+                match self.extra_refs.get_mut(&obj) {
+                    Some(n) if *n > 0 => { *n -= 1; return *n + 1; }
+                    _ => {
+                        if b.playing { b.playing = false; self.changed = true; }
+                        self.extra_refs.remove(&obj);
+                        self.objects.remove(&obj);
+                        return 0;
+                    }
+                }
+            }
+            // review C8: DirectSound takes -10000..0 (hundredths of dB) and refuses anything else (DSERR_INVALIDPARAM)
+            0x3c if (a(1) as i32) > 0 || (a(1) as i32) < -10000 => return 0x8007_0057,
             0x3c => { b.volume = a(1) as i32; if sim::env_var!("PLAYLOG").is_ok() { eprintln!("[vol] {} size {} obj {:#x} vol {} pan {} freq {}", now, b.size, b.obj, b.volume, b.pan, b.freq); } }
             0x40 => b.pan = a(1) as i32,
             0x44 => b.freq = a(1),
@@ -174,15 +193,18 @@ impl DSound {
         pos -= pos % b.block_align as u64;
         if b.looping { (pos % b.size as u64) as u32 } else { pos.min(b.size as u64) as u32 }
     }
-    /// a non-looping buffer has ended at play step + ceil((size - start) * 30 / (frequency * block_align)) (PLAN rule)
+    /// a non-looping buffer has ended once the clock passed its audio length (size - start) / (frequency * block_align)
+    /// seconds, one step = per_step counts at 30 steps/s. On the ideal step clock (gates: now = step * per_step) this is the
+    /// PLAN rule play step + ceil((size - start) * 30 / rate). In real time the end is the exact time, as a device's
+    /// play cursor reports it (2026-12-03, rc4 audio gate D76: rounding the length up to whole steps put the end on the
+    /// poll instant itself, so jitter of under 1 ms ended a 8.04-step sound a step late, and a voice of another def
+    /// restarting the shared buffer in that step kept it alive for a second length)
     pub fn ended(&self, i: usize, now: u64, per_step: u64) -> bool {
         let b = &self.buffers[i];
         if !b.playing || b.looping || per_step == 0 { return false; }
-        let steps = now.saturating_sub(b.play_start) / per_step;
-        let rate = (if b.freq != 0 { b.freq } else { b.rate }) as u64 * b.block_align as u64;
+        let rate = (if b.freq != 0 { b.freq } else { b.rate }) as u128 * b.block_align as u128;
         if rate == 0 { return false; }
-        let need = ((b.size - b.start_pos) as u64 * 30 + rate - 1) / rate;
-        steps >= need
+        now.saturating_sub(b.play_start) as u128 * rate >= (b.size - b.start_pos) as u128 * 30 * per_step as u128
     }
 }
 
@@ -212,5 +234,35 @@ mod tests {
         ds.call(&mut mem, &mut alloc, buf, 0x30, &[buf, 0, 0, 1], 0, 100);
         ds.call(&mut mem, &mut alloc, buf, 0x10, &[buf, 0x1020, 0], 300, 100);
         assert_eq!(mem.u32(0x1020), (3 * 5880) % 0x1000);
+    }
+    #[test]
+    fn buffer_end_is_exact_in_real_time() {
+        let mut ds = DSound::new();
+        let mut mem = Mem::default();
+        mem.add(0x1000, vec![0; 0x10000]);
+        let mut next = 0x8000u32;
+        let mut alloc = |_m: &mut Mem, n: u32| { let a = next; next += (n + 15) & !15; a };
+        mem.add(0x8000, vec![0; 0x8000]);
+        ds.create(&mut mem, &mut alloc, 0x1000);
+        let dev = mem.u32(0x1000);
+        let (desc, fmt) = (0x2000, 0x3000);
+        mem.set_u32(desc + 8, 7448); mem.set_u32(desc + 0x10, fmt);
+        mem.set_u16(fmt, 1); mem.set_u16(fmt + 2, 1); mem.set_u32(fmt + 4, 15592); mem.set_u32(fmt + 8, 31184);
+        mem.set_u16(fmt + 0xc, 2); mem.set_u16(fmt + 0xe, 16);
+        ds.call(&mut mem, &mut alloc, dev, 0x0c, &[dev, desc, 0x1004, 0], 0, 100);
+        let buf = mem.u32(0x1004);
+        ds.call(&mut mem, &mut alloc, buf, 0x30, &[buf, 0, 0, 0], 0, 100);
+        
+        // 7448 bytes at 15592 Hz mono 16-bit = 7.1652 steps: real time ends at the exact length (the old whole-step rule
+        // reported it playing until 8000)
+        assert!(!ds.ended(0, 7000, 1000));
+        assert!(!ds.ended(0, 7165, 1000));
+        assert!(ds.ended(0, 7166, 1000));
+        assert!(ds.ended(0, 8000, 1000));
+        
+        // the ideal step clock (gates): unchanged, play step + ceil(7.165) = 8
+        for k in 0..20 {
+            assert_eq!(ds.ended(0, k * 1000, 1000), k >= 8);
+        }
     }
 }

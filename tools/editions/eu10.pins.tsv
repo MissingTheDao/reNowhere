@@ -1,0 +1,24 @@
+# Ghidra state pins for the Europe v1.0 bugs.exe (sha256 74ab71e175a3f186460582cf5b870c2d216ff10d7fedd683b960aa59269f1be4),
+# in US v1.6 addresses: after analysis its listing differs from the US one only here (analysis order), and these
+# differences change the decompile of unchanged functions. data <addr> <width 1|2|4 = an untyped unit of that size, - = none>;
+# func +<addr> / -<addr> = a function the US analysis has / does not have. Applied by tools/ghidra/ApplyPins.java.
+data 004b2260 4
+data 004b2261 -
+data 004b2263 -
+data 004b2384 2
+data 004b3476 2
+data 004b3748 1
+data 004b39b0 2
+data 004b3ee8 -
+data 0052fbc0 4
+data 0052fbc1 -
+data 00621624 2
+data 00621625 -
+data 00622604 2
+data 00622605 -
+data 009ca828 1
+data 009ca85c 4
+func +00444e45
+func -004172e5
+func -0041ffe2
+func -00444cd5

@@ -41,6 +41,8 @@ pub struct LoadIo {
     pub gl_strings: [String; 2],
     /// the host DirectSound objects (module 5, render/src/dsound.rs)
     pub ds: crate::dsound::DSound,
+    /// "PS1 speech": the sidecar cache and the PS1 clip playing in place of the PC stream (crate::ps1voice)
+    pub ps1speech: crate::ps1voice::Ps1Speech,
     /// the audio thread's DirectSound mirror feed (render::dsmix), set by the real-time host
     pub ds_out: Option<(crate::dsmix::Sender, std::sync::mpsc::Sender<Vec<crate::dsmix::DsEvent>>)>,
     /// run the generated sound code (module 5) instead of the inert / record-fed host hooks
@@ -75,6 +77,8 @@ pub struct LoadIo {
     /// module 7 saves (2026-11-24): files the game writes (Savegame%d.dat, config) go to this folder by file name, and
     /// reads look here first; None = writes dropped, reads from the game folder only (rrun / gates)
     pub save_dir: Option<PathBuf>,
+    /// the last level pack opened (lowercase file name): the language screen hands its choice on when the next one opens
+    last_pack: String,
     /// rplay enhancement (QUADFIX, default on): quads culled only when both halves face away (make_0040fdc0.py)
     pub quad_fix: bool,
     /// picture-copy visibility hold: the step counter and the last step each active object was drawn
@@ -110,6 +114,7 @@ impl LoadIo {
             gl_strings: ["ATI Technologies Inc.".into(), "reNowhere (wgpu)".into()],
             gl_string_at: [0; 2],
             ds: Default::default(),
+            ps1speech: Default::default(),
             ds_out: None,
             gen_sound: false,
             gen_sfx: false,
@@ -124,6 +129,7 @@ impl LoadIo {
             pad_rec: None,
             fade: None,
             save_dir: None,
+            last_pack: String::new(),
             quad_fix: false,
             vis_step: 0,
             vis_seen: HashMap::new(),
@@ -154,8 +160,20 @@ impl LoadIo {
         // review fix (Claude): Windows paths ('\\' separators, a drive), every component resolved case-insensitively
         let raw = self.cstr(mem, path).replace('\\', "/");
         let rel = if raw.len() >= 2 && raw.as_bytes()[1] == b':' { raw[2..].to_string() } else { raw };
-        if let Some(f) = self.save_file(&rel).filter(|f| f.exists()).and_then(|f| File::open(f).ok()) {
+        if let Some((p, f)) = self.save_file(&rel).filter(|f| f.exists()).and_then(|p| File::open(&p).ok().map(|f| (p, f))) {
+            if self.log { eprintln!("[loadio] open (save folder) {}", p.display()); }
             let fd = self.next_fd; self.files.insert(fd, f); self.next_fd += 1; return fd;
+        }
+        // the language screen (hand-written 2026-11-30): level 2's LANGUAGE.BZE is on no PC disc; the launcher converts
+        // it from the player's PS1 disc into <game>/ps1lang (the boot asks for level 2 only when the screen is due)
+        if crate::settings::PS1_EXTRAS && rel.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case("language.bze")) {
+            let p = self.game_root().join("ps1lang").join("language.bze");
+            if let Ok(f) = File::open(&p) {
+                if self.log { eprintln!("[loadio] open {} (language screen)", p.display()); }
+                crate::menuhost::note_level_file(&p.to_string_lossy());
+                self.language_handover(mem, &p);
+                let fd = self.next_fd; self.files.insert(fd, f); self.next_fd += 1; return fd;
+            }
         }
         let mut path_buf = self.root.clone();
         for component in rel.split('/') {
@@ -165,9 +183,26 @@ impl LoadIo {
             let hit = std::fs::read_dir(&path_buf).ok().and_then(|es| es.flatten().find(|e| e.file_name().to_string_lossy().to_lowercase() == want));
             match hit { Some(e) => path_buf = e.path(), None => { if self.log { eprintln!("[loadio] not found: {}", self.cstr(mem, path)); } return u32::MAX } }
         }
-        match File::open(&path_buf) {
+        // "PS1 sounds" (hand-written 2026-11-30): a level pack the launcher converted from the player's PS1 disc
+        // (<game>/ps1sound/<pack name in lowercase>: the PC pack with the PS1 sound tables and samples) is read
+        // instead of the PC one; toggle off or no converted pack: the PC file, as before
+        let ps1 = sim::features::on(sim::features::Feature::Ps1Sounds)
+            .then(|| path_buf.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+            .flatten()
+            .filter(|n| n.ends_with(".bze"))
+            .and_then(|n| path_buf.parent()?.parent().map(|g| g.join("ps1sound").join(n)))
+            .filter(|p| p.is_file());
+        match File::open(ps1.as_ref().unwrap_or(&path_buf)) {
             Ok(file) => {
-                if self.log { eprintln!("[loadio] open {} -> fd {} calls {:x?}", path_buf.display(), self.next_fd, sim::gen::CALLS.with(|c| c.borrow().clone())); }
+                if let (Some(p), true) = (&ps1, self.log) { eprintln!("[loadio] PS1 sounds: {}", p.display()); }
+                self.language_handover(mem, &path_buf);
+                if path_buf.extension().is_some_and(|e| e.eq_ignore_ascii_case("xa")) { load_prof(false); }
+                if self.log {
+                    // LOADLOG timing: the open's time (glhost::t0), and the upload counters restart here
+                    let t = crate::glhost::t0_ms(); LAST_OPEN_MS.store(t.max(1), std::sync::atomic::Ordering::Relaxed);
+                    let (n, us) = (LOAD_UPLOADS[0].load(std::sync::atomic::Ordering::Relaxed), LOAD_UPLOADS[1].load(std::sync::atomic::Ordering::Relaxed));
+                    eprintln!("[loadio] t {t} ms mono {:.6} (uploads so far {n}, {:.1} ms) open {} -> fd {} calls {:x?}", mono_s(), us as f64 / 1000.0, path_buf.display(), self.next_fd, sim::gen::CALLS.with(|c| c.borrow().clone()));
+                }
                 crate::menuhost::note_level_file(&path_buf.to_string_lossy());   // which level is loaded (the title restyle)
                 let fd = self.next_fd;
                 self.files.insert(fd, file);
@@ -625,6 +660,66 @@ impl LoadIo {
         }
     }
     /// the save-folder file for a game path (its last component), when saves are on
+    /// the language screen (level 2, LANGUAGE.BZE: the PS1's start-screen choice; hand-written 2026-11-30): the PC exe
+    /// never writes the choice back - it keeps the language in 0x9ca828 (config.pc byte 8) and copies it into the game
+    /// variable PS1-RAM + 0x10050 at boot and at a new game. So when the next level pack opens after it, the chosen
+    /// variable goes to 0x9ca828 and config.pc, and the session keeps it as on the PS1. Inert unless level 2 ran.
+    fn language_handover(&mut self, mem: &mut Mem, path: &std::path::Path) {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if !name.ends_with(".bze") || name == "loading.bze" { return; }
+        if std::mem::replace(&mut self.last_pack, name.clone()) == "language.bze" && name != "language.bze" {
+            let mut lang = mem.u8((mem.i32(0x52fd00) as u32).wrapping_add(0x10050));
+            // the PS1 screen lists all six languages (level data); a PC install has speech for some only (US disc: 00, 01,
+            // 03). Without its speechNN.xa a language would play silent cutscenes (checked: no crash, the timing holds),
+            // so such a choice falls back to English (text and speech)
+            let speech = format!("speech{lang:02}.xa");
+            let has = std::fs::read_dir(self.game_root().join("speeches")).ok()
+                .is_some_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&speech)));
+            if lang <= 5 && !has {
+                eprintln!("[loadio] language {lang}: no {speech} installed, English instead");
+                lang = 0;
+                mem.set_u8((mem.i32(0x52fd00) as u32).wrapping_add(0x10050), 0);
+            }
+            if lang <= 5 {
+                mem.set_u8(0x9ca828, lang);
+                self.set_config_language(lang);
+            }
+        }
+        // the speech language is taken only when a level pack opens (review 2026-12-01): the level-pack loader 0x42e7a0
+        // innermost, not under the title-screen (0x430f30) or loading-picture (0x430e60) loaders, so the XA file, its
+        // lengths and offsets and the level's voice banks always come from one value
+        let level_pack = sim::gen::CALLS.with(|c| { let c = c.borrow(); c.last() == Some(&0x42e7a0) && !c.iter().any(|&f| f == 0x430f30 || f == 0x430e60) });
+        if level_pack { Self::latch_speech(); }
+        if self.log { eprintln!("[loadio] {name}: {}", if level_pack { "level pack, speech language taken" } else { "not a level pack, speech language kept" }); }
+        if level_pack { load_prof(true); }
+    }
+
+    /// "English speech" latch: the option's state taken when a level pack opens (and at the first speech read), so the
+    /// XA file, its clip lengths and offsets and the level's voice banks always come from one language, whatever the
+    /// menu does mid-level (advisor 2026-12-01); the setting applies from the next level load
+    pub fn latch_speech() {
+        let on = sim::features::on(sim::features::Feature::EnglishSpeech);
+        if SPEECH_EN.swap(if on { 2 } else { 1 }, Relaxed) != if on { 2 } else { 1 } { eprintln!("[loadio] English speech {}", if on { "on" } else { "off" }); }
+    }
+
+    /// the language-screen choice into config.pc byte 8 (hand-written 2026-11-30), written where the game writes its
+    /// files (the save folder; the installed config.pc is only read): the save copy if there is one, else the game's,
+    /// never a made-up file
+    pub fn set_config_language(&mut self, lang: u8) {
+        let Some(dst) = self.save_file("config.pc") else { return };
+        let src = if dst.is_file() { Some(dst.clone()) } else {
+            std::fs::read_dir(&self.root).ok().and_then(|es| es.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case("config.pc"))).map(|e| e.path())
+        };
+        let Some(mut b) = src.and_then(|p| std::fs::read(p).ok()).filter(|b| b.len() > 8) else { return };
+        b[8] = lang;
+        let part = dst.with_extension("pc.part");
+        if std::fs::write(&part, &b).and_then(|_| std::fs::rename(&part, &dst)).is_err() { eprintln!("[loadio] config.pc: cannot write {}", dst.display()); }
+        if self.log { eprintln!("[loadio] language {lang} -> {}", dst.display()); }
+    }
+
+    /// the game folder (the parent of bin)
+    pub fn game_root(&self) -> PathBuf { self.root.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.root.clone()) }
+
     fn save_file(&self, rel: &str) -> Option<PathBuf> {
         let d = self.save_dir.as_ref()?;
         let name = rel.rsplit('/').find(|c| !c.is_empty())?;
@@ -920,4 +1015,83 @@ pub struct Fade {
     pub seen: HashMap<u32, (std::time::Instant, std::time::Instant)>,
     pub any: Option<std::time::Instant>,
     pub secs: f32,
+}
+
+// "English speech" (eu10-gating step 3, advisor 2026-12-01; hand-written): the language of the speech for the reads the
+// generated code routes to the host (HOST_SPEECH_LANG: 0x41e1e0, 0x41e2b0, 0x42e7a0's voice records and language chunk)
+// and the PS1 speech sidecar. Off: the game's own variable +0x10050 as it is now (the original, unclamped). On: English
+// (0) for a game language 0..5; any other value stays as it is (0x41e1e0 opens Speech00 for it, as the original).
+static SPEECH_EN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+use std::sync::atomic::Ordering::Relaxed;
+
+pub fn speech_lang(mem: &Mem) -> u32 {
+    let raw = mem.u8((mem.i32(0x52fd00) as u32).wrapping_add(0x10050)) as u32;
+    if SPEECH_EN.load(Relaxed) == 0 { LoadIo::latch_speech(); }
+    speech_lang_of(raw, SPEECH_EN.load(Relaxed) == 2)
+}
+
+pub fn speech_lang_of(raw: u32, english: bool) -> u32 { if english && raw <= 5 { 0 } else { raw } }
+
+#[cfg(test)]
+mod speech_lang_tests {
+    #[test]
+    fn off_is_the_raw_value_on_is_english() {
+        for raw in 0..=255u32 { assert_eq!(super::speech_lang_of(raw, false), raw); }
+        for raw in 0..=5u32 { assert_eq!(super::speech_lang_of(raw, true), 0); }
+        assert_eq!(super::speech_lang_of(6, true), 6);
+    }
+
+    /// the generated code reads the game's language variable raw only where it must stay the game language: the
+    /// 0x42e7a0 clamp, its loading-screen name and its level text ('J'), and 0x407190's save/restore; every speech read
+    /// goes through the host (8 calls: 0x41e1e0 1, 0x41e2b0 4, 0x42e7a0 3)
+    #[test]
+    fn speech_reads_go_through_the_host() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+        let read = |f: &str| std::fs::read_to_string(format!("{root}/{f}")).unwrap();
+        let raw_reads = |t: &str| t.lines().filter(|l| l.contains("0x10050") && !l.trim_start().starts_with("mem.set_u8(")).count();
+        let loader = read("render/src/gen_loader.rs");
+        assert_eq!(raw_reads(&loader), 3, "raw reads of +0x10050 in gen_loader.rs");
+        assert_eq!(loader.matches("crate::loadio::speech_lang(mem)").count(), 8);
+        let sim: usize = std::fs::read_dir(format!("{root}/sim/src/gen/fns")).unwrap().flatten()
+            .map(|e| raw_reads(&std::fs::read_to_string(e.path()).unwrap())).sum();
+        assert_eq!(sim, 1, "raw reads in the sim (0x407190 save/restore)");
+    }
+}
+
+/// LOADLOG timing (diagnostics, 2026-12-02): the last file open (glhost::t0 ms, 0 = none) and the texture uploads so far
+/// (count, microseconds; a running total, compared between lines)
+pub static LAST_OPEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LOAD_UPLOADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// CLOCK_MONOTONIC in seconds (LOADLOG: lines a `perf record -k CLOCK_MONOTONIC` profile can be cut at); 0 elsewhere
+pub fn mono_s() -> f64 {
+    #[cfg(target_os = "linux")]
+    { let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 }; unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts); } ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9 }
+    #[cfg(not(target_os = "linux"))]
+    { 0.0 }
+}
+
+/// LOADPROF=1 (diagnostic, 2026-12-02; perf is refused in this environment): a sampler thread reads the innermost
+/// running generated function (sim::gen::NOW_FN) every 100 us from a level pack's open to the next .xa open (the
+/// level's music: the load is done) and prints the 25 most frequent; host work inside a function counts to it
+pub fn load_prof(start: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static ON: AtomicBool = AtomicBool::new(false);
+    static HIST: std::sync::Mutex<Option<(std::time::Instant, std::collections::HashMap<u32, u32>)>> = std::sync::Mutex::new(None);
+    if sim::env_var!("LOADPROF").is_err() { return; }
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| { std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_micros(100));
+        if ON.load(Relaxed) { if let Ok(mut h) = HIST.lock() { if let Some((_, m)) = h.as_mut() { *m.entry(sim::gen::NOW_FN.load(Relaxed)).or_insert(0) += 1; } } }
+    }); });
+    if start {
+        if !ON.swap(true, Relaxed) { if let Ok(mut h) = HIST.lock() { *h = Some((std::time::Instant::now(), Default::default())); } }
+    } else if ON.swap(false, Relaxed) {
+        if let Ok(mut h) = HIST.lock() { if let Some((t0, m)) = h.take() {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let n: u32 = m.values().sum();
+            let mut v: Vec<(u32, u32)> = m.into_iter().collect(); v.sort_by(|a, b| b.1.cmp(&a.1));
+            eprintln!("[loadprof] {ms:.0} ms, {n} samples (innermost generated function; 0 = host outside generated code)");
+            for (f, c) in v.iter().take(25) { eprintln!("[loadprof] {f:#08x} {:5.1}% ~{:.0} ms", 100.0 * *c as f64 / n.max(1) as f64, ms * *c as f64 / n.max(1) as f64); }
+        } }
+    }
 }

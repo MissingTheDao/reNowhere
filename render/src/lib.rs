@@ -4,6 +4,7 @@
 //! here, plus this crate's own generated functions in `gen`.
 pub use sim::{anim, helpers, kinds, mem, phase_b, Sim};
 pub mod decal;
+pub mod ps1voice;
 pub mod padglyph;
 pub mod profile;
 pub mod hfrcam;
@@ -15,6 +16,7 @@ pub mod bbsnap;
 pub mod bigcores;
 pub mod bbrec;
 pub mod bbgpu;
+pub mod bblayers;
 pub mod bbdraw;
 pub mod haze;
 pub mod fadein;
@@ -28,6 +30,7 @@ pub mod dsmix;
 pub mod renderhost;
 pub mod settings;
 pub mod portmenu;
+pub mod i18n;
 pub mod menuhost;
 pub mod menudraw;
 pub mod ps1blend;

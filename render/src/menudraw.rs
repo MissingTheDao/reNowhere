@@ -18,7 +18,19 @@ pub fn set_title_lines(v: Option<Vec<String>>) { *TITLE.lock().unwrap() = v; }
 /// item) while one of the title's two menus (save files, Start / Go back) is up; set by menuhost every step
 static TITLE_PANEL: Mutex<Option<&'static str>> = Mutex::new(None);
 pub fn set_title_panel(v: Option<&'static str>) { *TITLE_PANEL.lock().unwrap() = v; }
+/// the title's panel words are the game's own letters (menuhost: FontMenus off): the overlay draws no description or
+/// hint labels then (they are glyph records of the game's drawer), only the frame, the bar and the button icons
+static TITLE_GAME_LETTERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_title_game_letters(v: bool) { TITLE_GAME_LETTERS.store(v, std::sync::atomic::Ordering::Relaxed); }
+/// with the game's letters: the Select / Back icons' left edges in panel units (menuhost lays the row out around the
+/// labels' widths in the game's letters, which are wider than the port font's)
+static TITLE_HINT_X: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+pub fn set_title_hint_x(v: Option<[f32; 2]>) { *TITLE_HINT_X.lock().unwrap() = v; }
+/// how far the hint row moves up with the game's letters, panel units (menuhost places their labels by the same value)
+pub const TITLE_HINT_DY: f32 = 1.5;
 pub fn title_panel_on() -> bool { TITLE_PANEL.lock().unwrap().is_some() }
+/// one of our time-animated overlays is up (the title menu's strings and selection, the pause menu)
+pub fn overlay_animating() -> bool { TITLE.lock().unwrap().is_some() || VIEW.lock().unwrap().is_some() }
 /// the title's plaque was in the last built frame (bbgpu::title_panel_place): the overlay draws the frame's art over it
 pub static PLAQUE_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// the pause menu as the overlay draws it (set by the game thread every poll; None = closed)
@@ -30,34 +42,25 @@ pub fn set_view(v: Option<crate::portmenu::View>) { *VIEW.lock().unwrap() = v; }
 // data stays the user's, only these hashes are in the repo). Composed as [left | middle | middle mirrored | left
 // mirrored] -> since 2026-11-27 [left | middle | left mirrored] as the title, rows flipped: a 384x128 panel.
 const PANEL_HASH: [u64; 2] = [0x04538e2fd1cd4183, 0x34ccd01f97bc1bd8];
+// The same textures uploaded without the PC's colour grade ("PS1 colours", Ps1TexColours / pc_grade 0; since 7b41bb2):
+// different bytes, so every hash-recognised texture is listed in both forms (TEXDUMP of the title in both presets, the
+// textures matched by GL name; the same on two boots). Without them Modern recognised none of them (2026-12-02).
+const PANEL_HASH_PS1: [u64; 2] = [0x4ac104b3f388a1ed, 0xb12dddea0fd86085];
+/// the panel piece (0 left, 1 middle) this texture is, graded or not
+fn panel_index(k: u64) -> Option<usize> { PANEL_HASH.iter().position(|&p| p == k).or_else(|| PANEL_HASH_PS1.iter().position(|&p| p == k)) }
 static PANEL_SRC: Mutex<[Option<Vec<u8>>; 2]> = Mutex::new([None, None]);
 fn fnv(b: &[u8]) -> u64 { b.iter().fold(0xcbf29ce484222325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100000001b3)) }
 /// every texture upload of the game passes here: the two panel pieces are kept (game thread)
 pub fn offer_texture(w: u32, h: u32, rgba: &[u8]) {
     if (w, h) != (128, 128) { return; }
     let k = fnv(rgba);
-    if let Some(i) = PANEL_HASH.iter().position(|&p| p == k) {
+    if let Some(i) = panel_index(k) {
         let mut src = PANEL_SRC.lock().unwrap();
         if src[i].is_none() {
             src[i] = Some(rgba.to_vec()); eprintln!("[menudraw] title panel piece {i} captured");
-            // kept in the user's data folder, so a start directly in a level shows the same panel (user 2026-11-27)
-            if let Some(f) = panel_cache(i) { let _ = std::fs::create_dir_all(f.parent().unwrap()); let _ = std::fs::write(&f, rgba); }
-        }
-    }
-}
-/// the cached copy of a panel piece: <data>/renowhere/cache/panel_<i>.rgba (next to the saves folder)
-fn panel_cache(i: usize) -> Option<std::path::PathBuf> {
-    crate::settings::saves_dir().and_then(|d| d.parent().map(|p| p.join("cache").join(format!("panel_{i}.rgba"))))
-}
-/// a piece not seen in this run: from the cache, when its content still has the piece's hash
-#[cfg(test)]   // the pause panel no longer composes the game's pieces (2026-11-27); the cache test still reads it
-fn panel_from_cache(src: &mut [Option<Vec<u8>>; 2]) {
-    static TRIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if TRIED.swap(true, std::sync::atomic::Ordering::Relaxed) { return; }   // once per run, not per menu frame
-    for i in 0..2 {
-        if src[i].is_some() { continue; }
-        if let Some(b) = panel_cache(i).and_then(|f| std::fs::read(f).ok()) {
-            if b.len() == 128 * 128 * 4 && fnv(&b) == PANEL_HASH[i] { src[i] = Some(b); eprintln!("[menudraw] title panel piece {i} from the cache"); }
+            // no copy on disk any more (2026-12-03): nothing reads it at run time since the pause panel stopped composing
+            // the game's pieces (2026-11-27), and a process without RENOWHERE_SAVES (the launcher's texdump) wrote it into
+            // the default data folder, whatever data folder the install uses
         }
     }
 }
@@ -66,8 +69,8 @@ fn panel_from_cache(src: &mut [Option<Vec<u8>>; 2]) {
 /// has no depth buffer). The playable build moves them closer (z x 0.85, BBLIT-Remaster's title_logo: in front of the
 /// machine, still behind Bugs's ears). True for such an upload (by content hash).
 pub fn is_plaque(w: u32, h: u32, rgba: &[u8]) -> bool {
-    const LOGO_HASH: [u64; 2] = [0x577e2ba72124cdfd, 0xede588ae6a0bb30d];
-    match (w, h) { (512, 128) => LOGO_HASH.contains(&fnv(rgba)), (128, 128) => PANEL_HASH.contains(&fnv(rgba)), _ => false }
+    const LOGO_HASH: [u64; 3] = [0x577e2ba72124cdfd, 0xede588ae6a0bb30d, /* PS1 colours (the right half is ungraded alike) */ 0x121e2f5b1e935098];
+    match (w, h) { (512, 128) => LOGO_HASH.contains(&fnv(rgba)), (128, 128) => panel_index(fnv(rgba)).is_some(), _ => false }
 }
 pub const PLAQUE_DEPTH: f32 = 0.85;
 // The title's copyright notice is a 512x64 texture (white on black); the playable build replaces it at upload with the
@@ -78,24 +81,25 @@ pub const PLAQUE_DEPTH: f32 = 0.85;
 // smooth edges at any window size (user 2026-11-25: "scale the icons with near neighbour to about 16x").
 // Also the eight in-text icon sprites (32x16 / 64x32: small buttons, golden carrot, clock; user: "the clock and golden
 // carrots are not in there").
-const ICON_HASH: [u64; 14] = [0xcc81d2a399d47c4a, 0xd00979a94e95b96f, 0xa3eaba889afb9200, 0x253064b831491703, 0xe46fe2f183f00a6d, 0xe9689f2fe1a0dc57,
-    0xd007506aab7e108c, 0xa36c6cf281cceefe, 0xa64ab9bfa2aaec10, 0x3e0bf43ab6fae1a, 0xb1ff620d63667333, 0xc8d16412882cb62d, 0x92aebd122c56d287, 0x5dd4d381c930e56c];
-const COPYRIGHT_HASH: u64 = 0x8cfa2ac93dcb32c1;
+const ICON_HASH: [u64; 28] = [0xcc81d2a399d47c4a, 0xd00979a94e95b96f, 0xa3eaba889afb9200, 0x253064b831491703, 0xe46fe2f183f00a6d, 0xe9689f2fe1a0dc57,
+    0xd007506aab7e108c, 0xa36c6cf281cceefe, 0xa64ab9bfa2aaec10, 0x3e0bf43ab6fae1a, 0xb1ff620d63667333, 0xc8d16412882cb62d, 0x92aebd122c56d287, 0x5dd4d381c930e56c,
+    // PS1 colours (ungraded), the same 14 in order
+    0xacd7c000e17d4cfd, 0xac29dbb0626ce58d, 0x68bbea53f3ae3785, 0x3b7bec27f0aa3add, 0xcb861175fa8a5d75, 0x9deacb3df03025c5,
+    0x12c1c970700e51e5, 0xead59010af385da5, 0x16e5d96478a00760, 0x05f2703285accf55, 0xd988661e1084b1bd, 0x52510bcdea03bb4d, 0x809f049dbfe38dad, 0xfe7eb198784486ed];
+const COPYRIGHT_HASH: [u64; 2] = [0x8cfa2ac93dcb32c1, /* PS1 colours */ 0x72081d392cb99965];
 const NOTO: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
-/// set by the playable build (rplay): texture replacements on; harnesses and gates keep the original textures
-pub static ENHANCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// In-text button icons per controller (PLAN 7b, 2026-11-26): the only button icon game text uses is Cross (icon character
 /// 0xAC, "Press <X> to enter", "Press the <X> button to select"; the PS1 data has no ">D" markup in its strings either), the
 /// in-text sprite (32x16; the 32x32 Cross is the DualShock model's button and stays). With Xbox / Nintendo / keyboard glyphs active they become our confirm
 /// glyph of that style (Kenney, CC0): square glyph centred in the sprite's 2:1 box, rows flipped to the upload's order.
 /// The style is taken when the texture is uploaded (a level load). PlayStation: the original Cross.
 fn confirm_glyph(w: u32, h: u32, rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    const CROSS_SMALL: u64 = 0xd007506aab7e108c;
-    if !ENHANCE.load(std::sync::atomic::Ordering::Relaxed) || (w, h) != (32, 16) { return None; }
+    const CROSS_SMALL: [u64; 2] = [0xd007506aab7e108c, /* PS1 colours */ 0x12c1c970700e51e5];
+    if !sim::features::on(sim::features::Feature::ButtonIcons) || (w, h) != (32, 16) { return None; }
     let k = fnv(rgba);
     // only the in-text sprite: the 32x32 Cross is also the DualShock model's button on the configuration screen
     // (user 2026-11-26 screenshot: an A on the PlayStation pad), so it stays
-    if k != CROSS_SMALL { return None; }
+    if !CROSS_SMALL.contains(&k) { return None; }
     let auto_unused = GLYPH_STYLE.load(std::sync::atomic::Ordering::Relaxed) == 0 && crate::sdlwin::last_device() == 0;
     let fam = crate::sdlwin::PAD_FAMILY.load(std::sync::atomic::Ordering::Relaxed);
     let style = if auto_unused && crate::sdlwin::pad_present() { if fam == 0 { 1 } else { fam } } else { glyph_style() };
@@ -116,8 +120,33 @@ fn confirm_glyph(w: u32, h: u32, rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 /// renderhost stall_check reports and resets them)
 pub static TP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static TP_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// the texture pack's folder: TEXPACK, else <data>/texpack next to the saves folder
+fn texpack_dir() -> Option<std::path::PathBuf> {
+    sim::env_var!("TEXPACK").map(std::path::PathBuf::from).ok().or_else(|| crate::settings::saves_dir().and_then(|s| s.parent().map(|p| p.join("texpack"))))
+}
+/// the pack's colour tag (DM + advisor 2026-12-02): "ps1" (made from uploads without the PC colour grade, as "PS1
+/// colours" uploads them) or "pc" (graded); <texpack>/colour.txt, missing = "pc" (every pack made before the tag).
+/// None: no pack. The pack is keyed by the hash of the upload, so only a pack of the game's colours can match.
+pub fn texpack_colour() -> Option<&'static str> {
+    static C: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        let d = texpack_dir()?;
+        let any = std::fs::read_dir(&d).ok()?.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".rgba"));
+        if !any { return None; }
+        Some(if std::fs::read_to_string(d.join("colour.txt")).map(|t| t.trim() == "ps1").unwrap_or(false) { "ps1" } else { "pc" })
+    })
+}
+/// the colours the game uploads now
+pub fn game_colour(ps1_tex_colours: bool) -> &'static str { if ps1_tex_colours { "ps1" } else { "pc" } }
 fn texpack(rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    if !ENHANCE.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+    if !sim::features::on(sim::features::Feature::TexturePack) { return None; }
+    // a pack of the other colours never matches: not looked up at all (the menu shows why, portmenu::inert)
+    let want = game_colour(sim::features::on(sim::features::Feature::Ps1TexColours));
+    if texpack_colour() != Some(want) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        if let Some(c) = texpack_colour() { SAID.call_once(|| eprintln!("[texpack] the pack is for the {c} colours, the game uses the {want} colours: not used")); }
+        return None;
+    }
     let t0 = std::time::Instant::now();
     let r = texpack_inner(rgba);
     TP_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); TP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -126,7 +155,7 @@ fn texpack(rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 fn texpack_inner(rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     static DIR: std::sync::OnceLock<std::collections::HashMap<u64, (u32, u32, std::path::PathBuf)>> = std::sync::OnceLock::new();
     let list = DIR.get_or_init(|| {
-        let d = sim::env_var!("TEXPACK").map(std::path::PathBuf::from).ok().or_else(|| crate::settings::saves_dir().and_then(|s| s.parent().map(|p| p.join("texpack"))));
+        let d = texpack_dir();
         let mut v = std::collections::HashMap::new();
         if let Some(rd) = d.and_then(|d| std::fs::read_dir(d).ok()) { for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
@@ -135,17 +164,26 @@ fn texpack_inner(rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             let Some((ws, hs)) = wh.split_once('x') else { continue };
             if let (Ok(hh), Ok(ww), Ok(hh2)) = (u64::from_str_radix(hx, 16), ws.parse::<u32>(), hs.parse::<u32>()) { v.insert(hh, (ww, hh2, e.path())); }
         } }
-        if !v.is_empty() { eprintln!("[texpack] {} replacement(s)", v.len()); }
+        if !v.is_empty() { eprintln!("[texpack] {} replacement(s), {} colours", v.len(), texpack_colour().unwrap_or("?")); }
         v
     });
     if list.is_empty() { return None; }
     let k = fnv(rgba);
+    // TEXPACKLOG (diagnostic, 2026-12-02): every 50 lookups the pack's hits and misses so far (does the pack match the
+    // uploads of this preset's colour handling?)
+    if sim::env_var!("TEXPACKLOG").is_ok() {
+        static HM: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+        let hit = list.contains_key(&k) as usize;
+        let n = HM[1 - hit].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let (h, m) = (HM[0].load(std::sync::atomic::Ordering::Relaxed), HM[1].load(std::sync::atomic::Ordering::Relaxed));
+        if (h + m) % 50 == 0 || (hit == 0 && n <= 3) { eprintln!("[texpacklog] hits {h} misses {m}{}", if hit == 0 { format!(" (miss {k:016x})") } else { String::new() }); }
+    }
     let (w, h, p) = list.get(&k)?;
     let px = std::fs::read(p).ok().filter(|b| b.len() == (*w * *h * 4) as usize)?;
     // the title frame pieces at about their on-screen size (user 2026-11-26: "display them more high res"): the renderer
     // has no mipmaps, so a 2048 master minified to ~400 px flickers and looks soft; it is box-filtered (premultiplied)
     // down to the next power of two above the piece's size on screen (about 0.36 x the output height), at least 512
-    if PANEL_HASH.contains(&k) && *w == *h && w.is_power_of_two() {
+    if panel_index(k).is_some() && *w == *h && w.is_power_of_two() {
         let out_h = crate::sdlwin::with(|win| win.size().1).unwrap_or(1080) as f32;
         let target = ((out_h * 0.36) as u32).next_power_of_two().clamp(512, *w);
         if target < *w { let (nw, npx) = box_down(&px, *w as usize, (*w / target) as usize); eprintln!("[texpack] frame piece {k:016x}: {w} -> {nw} for output height {out_h}"); return Some((nw as u32, nw as u32, npx)); }
@@ -168,12 +206,15 @@ fn box_down(px: &[u8], n: usize, f: usize) -> (usize, Vec<u8>) {
 /// a texture upload of the game: a replacement (w, h, RGBA in the upload's row order) or None
 pub fn replace_texture(w: u32, h: u32, rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     // the title's panel pieces as the Cleland frame (user 2026-11-27, advisor: playable build only; before the texture pack)
-    if ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && (w, h) == (128, 128) {
-        if let Some(i) = PANEL_HASH.iter().position(|&p| p == fnv(rgba)) { return Some((512, 512, cleland_piece(i).to_vec())); }
+    if sim::env_var!("TITLELOG").is_ok() && (w, h) == (128, 128) && panel_index(fnv(rgba)).is_some() {
+        eprintln!("[titlelog] panel piece uploaded, title_new_menus {} (feature {}): {}", title_new_menus(), new_menus(), if title_new_menus() { "swapped" } else { "kept" });
+    }
+    if title_new_menus() && (w, h) == (128, 128) {
+        if let Some(i) = panel_index(fnv(rgba)) { return Some((512, 512, cleland_piece(i).to_vec())); }
     }
     if let Some(t) = texpack(rgba) { return Some(t); }
     if let Some(t) = confirm_glyph(w, h, rgba) { return Some(t); }
-    if ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && w <= 128 && h <= 128 && ICON_HASH.contains(&fnv(rgba)) {
+    if sim::features::on(sim::features::Feature::ReplacedTextures) && w <= 128 && h <= 128 && ICON_HASH.contains(&fnv(rgba)) {
         const K: u32 = 16;
         let (ow, oh) = (w * K, h * K);
         let mut out = vec![0u8; (ow * oh * 4) as usize];
@@ -183,7 +224,7 @@ pub fn replace_texture(w: u32, h: u32, rgba: &[u8]) -> Option<(u32, u32, Vec<u8>
         } }
         return Some((ow, oh, out));
     }
-    if !ENHANCE.load(std::sync::atomic::Ordering::Relaxed) || (w, h) != (512, 64) || fnv(rgba) != COPYRIGHT_HASH { return None; }
+    if !sim::features::on(sim::features::Feature::ReplacedTextures) || (w, h) != (512, 64) || !COPYRIGHT_HASH.contains(&fnv(rgba)) { return None; }
     let font = fontdue::Font::from_bytes(NOTO, fontdue::FontSettings::default()).ok()?;
     const K: usize = 4;
     let (ow, oh) = (512 * K, 64 * K);
@@ -254,7 +295,13 @@ thread_local! {
     static FONTOBJ: fontdue::Font = fontdue::Font::from_bytes(FONT, fontdue::FontSettings::default()).expect("menu font");
 }
 
-/// the glyph atlas at `px` (ASCII 32..126, white with coverage alpha); up to four sizes are kept, the oldest freed
+/// the characters the menu atlas holds: ASCII 32..126 and Latin-1's letters and signs (the menu's six languages, user
+/// 2026-12-01: translations; before, an accented letter had no glyph and was left out)
+pub fn atlas_chars() -> impl Iterator<Item = char> {
+    (' '..='~').chain('\u{a1}'..='\u{ff}').chain(['Œ', 'œ'])
+}
+
+/// the glyph atlas at `px` (atlas_chars, white with coverage alpha); up to four sizes are kept, the oldest freed
 fn with_atlas<R>(r: &mut GlRenderer, px: f32, f: impl FnOnce(&Atlas) -> R) -> Option<R> {
     ATLAS.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -262,7 +309,7 @@ fn with_atlas<R>(r: &mut GlRenderer, px: f32, f: impl FnOnce(&Atlas) -> R) -> Op
         if slot.is_none() && cache.len() >= 4 { let old = cache.remove(0); r.overlay_texture_free(old.tex); }
         if slot.is_none() {
             let (glyphs_px, cap) = FONTOBJ.with(|font| {
-                let g: Vec<(char, fontdue::Metrics, Vec<u8>)> = (' '..='~').map(|c| { let (m, b) = font.rasterize(c, px); (c, m, b) }).collect();
+                let g: Vec<(char, fontdue::Metrics, Vec<u8>)> = atlas_chars().map(|c| { let (m, b) = font.rasterize(c, px); (c, m, b) }).collect();
                 (g, font.metrics('H', px).height as f32)
             });
             const W: usize = 1024;
@@ -344,7 +391,7 @@ fn quad(v: &mut Vec<OverlayVertex>, x0: f32, y0: f32, x1: f32, y1: f32, uv: [f32
     let (a, b, c, d) = (p(x0, y0, uv[0], uv[1]), p(x1, y0, uv[2], uv[1]), p(x0, y1, uv[0], uv[3]), p(x1, y1, uv[2], uv[3]));
     v.extend_from_slice(&[a, b, c, b, d, c]);
 }
-// The frame of the pause menu and the title (user 2026-11-27: "Cleland" for both; advisor: playable build only, ENHANCE=0
+// The frame of the pause menu and the title (user 2026-11-27: "Cleland" for both; advisor: playable build only (Feature::RestyledMenus), off
 // keeps the game's own panel, no toggle): a public-domain ornament (assets/frame/README.txt), gold with dark lines, navy
 // interior at alpha 210. Structure from a local-model draft; rewritten by Claude in review (the draft's slice edges
 // ignored the scale for the fixed spans, mixed float and integer maths and left the title pieces unresampled).
@@ -540,6 +587,16 @@ fn sel_anim(slot: usize, target: [f32; 4]) -> ([f32; 4], [f32; 4], f32) {
     })
 }
 
+/// "New menus" for the title, taken when a level (the title among them) loads (renderhost::r_level_entry): the title's frame
+/// art (its textures, swapped at upload) and its layout (menuhost) follow one value per title visit, so a change in between
+/// never mixes the gold frame with the game's layout (playtest 2026-12-02); the pause menu follows the toggle at once
+static TITLE_NEW_MENUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn latch_title_new_menus() { TITLE_NEW_MENUS.store(new_menus(), std::sync::atomic::Ordering::Relaxed); }
+pub fn title_new_menus() -> bool { TITLE_NEW_MENUS.load(std::sync::atomic::Ordering::Relaxed) }
+
+/// "New menus" (Feature::RestyledMenus) read live, at every drawn frame of the pause menu
+pub fn new_menus() -> bool { sim::features::on(sim::features::Feature::RestyledMenus) }
+
 /// the pause menu (user 2026-11-27, layout "side sections + description"): sections stacked left, a gold divider, the
 /// rows right, one line about the selected row, the button hints. Units: s pixels per unit, origin at the screen centre;
 /// the panel is 286.8 x 115.2 units (1.195 x 0.48 of the height, as wide as the title's frame).
@@ -552,14 +609,17 @@ fn draw_view(r: &mut GlRenderer, view: &crate::portmenu::View) {
     let (px, py) = (|x: f32| cx + x * s, |y: f32| cy + y * s);
     let lgold = colour(7); let grey = colour(0);
     let alpha = |c: [f32; 4], a: f32| [c[0], c[1], c[2], a];
-    // frame: the navy fill, then the art (border bands 0.06 of the height, the approved mock)
-    draw_frame(r, px(-143.4), py(-57.6), px(143.4), py(57.6), 14.4 * s / 134.0, true);
     // untextured shapes in units
     let mut v: Vec<OverlayVertex> = Vec::new();
     let rect = |v: &mut Vec<OverlayVertex>, x0: f32, y0: f32, x1: f32, y1: f32, c: [f32; 4]| quad(v, px(x0), py(y0), px(x1), py(y1), [0.0; 4], c);
+    // frame: the navy fill and the gold Cleland art (border bands 0.06 of the height, the approved mock); always since
+    // the menus toggle went (user 2026-12-03)
+    draw_frame(r, px(-143.4), py(-57.6), px(143.4), py(57.6), 14.4 * s / 134.0, true);
     let tri = |v: &mut Vec<OverlayVertex>, p: [(f32, f32); 3], c: [f32; 4]| for (x, y) in p { v.push(OverlayVertex { pos: [px(x), py(y)], color: c, uv: [0.0, 0.0] }); };
     // text lines per cap size, positions in deci-units (the markup's >CX / >CY are integers)
     let (mut big, mut mid, mut small, mut row_l) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // the section tabs: their own list, drawn at the size that fits the frame (seven sections, 2026-11-30)
+    let (mut tabl, mut tab_cap) = (Vec::new(), 4.92f32);
     let d = |u: f32| (u * 10.0).round() as i32;
     let mut sections = true;
     match view {
@@ -576,28 +636,47 @@ fn draw_view(r: &mut GlRenderer, view: &crate::portmenu::View) {
                 rect(v, p[0], p[1], p[2], p[3], [1.0, 0.93, 0.75, a * 0.55]);
                 rect(v, b[0], b[1], b[2], b[3], sel_box);
             };
-            let tw: Vec<f32> = TABS.iter().map(|t| text_w(t, tcap)).collect();
-            let gap = 14.7;
-            let mut x = -(tw.iter().sum::<f32>() + gap * (TABS.len() - 1) as f32) / 2.0;
+            // six sections (presets work, 2026-11-30): the tab row shrinks to the frame's inner width (about 236 units)
+            let tabs_shown = match view { View::Settings { tabs, .. } => &TABS[..(*tabs).min(TABS.len())], _ => &TABS[..] };
+            let (tcap, gap) = {
+                let w0: f32 = tabs_shown.iter().map(|t| text_w(crate::i18n::tr(t), tcap)).sum::<f32>() + 14.7 * (tabs_shown.len() - 1) as f32;
+                let k = (236.0 / w0).min(1.0);
+                (tcap * k, 14.7 * k)
+            };
+            tab_cap = tcap;
+            let tw: Vec<f32> = tabs_shown.iter().map(|t| text_w(crate::i18n::tr(t), tcap)).collect();
+            let mut x = -(tw.iter().sum::<f32>() + gap * (tabs_shown.len() - 1) as f32) / 2.0;
             let ttop = -35.7 - tcap / 2.0;
-            for (i, name) in TABS.iter().enumerate() {
+            for (i, name) in tabs_shown.iter().enumerate() {
                 if i == *tab { sel(&mut v, 0, x - 3.6, ttop - 3.3, x + tw[i] + 3.6, ttop + tcap + 3.3); }
-                mid.push(format!(">CX{} >CY{} >CP{} {name} >W1 ", d(x), d(ttop), if i == *tab { 7 } else { 0 }));
+                tabl.push(format!(">CX{} >CY{} >CP{} {} >W1 ", d(x), d(ttop), if i == *tab { 7 } else { 0 }, crate::i18n::tr(name)));
                 x += tw[i] + gap;
             }
             rect(&mut v, -96.0, -27.3, 96.0, -26.94, alpha(GOLD, 160.0 / 255.0));
-            let code = |r: &crate::portmenu::RowView| if r.selected { 7 } else { 0 };
+            // a grey row (portmenu::PortMenu::inert): colour 8, also when selected
+            let code = |r: &crate::portmenu::RowView| if r.disabled { 8 } else if r.selected { 7 } else { 0 };
             let arrows = |v: &mut Vec<OverlayVertex>, x0: f32, x1: f32, c: f32| {
                 tri(v, [(x0, c), (x0 + 2.9, c - 2.2), (x0 + 2.9, c + 2.2)], lgold);
                 tri(v, [(x1, c), (x1 - 2.9, c - 2.2), (x1 - 2.9, c + 2.2)], lgold);
             };
             if *tab == 0 {
-                // the volumes (rows with a gauge), then the actions in one centred row
+                // the volumes (rows with a gauge), English speech when shown (a value row), then the actions in one
+                // centred row; with the value row the three rows close up (pitch 10, else 13.2 as before)
                 let mut acts = Vec::new();
-                let mut yc = -12.3f32;
+                let with_value = rows.iter().any(|r| matches!(r.value, Some(Value::Text(_))));
+                let (mut yc, pitch) = if with_value { (-14.5f32, 10.0f32) } else { (-12.3f32, 13.2f32) };
                 for row in rows.iter() {
-                    let Some(Value::Gauge(n)) = row.value else { acts.push(row); continue };
                     let (lx, gx) = (-91.4f32, 10.0f32);
+                    if let Some(Value::Text(t)) = &row.value {
+                        let val = t.clone();
+                        let (rx, vw) = (gx + 47.0, text_w(&val, rcap));
+                        if row.selected { sel(&mut v, 1, lx - 4.0, yc - 4.8, rx + 7.2, yc + 4.8); arrows(&mut v, rx - vw - 6.2, rx + 5.8, yc); }
+                        row_l.push(format!(">CX{} >CY{} >CP{} {} >W1 ", d(lx), d(yc - rcap / 2.0), code(row), row.label));
+                        row_l.push(format!(">CX{} >CY{} >CP{} {val} >W1 ", d(rx - vw), d(yc - rcap / 2.0), code(row)));
+                        yc += pitch;
+                        continue;
+                    }
+                    let Some(Value::Gauge(n)) = row.value else { acts.push(row); continue };
                     if row.selected { sel(&mut v, 1, lx - 4.0, yc - 4.8, gx + 48.0, yc + 4.8); arrows(&mut v, gx - 5.0, gx + 47.0, yc); }
                     row_l.push(format!(">CX{} >CY{} >CP{} {} >W1 ", d(lx), d(yc - rcap / 2.0), code(row), row.label));
                     for i in 0..10u8 {
@@ -605,7 +684,7 @@ fn draw_view(r: &mut GlRenderer, view: &crate::portmenu::View) {
                         let c = if i < n { if row.selected { lgold } else { grey } } else { [60.0 / 255.0, 60.0 / 255.0, 70.0 / 255.0, 1.0] };
                         rect(&mut v, bx, yc - 2.46, bx + 2.88, yc + 2.46, c);
                     }
-                    yc += 13.2;
+                    yc += pitch;
                 }
                 let aw: Vec<f32> = acts.iter().map(|r| text_w(r.label, acap)).collect();
                 let agap = 22.8;
@@ -630,25 +709,42 @@ fn draw_view(r: &mut GlRenderer, view: &crate::portmenu::View) {
                     let vw = text_w(&val, rcap);
                     if row.selected {
                         sel(&mut v, 1, lx - 4.0, yc - 4.8, rx + 7.2, yc + 4.8);
-                        if !val.is_empty() { arrows(&mut v, rx - vw - 6.2, rx + 5.8, yc); }
+                        if !val.is_empty() && !row.disabled { arrows(&mut v, rx - vw - 6.2, rx + 5.8, yc); }
                     }
                     row_l.push(format!(">CX{} >CY{} >CP{} {} >W1 ", d(lx), d(top), code(row), row.label));
                     if !val.is_empty() { row_l.push(format!(">CX{} >CY{} >CP{} {val} >W1 ", d(rx - vw), d(top), code(row))); }
                 }
             }
             rect(&mut v, -96.0, 27.12, 96.0, 27.48, alpha(GOLD, 160.0 / 255.0));
-            small.push(format!(">CC0 >CY{} >CP0 {desc}{} >W1 ", d(30.7), if *restart { " >CP2 restart" } else { "" }));
+            // the help line; one that does not fit the panel (translations, and the longest English ones) goes on two
+            // lines split at the word nearest the middle, each squeezed to the panel if still wider (>CW)
+            let tag = if *restart { format!(" >CP2 {}", crate::i18n::tr("restart")) } else { String::new() };
+            let tag_w = if *restart { text_w(&format!(" {}", crate::i18n::tr("restart")), 3.84) } else { 0.0 };
+            const HELP_W: f32 = 240.0;
+            if text_w(desc, 3.84) + tag_w <= HELP_W {
+                small.push(format!(">CC0 >CY{} >CW{} >CP0 {desc}{tag} >W1 ", d(30.7), d(HELP_W)));
+            } else {
+                let words: Vec<&str> = desc.split(' ').collect();
+                let half = (text_w(desc, 3.84) + tag_w) / 2.0;
+                let k = (1..words.len()).min_by(|&a, &b| {
+                    let wa = (text_w(&words[..a].join(" "), 3.84) - half).abs();
+                    let wb = (text_w(&words[..b].join(" "), 3.84) - half).abs();
+                    wa.partial_cmp(&wb).unwrap()
+                }).unwrap_or(1);
+                small.push(format!(">CC0 >CY{} >CW{} >CP0 {} >W1 ", d(28.4), d(HELP_W), words[..k].join(" ")));
+                small.push(format!(">CC0 >CY{} >CW{} >CP0 {}{tag} >W1 ", d(33.6), d(HELP_W), words[k..].join(" ")));
+            }
         }
         View::Quit { yes } => {
             sections = false;
-            big.push(format!(">CC0 >CY{} >CP0 Do you really want to quit? >W1 ", d(-20.0)));
-            big.push(format!(">CC{} >CY{} >CP{} Yes >W1 ", d(-20.0), d(-4.0), if *yes { 7 } else { 0 }));
-            big.push(format!(">CC{} >CY{} >CP{} No >W1 ", d(20.0), d(-4.0), if *yes { 0 } else { 7 }));
+            big.push(format!(">CC0 >CY{} >CP0 {} >W1 ", d(-20.0), crate::i18n::tr("Do you really want to quit?")));
+            big.push(format!(">CC{} >CY{} >CP{} {} >W1 ", d(-20.0), d(-4.0), if *yes { 7 } else { 0 }, crate::i18n::tr("Yes")));
+            big.push(format!(">CC{} >CY{} >CP{} {} >W1 ", d(20.0), d(-4.0), if *yes { 0 } else { 7 }, crate::i18n::tr("No")));
         }
     }
     r.overlay(None, &v);
     draw_hints(r, s, cx, cy, sections, &mut small);
-    for (lines, cap) in [(big, 5.3f32), (mid, 4.92), (row_l, 4.3), (small, 3.84)] {
+    for (lines, cap) in [(big, 5.3f32), (mid, 4.92), (tabl, tab_cap), (row_l, 4.3), (small, 3.84)] {
         draw_text(r, &lines, s / 10.0, s / 10.0, cx, cy, (cap * 10.0, 0.0));
     }
 }
@@ -660,22 +756,28 @@ fn draw_hints(r: &mut GlRenderer, s: f32, cx: f32, cy: f32, sections: bool, smal
     let d = |u: f32| (u * 10.0).round() as i32;
     let pre = match glyph_style() { 1 => "ps", 2 => "xbox", 3 => "switch", _ => "key" };
     let find = |n: String| GLYPHS.iter().find(|(g, _)| *g == n).map(|g| g.0);
+    let hx = if sections { None } else { *TITLE_HINT_X.lock().unwrap() };
+    // the row's centre line; with the game's taller letters it moves up off the frame's bottom band (TITLE_HINT_DY)
+    let hy = 43.2 - if hx.is_some() { TITLE_HINT_DY } else { 0.0 };
     let mut groups: Vec<(f32, Vec<&'static str>, &str)> = vec![
-        (-57.7, find(format!("{pre}_confirm")).into_iter().collect(), "Select"),
-        (-12.3, find(format!("{pre}_back")).into_iter().collect(), "Back"),
+        (hx.map_or(-57.7, |h| h[0]), find(format!("{pre}_confirm")).into_iter().collect(), crate::i18n::tr("Select")),
+        (hx.map_or(-12.3, |h| h[1]), find(format!("{pre}_back")).into_iter().collect(), crate::i18n::tr("Back")),
     ];
-    if sections { groups.push((27.1, [find(format!("{pre}_prev")), find(format!("{pre}_next"))].into_iter().flatten().collect(), "Section")); }
+    if sections { groups.push((27.1, [find(format!("{pre}_prev")), find(format!("{pre}_next"))].into_iter().flatten().collect(), crate::i18n::tr("Section"))); }
+    // each group at its place, or after the previous group's label when that one is longer (translations)
+    let mut end = f32::MIN;
     for (x, glyphs, label) in groups {
-        let mut gx = x;
+        let mut gx = x.max(end + 6.0);
         for name in glyphs {
             if let Some(id) = glyph_tex(r, name) {
                 let mut g = Vec::new();
-                quad(&mut g, px(gx), py(43.2 - 3.6), px(gx + 7.2), py(43.2 + 3.6), [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
+                quad(&mut g, px(gx), py(hy - 3.6), px(gx + 7.2), py(hy + 3.6), [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
                 r.overlay(Some(id), &g);
             }
             gx += 8.16;
         }
-        small.push(format!(">CX{} >CY{} >CP8 {label} >W1 ", d(gx - 0.96 + 1.44), d(43.2 - 1.92)));
+        small.push(format!(">CX{} >CY{} >CP8 {label} >W1 ", d(gx - 0.96 + 1.44), d(hy - 1.92)));
+        end = gx - 0.96 + 1.44 + text_w(label, 3.84);
     }
 }
 
@@ -714,7 +816,7 @@ pub fn draw(r: &mut GlRenderer) {
             r.overlay(None, &v);
             let mut small = vec![format!(">CC0 >CY307 >CP0 {desc} >W1 ")];
             draw_hints(r, s, cx, cy, false, &mut small);
-            draw_text(r, &small, s / 10.0, s / 10.0, cx, cy, (38.4, 0.0));
+            if !TITLE_GAME_LETTERS.load(std::sync::atomic::Ordering::Relaxed) { draw_text(r, &small, s / 10.0, s / 10.0, cx, cy, (38.4, 0.0)); }
         }
         draw_text(r, &t, sx, sy, tcx, tcy, GAME_TEXT);
     }
@@ -771,17 +873,123 @@ fn draw_text(r: &mut GlRenderer, lines: &[String], sx: f32, s: f32, cx: f32, cy:
 
 #[cfg(test)]
 mod tests {
+    /// playtest 2026-12-02: the title follows "New menus" as taken at the title's load, a later change waits for the next one
     #[test]
-    fn panel_from_the_cache_when_present() {
-        // local check (needs the user's cache from one title start; skipped without it): both pieces load and compose
-        let Some(f) = panel_cache(0) else { return };
-        if !f.exists() { eprintln!("no panel cache, skipped"); return; }
-        let mut src = [None, None];
-        panel_from_cache(&mut src);
-        assert!(src[0].is_some() && src[1].is_some());
+    fn title_new_menus_latched_per_visit() {
+        use sim::features::{set, Feature};
+        set(Feature::RestyledMenus, true);
+        super::latch_title_new_menus();
+        assert!(super::title_new_menus());
+        set(Feature::RestyledMenus, false);
+        assert!(super::title_new_menus(), "unchanged until the next load");
+        assert!(!super::new_menus(), "the pause menu follows at once");
+        super::latch_title_new_menus();
+        assert!(!super::title_new_menus());
+        set(Feature::RestyledMenus, true);
+        super::latch_title_new_menus();
     }
 
+
     use super::*;
+
+    /// width report (cargo test -- --ignored --nocapture width_report): the widest help line and label per language
+    #[test]
+    #[ignore]
+    fn width_report() {
+        let descs: Vec<&str> = crate::i18n::TABLE.iter().map(|(k, _)| *k).filter(|k| k.len() > 30).collect();
+        for lang in 0..6u8 {
+            let w = |s: &'static str| crate::i18n::tr_in(lang, s);
+            let mut d: Vec<(f32, &str)> = descs.iter().map(|k| (text_w(w(k), 3.84) + text_w(w("restart"), 3.84), w(k))).collect();
+            d.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            let mut l: Vec<(f32, &str)> = crate::i18n::TABLE.iter().filter(|(k, _)| k.len() <= 30).map(|(k, _)| (text_w(w(k), 4.3), w(k))).collect();
+            l.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+            println!("lang {lang}: desc+restart {:.1} {:?} | {:.1} {:?} || label {:.1} {:?} | {:.1} {:?}", d[0].0, d[0].1, d[1].0, d[1].1, l[0].0, l[0].1, l[1].0, l[1].1);
+        }
+        let en = |s: &'static str| text_w(s, 3.84);
+        println!("en reference: {:.1}", en("MSAA edges, + alpha coverage for cut-outs, SSAA all, SMAA cheap, FSR 1 renders smaller and upscales"));
+    }
+
+    /// every settings row in every language with every value it can take fits its column (label, gap, the value with
+    /// its arrows; the layout of draw's two-column rows)
+    #[test]
+    fn title_panel_descriptions_fit() {
+        // centred under the separator (-96..96 at the panel's scale), cap 3.84; 180 leaves the edge room
+        let mut bad = Vec::new();
+        for d in ["Play from this save file", "Video, sound and controls", "Back to the save files", "Load the chosen save file",
+                  "Start a new game", "Quit to the desktop", "Choose a save file"] {
+            for lang in 0..6u8 {
+                let t = crate::i18n::tr_in(lang, d);
+                if lang != 0 && t == d { bad.push(format!("lang {lang}: {d:?} not translated")); }
+                let w = text_w(t, 3.84);
+                if w > 180.0 { bad.push(format!("lang {lang}: {t:?} = {w:.1}")); }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn rows_fit_in_every_language() {
+        use crate::portmenu::{Nav, PortMenu, View, Value};
+        let mut bad = Vec::new();
+        for tab in 1..crate::portmenu::TABS.len() {
+            let n = crate::portmenu::section(tab).len();
+            // the column (rx - lx) plus 1.8: the estimate of gap and arrows is a little wide (English "Right stick camera" + "Analog" = 115.1 fits on screen)
+            let width = if n <= 3 { 161.8 } else { 116.0 };
+            for row in 0..n {
+                let mut m = PortMenu::default();
+                // every tab, the technical ones included ("Show advanced" on)
+                m.open_pause(crate::settings::PortSettings { show_advanced: true, ..Default::default() }, true);
+                if tab >= m.tab_count() { continue; }
+                for _ in 0..tab { m.nav(Nav::NextTab); }
+                for _ in 0..row { m.nav(Nav::Down); }
+                let mut seen: Vec<(&'static str, String)> = Vec::new();
+                for _ in 0..10 {
+                    if let Some(View::Settings { rows, .. }) = m.view(80, 100) {
+                        let r = &rows[row];
+                        let v = match &r.value { Some(Value::Text(t)) => t.clone(), _ => String::new() };
+                        if !seen.iter().any(|(_, x)| *x == v) { seen.push((r.label, v)); }
+                    }
+                    m.nav(Nav::Right);
+                    if !m.open { break; }
+                }
+                for lang in 0..6u8 {
+                    for (label, v) in &seen {
+                        let (l, val) = (crate::i18n::tr_in(lang, label), crate::i18n::tr_value_in(lang, v));
+                        let w = text_w(l, 4.3) + 4.0 + if val.is_empty() { 0.0 } else { text_w(&val, 4.3) + 6.2 };
+                        if w > width { bad.push(format!("lang {lang} tab {tab}: {l:?} + {val:?} = {w:.1} > {width}")); }
+                    }
+                }
+            }
+        }
+        // the Game tab: the volume labels before their gauges (lx -91.4 .. gauge at 10 - 5), the actions in one row
+        for lang in 0..6u8 {
+            for k in ["Music Volume", "Sound FX"] {
+                let w = text_w(crate::i18n::tr_in(lang, k), 4.3);
+                if w > 91.4 + 5.0 - 3.0 { bad.push(format!("lang {lang} tab 0: {:?} = {w:.1}", crate::i18n::tr_in(lang, k))); }
+            }
+            // English speech (another game language only): label at lx -91.4, value right-aligned at 57 with its arrows
+            if lang != 0 {
+                for v in ["On", "Off"] {
+                    let w = text_w(crate::i18n::tr_in(lang, "English speech"), 4.3) + 4.0 + text_w(&crate::i18n::tr_value_in(lang, v), 4.3) + 6.2;
+                    if w > 57.0 + 91.4 { bad.push(format!("lang {lang} tab 0: English speech + {v} = {w:.1}")); }
+                }
+            }
+            let acts = text_w(crate::i18n::tr_in(lang, "Continue"), 5.3) + 22.8 + text_w(crate::i18n::tr_in(lang, "Quit Game"), 5.3);
+            if acts > 180.0 { bad.push(format!("lang {lang} tab 0: actions {acts:.1}")); }
+        }
+        assert!(bad.is_empty(), "rows too wide:\n{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn every_translated_letter_in_the_atlas() {
+        let have: std::collections::HashSet<char> = atlas_chars().collect();
+        for (k, t) in crate::i18n::TABLE {
+            for s in std::iter::once(k).chain(t.iter()) {
+                for c in s.chars() { assert!(have.contains(&c), "{c:?} of {s:?} not in the menu atlas"); }
+            }
+        }
+        FONTOBJ.with(|f| for c in atlas_chars().filter(|c| c.is_alphabetic()) { assert!(f.lookup_glyph_index(c) != 0, "menu font lacks {c:?}"); });
+    }
     #[test]
     fn cleland_asset_size() { assert_eq!(CLELAND.len(), CL_W * CL_H * 4); }
     #[test]

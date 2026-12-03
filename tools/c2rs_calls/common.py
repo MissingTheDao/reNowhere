@@ -8,6 +8,8 @@
  'HOST_TICKS': ('out.ticks(mem)', [], 'uint'),
  'HOST_QUADCULL': ('out.quad_cull(mem)', [], 'int'),   # make_0040fdc0.py: quad back-face cull tests both halves
  'HOST_CULL_GUARD': ('out.cull_guard(mem, {0}, {1})', ['int', 'uint'], 'uint'),   # make_0040fe90 / make_00411b10: widescreen portal / part limits
+ 'HOST_ARENA_RESET': ('out.arena_reset(mem)', [], None),   # make_004065e0.py / make_00405950.py: the draw-list arena reset (0x4efb8c = 0x4e5e44)
+ 'HOST_PC_GRADE': ('out.pc_grade(mem)', [], 'int'),   # 0x420d10 / 0x421770: the OpenGL path's colour grading (0x420960) on; PS1 base / PS1 texture colours 0
  'HOST_SCREEN_X': ('out.screen_x(mem)', [], 'int'),   # make_00447d40.py: widescreen actor on-screen x limit
  'HOST_DRAW_DIST': ('out.draw_dist(mem, {0})', ['int'], 'int'),
  'HOST_QUAD_SPLIT': ('out.quad_split(mem)', [], 'uint'),   # render_gen.sh: 0x414b40's quad split flag mask (BBLIT R2')

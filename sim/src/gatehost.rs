@@ -75,6 +75,7 @@ pub fn next_point0(f: &mut std::io::BufReader<std::fs::File>) -> Option<Rec> {
         if pt != 0 { f.seek(SeekFrom::Current(total as i64)).ok()?; continue; }
         let mut regs = Vec::new();
         for (a, l) in heads { let mut v = vec![0u8; l]; f.read_exact(&mut v).ok()?; regs.push((a, v)); }
+        crate::edition::recording_to_us(&mut regs);   // another edition's recording: its code pointers -> the US ones
         return Some(Rec { step, regs });
     }
 }
@@ -82,8 +83,15 @@ pub fn next_point0(f: &mut std::io::BufReader<std::fs::File>) -> Option<Rec> {
 pub fn exe_data() -> Vec<(u32, Vec<u8>)> {
     // GAMEDIR (as the hosts' LoadIo; the release launcher sets it), else the dev layout
     let dir = std::env::var("GAMEDIR").unwrap_or_else(|_| "../run/game/bin".into());
-    let d = std::fs::read(std::path::Path::new(&dir).join("bugs.exe")).expect("bugs.exe");
-    vec![(0x45c000, d[0x5a800..0x5a800 + 0x12e7].to_vec()), (0x45e000, d[0x5bc00..0x5bc00 + 0x53a00].to_vec())]
+    // an error here ends the program with one clear line (review 2026-12-01: no panic for the player)
+    let fail = |e: String| -> ! { eprintln!("reNowhere: {e}"); std::process::exit(3) };
+    let d = std::fs::read(std::path::Path::new(&dir).join("bugs.exe")).unwrap_or_else(|e| fail(format!("cannot read {dir}/bugs.exe: {e}")));
+    let mut v = vec![(0x45c000, d[0x5a800..0x5a800 + 0x12e7].to_vec()), (0x45e000, d[0x5bc00..0x5bc00 + 0x53a00].to_vec())];
+    // another edition than US v1.6 (sim::edition): its code pointers -> the US addresses the port uses
+    if crate::edition::identify(&d) == Some(crate::edition::Edition::Eu10) {
+        if let Err(e) = crate::edition::to_us(&mut v, &d, &crate::edition::CodeMap::parse(crate::edition::EU10_MAP)) { fail(e); }
+    }
+    v
 }
 
 /// Bytes excluded from the comparison (STATE_CAPTURE.md / tools/detcheck.py), by address, for this record's layout.

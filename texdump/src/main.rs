@@ -23,7 +23,15 @@ const LEVELS: u32 = 62;
 /// the texture pack's key (render/src/menudraw.rs fnv, private there; same function)
 fn fnv(b: &[u8]) -> u64 { b.iter().fold(0xcbf29ce484222325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100000001b3)) }
 
+/// no save folder unless one is passed (RENOWHERE_SAVES): the game code this runs (settings, menus, the title panel)
+/// would otherwise resolve render::settings::saves_dir() to the default data folder, whatever data folder the install
+/// uses (2026-12-03: the panel copy landed in ~/.local/share/renowhere/cache from the launcher's texdump)
+fn no_default_saves() {
+    if std::env::var_os("RENOWHERE_SAVES").is_none() { std::env::set_var("SAVES", "0"); }
+}
+
 fn main() {
+    no_default_saves();   // first: inherited by the level processes too
     let a: Vec<String> = std::env::args().collect();
     let r = if a.get(1).map(|s| s.as_str()) == Some("--all") && a.len() >= 4 {
         let jobs = a.get(4).and_then(|j| j.parse().ok()).unwrap_or(4usize).max(1);
@@ -34,8 +42,14 @@ fn main() {
     if let Err(e) = r { eprintln!("[texdump] {e}"); std::process::exit(1); }
 }
 
+/// RENOWHERE_TEXCOLOUR=ps1: the uploads without the PC's colour grade, as the game makes them with "PS1 colours" on
+/// (Modern), so the texture pack made from this dump is keyed by the hashes that preset uploads; else (pc) graded, as
+/// before. Inherited by the level processes; `--all` writes it to <out>/colour.txt for the pack (DM + advisor 2026-12-02)
+fn colour() -> &'static str { if std::env::var("RENOWHERE_TEXCOLOUR").as_deref() == Ok("ps1") { "ps1" } else { "pc" } }
+
 fn all(game: &str, out: &str, jobs: usize) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{out}: {e}"))?;
+    std::fs::write(Path::new(out).join("colour.txt"), format!("{}\n", colour())).map_err(|e| format!("{out}: {e}"))?;
     let _ = std::fs::remove_file(Path::new(out).join("CANCEL"));
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     // level 0 = the title / front end first (its textures are shown first), then the levels in order
@@ -83,6 +97,8 @@ fn level(game: &str, out: &str, level: u32) -> Result<(), String> {
     // before any sim::env_var! call site caches it; exe_data reads GAMEDIR
     std::env::set_var("TEXDUMP", &tmp);
     std::env::set_var("GAMEDIR", game);
+    // the colour handling of the uploads (render delegate pc_grade reads the feature)
+    sim::features::set(sim::features::Feature::Ps1TexColours, colour() == "ps1");
     let mut mem = sim::mem::Mem::default();
     for (base, bytes) in exe_data() { mem.add(base, bytes); }
     let hs = Rc::new(RefCell::new(HostStep { step: 0, ticks: 0, music: None, load: None, voices: None }));
@@ -125,4 +141,16 @@ fn level(game: &str, out: &str, level: u32) -> Result<(), String> {
     let _ = std::fs::write(lv.join(format!("L{level:02}.txt")), names.join("\n") + "\n");
     eprintln!("L{level:02}: {n} uploads kept, {calls} main-loop calls in {:.1} s", t0.elapsed().as_secs_f32());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// without RENOWHERE_SAVES, nothing in the game code resolves a save folder (no write can reach the default folder)
+    #[test]
+    fn no_save_folder_without_an_explicit_one() {
+        std::env::remove_var("RENOWHERE_SAVES");
+        std::env::set_var("XDG_DATA_HOME", "/tmp/rn-would-be-default");
+        super::no_default_saves();
+        assert_eq!(render::settings::saves_dir(), None);
+    }
 }

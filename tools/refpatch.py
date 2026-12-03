@@ -145,7 +145,9 @@ def main():
             if sha(sb) == hdr['src']:
                 break
         else:
-            sys.exit(f'{" ".join(a.patch)}: no patch for this source ({a.source}, sha256 {sha(sb)})')
+            # exit 4: the source is not one the patches were made for (gen_game / build_game: the decompile differs)
+            print(f'{" ".join(a.patch)}: no patch for this source ({a.source}, sha256 {sha(sb)})', file=sys.stderr)
+            sys.exit(4)
         ob = '\n'.join(decode(st.split('\n'), recs)).encode('utf-8', errors='surrogateescape')
         if sha(ob) != hdr['out']:
             sys.exit(f'{path}: output hash mismatch')

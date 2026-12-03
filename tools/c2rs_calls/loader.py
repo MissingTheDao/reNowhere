@@ -57,6 +57,8 @@
     '00409860': ('out.video_modes(mem)', [], None),
     'GetSystemDefaultLangID': ('out.lang_id(mem)', [], 'uint'),
     'GetCommandLineA': ('out.command_line(mem)', [], 'uint'),
+    # Europe v1.0 (tools/edition.py): the default key map 0x409a90 asks OemKeyScan('a') / ('q') for an AZERTY layout
+    'OemKeyScan': ('out.oem_key_scan(mem, {0})', ['uint'], 'uint'),
     'thunk_00402610': ('out.input_init(mem)', [], None),
     '0041d5f0': ('out.sound_call(mem, 0x41d5f0u32, &[])', [], None),
     'HOST_QPF_AT': ('out.qpf_at(mem, {0})', ['uint'], None),
@@ -76,4 +78,17 @@
     '00450420': ('(out.fmt_sprintf(mem, {0}, {1}, {va}) as i32)', ['uint', 'uint', '...'], 'int'),
     'DirectSoundCreate': ('out.ds_create(mem, {0}, {1}, {2})', ['uint', 'uint', 'uint'], 'uint'),
     'STRCMP_SIGN': ('out.str_cmp(mem, {0}, {1})', ['uint', 'uint'], 'int'),
+    # "PS1 speech" (2026-11-30): the speech stream calls of 0x41e2b0 (struct 0x5532a0 only, via its reference patch) and its
+    # fallback timer's clip-size read go to the host first; a host that does not take them (the default, toggle off, an
+    # unverified clip) leaves them to the original functions / the table, unchanged
+    'HOST_SPEECH_STOP': ('{{ let s = {0}; if !out.speech_stop(mem, s) {{ crate::gen::f_00401490(mem, sim, out, s as i32) }} }}', ['uint'], None),
+    'HOST_SPEECH_OPEN': ('{{ let (s, n, fd, z) = ({0}, {1}, {2}, {3}); match out.speech_open(mem, s, n, fd) {{ Some(r) => r, None => crate::gen::f_004013c0(mem, sim, out, s, n, fd, z) }} }}', ['uint', 'int', 'uint', 'uint'], 'uint'),
+    'HOST_SPEECH_PLAY': ('{{ let s = {0}; if !out.speech_play(mem, s) {{ crate::gen::f_004018d0(mem, sim, out, s as i32) }} }}', ['uint'], None),
+    'HOST_SPEECH_FILL': ('{{ let (s, a, b) = ({0}, {1}, {2}); match out.speech_fill(mem, s) {{ Some(r) => r, None => crate::gen::f_004014f0(mem, sim, out, s, a, b) }} }}', ['uint', 'int', 'int'], 'uint'),
+    'HOST_SPEECH_DONE': ('{{ let s = {0}; match out.speech_done(mem, s) {{ Some(r) => r, None => crate::gen::f_00401930(mem, sim, out, s as i32) }} }}', ['uint'], 'uint'),
+    # "English speech" (eu10-gating step 3, advisor 2026-12-01): the speech-side reads of the game's language (+0x10050:
+    # the XA name 0x41e1e0, the clip lengths / offsets 0x41e2b0, the voice tables, banks and language chunk 0x42e7a0) ask
+    # the host; the default returns +0x10050 itself (the original). Loading screens and level text keep the raw read.
+    'HOST_SPEECH_LANG': ('crate::loadio::speech_lang(mem)', [], 'uint'),
+    'HOST_SPEECH_LEN': ('{{ let (l, k) = ({0}, {1}); out.speech_len(mem, l, k).unwrap_or_else(|| mem.u32(0x45c338u32.wrapping_add(l.wrapping_mul(0x40).wrapping_add(k).wrapping_mul(4)))) }}', ['uint', 'uint'], 'uint'),
 }

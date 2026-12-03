@@ -8,6 +8,8 @@ thread_local! {
     static MENU: std::cell::RefCell<PortMenu> = std::cell::RefCell::new(PortMenu::default());
     static PREV: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
     static QUITTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// ours was closed by a resume and the game has not left its pause yet (replacing())
+    static CLOSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// packet bits (pressed = 1) held when the menu closed: hidden from the game until released (user 2026-11-25:
     /// "the continue press directly leads to bugs jumping")
     static SWALLOW: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
@@ -33,15 +35,49 @@ pub fn text_ptr(id: i32) -> Option<u32> {
     }
 }
 
+/// the port's pause menu replaces the game's (user 2026-11-25): open it when the game pauses (0x4b226c = 1); not again
+/// while a quit to the title is under way
+fn open_pause_if_due(mem: &mut Mem) {
+    if !is_open() && mem.u8(0x4b226c) == 1 && !QUITTING.with(|q| q.get()) && sim::env_var!("PORTMENU").as_deref() != Ok("0") {
+        if !mem.regions.iter().any(|(b, _)| *b == SCRATCH) { mem.regions.push((SCRATCH, sim::pages::Pages::zeroed(0x10000))); }
+        let s = crate::settings::saves_dir().map(|d| crate::settings::PortSettings::load(&d)).unwrap_or_else(crate::settings::PortSettings::fresh);
+        let full = crate::sdlwin::is_fullscreen();
+        let (lay, ont) = layout_state(mem);
+        MENU.with(|m| { let mut m = m.borrow_mut(); m.open_pause(s, full); fill_display(&mut m); m.layout = lay; m.on_title = ont; });
+        PREV.with(|p| p.set(mem.u16(0x4b31c2)));
+        eprintln!("[portmenu] pause menu");
+    }
+}
+
+/// MENULOG (diagnostics): at the end of each frame's preparation while the game is paused and ours is not open, the
+/// number of glyphs the game draws (the original pause menu showing through would be > 0)
+pub fn frame_end_log(mem: &Mem) {
+    if sim::env_var!("MENULOG").is_ok() && !is_open() && mem.u8(0x4b226c) != 0 {
+        eprintln!("[portmenu] paused {}, ours closed, game glyphs {}", mem.u8(0x4b226c), mem.i32(0x4b39a8));
+    }
+}
+
+/// ours replaces the game's pause menu: true while ours is open, and after ours closed while the game is still paused
+/// (user 2026-12-01: closing ours showed the German menu for a frame: Continue / Back set the resume request 0x4b226c = 2
+/// at the input poll, the objects (0x447d40) run before 0x4065e0 ends the pause in that step, so the original pause
+/// object's script ran once with ours closed)
+fn replacing(mem: &Mem) -> bool {
+    if is_open() { return true; }
+    if mem.u8(0x4b226c) == 0 { CLOSING.with(|c| c.set(false)); }
+    CLOSING.with(|c| c.get())
+}
+
 /// the script action hook: true = skip the action
 pub fn menu_act(h: &mut RenderHost, mem: &mut Mem, id: u8, rec: u32) -> bool {
-    if is_open() && (id == 49 || id == 51 || id == 52) {
+    let rep = replacing(mem);
+    if rep && (id == 49 || id == 51 || id == 52) {
+        if sim::env_var!("MENULOG").is_ok() { eprintln!("[portmenu] skipped action {id}"); }
         return true;
     }
     // review fix (MENULOG=3 trace, 2026-11-25): after action 120 the pause object runs action 18 setting its state
     // variable 0x2a to 2 (record +4 value, +6 variable), which starts the original sub-menu; while ours is open it stays
     // in its list state
-    if is_open() && id == 18 && mem.u8(rec + 6) == 0x2a && mem.u8(rec + 4) == 2 {
+    if rep && id == 18 && mem.u8(rec + 6) == 0x2a && mem.u8(rec + 4) == 2 {
         return true;
     }
     if id == 120
@@ -63,8 +99,8 @@ pub fn menu_act(h: &mut RenderHost, mem: &mut Mem, id: u8, rec: u32) -> bool {
 }
 
 /// the script condition hook: while the menu is open condition 55 (text with an answer prompt) answers 0 without drawing
-pub fn menu_cond(id: u8) -> Option<u32> {
-    if is_open() && id == 55 {
+pub fn menu_cond(mem: &Mem, id: u8) -> Option<u32> {
+    if replacing(mem) && id == 55 {
         Some(0)
     } else {
         None
@@ -79,7 +115,7 @@ fn open(h: &mut RenderHost, mem: &mut Mem, tab: usize) {
     }
     let s = crate::settings::saves_dir()
         .map(|d| crate::settings::PortSettings::load(&d))
-        .unwrap_or_default();
+        .unwrap_or_else(crate::settings::PortSettings::fresh);
     let full = crate::sdlwin::is_fullscreen();
     let (lay, ont) = layout_state(mem);
     MENU.with(|m| { let mut m = m.borrow_mut(); m.open_pause(s, full); fill_display(&mut m); m.layout = lay; m.on_title = ont; m.tab = [1, 0, 0][tab.min(2)]; });
@@ -91,6 +127,7 @@ fn open(h: &mut RenderHost, mem: &mut Mem, tab: usize) {
 
 /// once per input poll, after the packet is built: navigation from the packet edges, the menu's effects, its text this step; the packet is then cleared so the game sees no input
 pub fn poll(h: &mut RenderHost, mem: &mut Mem) {
+    crate::i18n::set_lang(mem.u8(0x9ca828));   // the menu's text follows the game's language (0x9ca828)
     let raw = mem.u16(0x4b31c2);   // this poll's packet as built (active low)
     keep_layout(h, mem);
     OPEN_FLAG.store(is_open(), std::sync::atomic::Ordering::Relaxed);
@@ -98,15 +135,7 @@ pub fn poll(h: &mut RenderHost, mem: &mut Mem) {
     // the whole pause menu is the port's (user 2026-11-25): opened when the game pauses (0x4b226c = 1); not again while
     // a quit to the title is under way
     if mem.u8(0x4b226c) != 1 { QUITTING.with(|q| q.set(false)); }
-    if !is_open() && mem.u8(0x4b226c) == 1 && !QUITTING.with(|q| q.get()) && sim::env_var!("PORTMENU").as_deref() != Ok("0") {
-        if !mem.regions.iter().any(|(b, _)| *b == SCRATCH) { mem.regions.push((SCRATCH, sim::pages::Pages::zeroed(0x10000))); }
-        let s = crate::settings::saves_dir().map(|d| crate::settings::PortSettings::load(&d)).unwrap_or_default();
-        let full = crate::sdlwin::is_fullscreen();
-        let (lay, ont) = layout_state(mem);
-        MENU.with(|m| { let mut m = m.borrow_mut(); m.open_pause(s, full); fill_display(&mut m); m.layout = lay; m.on_title = ont; });
-        PREV.with(|p| p.set(mem.u16(0x4b31c2)));
-        eprintln!("[portmenu] pause menu");
-    }
+    open_pause_if_due(mem);
     if !is_open() {
         crate::menudraw::set_view(None);   // closed (also by Esc in key_down): nothing drawn
         // review fix: held bits are judged on the packet as built, not after this poll's own masking
@@ -164,6 +193,13 @@ pub fn poll(h: &mut RenderHost, mem: &mut Mem) {
     crate::menudraw::GLYPH_STYLE.store(match g { crate::settings::Glyphs::Auto => 0, crate::settings::Glyphs::PlayStation => 1, crate::settings::Glyphs::Xbox => 2, crate::settings::Glyphs::Nintendo => 3, crate::settings::Glyphs::Keyboard => 4 }, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// test aid (rplay CLOSEAT): the menu navigation a close makes: Back (Esc, pad B / Start) or Confirm (on Continue)
+pub fn test_nav(h: &mut RenderHost, mem: &mut Mem, back: bool) {
+    if !is_open() { return; }
+    let acts = MENU.with(|m| m.borrow_mut().nav(if back { Nav::Back } else { Nav::Confirm }));
+    apply(h, mem, acts);
+}
+
 /// a key-down while the menu is open: true = taken (Esc = back, Tab / PageDown = next tab, PageUp = previous tab)
 pub fn key_down(h: &mut RenderHost, mem: &mut Mem, vk: u32) -> bool {
     if !is_open() {
@@ -189,10 +225,11 @@ fn apply(h: &mut RenderHost, mem: &mut Mem, acts: Vec<Act>) {
             // Continue: as Esc in the pause (0x40e270): pause byte 0x4b226c = 2 (resume request)
             Act::Resume if TITLE_MENU.with(|t| t.replace(false)) => { eprintln!("[portmenu] back to the title"); }
             Act::Resume => {
-                mem.set_u8(0x4b226c, 2); eprintln!("[portmenu] resume");
+                mem.set_u8(0x4b226c, 2); CLOSING.with(|c| c.set(true)); eprintln!("[portmenu] resume");
                 // review fix 2026-11-25: leaving the pause menu also keeps the settings (port.cfg was only written by Close)
                 let s = MENU.with(|m| { let m = m.borrow(); let mut s = m.s; s.fullscreen = m.fullscreen; s.resolution = Some(m.res); s });
                 if let Some(d) = crate::settings::saves_dir() { let _ = s.save(&d); }
+                for (f, v) in s.features() { if crate::portmenu::PortMenu::live(f) { sim::features::set(f, v); } }
             }
             Act::QuitGame if TITLE_MENU.with(|t| t.replace(false)) => { eprintln!("[portmenu] back to the title"); }
             // Quit Game, Yes: the game's own level-change request (game+0x10000 = level, 0x4b39bc = 1, as 0x42d060 /
@@ -221,6 +258,15 @@ fn apply(h: &mut RenderHost, mem: &mut Mem, acts: Vec<Act>) {
             // rows as the PS1's 0x8005ee38); the screen opens from the title
             Act::Layout(n) => { set_layout(h, mem, n); }
             Act::FrameRate(fps, vsync) => { *crate::settings::RATE_REQ.lock().unwrap() = Some((fps, vsync)); eprintln!("[portmenu] frame rate fps {fps} vsync {vsync}"); }
+            // Confirm on a value row: keep the settings now and apply the toggles that work without a restart
+            Act::Apply => {
+                let s = MENU.with(|m| { let m = m.borrow(); let mut s = m.s; s.fullscreen = m.fullscreen; s.resolution = Some(m.res); s });
+                if let Some(d) = crate::settings::saves_dir() { let _ = s.save(&d); }
+                for (f, v) in s.features() { if crate::portmenu::PortMenu::live(f) { sim::features::set(f, v); } }
+                retro_gl11::state::PERSP.store(s.t.effective().perspective, std::sync::atomic::Ordering::Relaxed);
+                crate::sdlwin::apply_input(&s);
+                eprintln!("[portmenu] applied");
+            }
             Act::LayoutScreen => { TITLE_MENU.with(|t| t.set(false)); ctrlcfg_screen(h, mem); }
             Act::Close => {
                 let s = MENU.with(|m| { let m = m.borrow(); let mut s = m.s; s.fullscreen = m.fullscreen; s.resolution = Some(m.res); s });
@@ -229,7 +275,10 @@ fn apply(h: &mut RenderHost, mem: &mut Mem, acts: Vec<Act>) {
                         eprintln!("[portmenu] port.cfg not written: {e}");
                     }
                 }
-                retro_gl11::state::PERSP.store(s.perspective, std::sync::atomic::Ordering::Relaxed);
+                retro_gl11::state::PERSP.store(s.t.effective().perspective, std::sync::atomic::Ordering::Relaxed);
+                crate::sdlwin::apply_input(&s);
+                // the toggles that apply at once (the others take effect after a restart; the menu says so)
+                for (f, v) in s.features() { if crate::portmenu::PortMenu::live(f) { sim::features::set(f, v); } }
                 eprintln!("[portmenu] closed, {:?}", s);
             }
         }
@@ -248,7 +297,7 @@ thread_local! {
 }
 /// a string the text engine lays out (title only): its visible text, markup removed
 pub fn note_source(mem: &Mem, p: u32) {
-    if !restyle_on() { return; }
+    if !font_on(true) && !font_on(false) { return; }
     let mut raw = Vec::new(); let mut a = p;
     while raw.len() < 0x100 { let c = mem.u8(a); if c == 0 { break; } raw.push(c); a += 1; }
     let t = String::from_utf8_lossy(&raw).to_string();
@@ -292,15 +341,22 @@ pub static LOADING_FILE: std::sync::Mutex<String> = std::sync::Mutex::new(String
 pub fn note_level_file(path: &str) {
     let f = path.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
     if f.ends_with(".bze") {
-        if f.starts_with("l_p") && f.ends_with("_0.bze") { *LOADPIC.lock().unwrap() = Some(None); }
         *LOADING_FILE.lock().unwrap() = f.clone();
     }
     if f.ends_with(".bze") && f != "loading.bze" { TITLE_LOADED.store(f == "title.bze", std::sync::atomic::Ordering::Relaxed); }
     // a playable level is up only after its own file: not the boot screens (Screen*), the title, or the loading screen
     if f.ends_with(".bze") { IN_LEVEL.store(!(f == "title.bze" || f.starts_with("loading") || f.starts_with("l_saload") || f.starts_with("screen")), std::sync::atomic::Ordering::Relaxed); }
 }
-/// the text restyle runs in every level (user 2026-11-25: the in-level texts too); TITLESTYLE=0 = original drawing
-fn restyle_on() -> bool { crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && sim::env_var!("TITLESTYLE").as_deref() != Ok("0") }   // the playable build only: the gates keep the game's own text
+/// the port font for the game's letters (user 2026-12-01 "font toggles"): on the title its menus (Feature::FontMenus),
+/// in every other level its texts (Feature::FontTexts; user 2026-11-25: the in-level texts too). TITLESTYLE=0 (developer
+/// override) = the game's own drawing everywhere. The playable build only: the gates keep the game's own text.
+fn font_on(title: bool) -> bool {
+    sim::env_var!("TITLESTYLE").as_deref() != Ok("0")
+        && sim::features::on(if title { sim::features::Feature::FontMenus } else { sim::features::Feature::FontTexts })
+}
+/// the title's menu layout (Feature::RestyledMenus, "New menus"): the panel around the game's plaque, the Settings row,
+/// the selection; independent of the font since 2026-12-01
+fn layout_on() -> bool { crate::menudraw::title_new_menus() && sim::env_var!("TITLESTYLE").as_deref() != Ok("0") }
 fn title_on(_mem: &Mem) -> bool {
     if sim::env_var!("TITLESTYLE").as_deref() == Ok("0") { return false; }
     TITLE_LOADED.load(std::sync::atomic::Ordering::Relaxed)
@@ -311,10 +367,13 @@ pub fn title_render_text(h: &mut RenderHost, mem: &mut Mem, buf: u32) -> bool {
     // publishes the words (fix 2026-11-25, user: "flickering now")
     let publish = true;
     let base = FONT_BASE.with(|f| f.get());
-    if !restyle_on() || base == 0 { if publish { crate::menudraw::set_title_lines(None); crate::menudraw::set_title_panel(None); } return false; }
+    // the letters go to the overlay only with the port font; the title's layout (panel, Settings row) also with the
+    // game's own letters, which then stay in the game's list
+    let font = font_on(title_on(mem));
+    let layout = title_on(mem) && layout_on();
+    if !(font || layout) || base == 0 { if publish { crate::menudraw::set_title_lines(None); crate::menudraw::set_title_panel(None); } return false; }
     let n = mem.i32(0x4b39a8).max(0) as u32;
-    let mut rev = [0u8; 256];
-    for c in 33u32..127 { let g = mem.u8(0x4ae3a8 + c); if g != 0 && rev[g as usize] == 0 { rev[g as usize] = c as u8; } }
+    let rev = glyph_chars(mem);
     let mut keep: Vec<[u8; 8]> = Vec::new();
     let mut keep_src: Vec<u32> = Vec::new();   // each kept record's own slot (crate::padglyph::remap)
     let mut letters: Vec<(i32, i32, i32, u8, char)> = Vec::new();   // x, glyph width, y, colour, character
@@ -325,7 +384,8 @@ pub fn title_render_text(h: &mut RenderHost, mem: &mut Mem, buf: u32) -> bool {
         let (x, y, col) = (mem.i16(e + 4) as i32, mem.u8(e + 6) as i8 as i32, mem.u8(e + 7));
         let idx = p.wrapping_sub(base) / 0x10 + 1;
         let ch = if p >= base && (p - base) % 0x10 == 0 && idx < 256 && !(0x67..=0x6e).contains(&idx) { rev[idx as usize] } else { 0 };
-        if ch == 0 { keep.push(raw); keep_src.push(e); continue; }
+        if ch == 0 || !font { keep.push(raw); keep_src.push(e); }
+        if ch == 0 { continue; }
         letters.push((x, mem.i16(p + 0xc) as i32, y, col, ch as char));
     }
     // words: per line (same y), the gap after a glyph box; the smallest gap of the line is the letter spacing, a gap of
@@ -356,8 +416,10 @@ pub fn title_render_text(h: &mut RenderHost, mem: &mut Mem, buf: u32) -> bool {
     // the title's two menus on the pause menu's panel (user 2026-11-27, "Full Settings panel"; advisor: same panel, words
     // and the game's icons moved together by one whole-unit vertical shift, game memory unchanged): recognised by their
     // words; the plaque itself is placed by bbgpu::title_panel_place
-    let has = |w: &Vec<(i32, i32, i32, u8, String)>, t: &str| w.iter().any(|x| x.4.eq_ignore_ascii_case(t));
-    let kind: u8 = if !(publish && title_on(mem)) { 0 } else if has(&words, "Load game") && has(&words, "New game") { 1 } else if has(&words, "Start") && has(&words, "Go back") { 2 } else { 0 };
+    // recognised by their layout, not their words (playtest 2026-12-02: the English names never matched a German, French ...
+    // title, so the EU edition and every other language kept the game's own title): see title_roles
+    let roles = title_roles(&words);
+    let kind: u8 = if !(publish && layout) { 0 } else if roles.contains(&"load") { 1 } else if roles.contains(&"start") { 2 } else { 0 };
     let mut dy = 0;
     if kind != 0 {
         // the selected word blinks (colour 1 / 0 every step): this menu's last lit word stays selected
@@ -369,9 +431,9 @@ pub fn title_render_text(h: &mut RenderHost, mem: &mut Mem, buf: u32) -> bool {
             // DUMPSTEP); the game only shows it by blinking the word (lit 9 / unlit 11 steps), so following the blink lagged
             // up to 11 steps. Here the selected word is lit at once and the others not.
             if kind == 1 {
-                if let Some(name) = match mem.u8(0x4b2284) { 1 => Some("Load game"), 2 => Some("New game"), 3 => Some("Quit game"), _ => None } {
-                    for w in words.iter_mut() {
-                        if ["Load game", "New game", "Quit game"].iter().any(|n| w.4.eq_ignore_ascii_case(n)) { w.3 = if w.4.eq_ignore_ascii_case(name) { 1 } else { 0 }; }
+                if let Some(name) = match mem.u8(0x4b2284) { 1 => Some("load"), 2 => Some("new"), 3 => Some("quit"), _ => None } {
+                    for (w, r) in words.iter_mut().zip(&roles) {
+                        if ["load", "new", "quit"].contains(r) { w.3 = if *r == name { 1 } else { 0 }; }
                     }
                 }
             }
@@ -394,37 +456,261 @@ pub fn title_render_text(h: &mut RenderHost, mem: &mut Mem, buf: u32) -> bool {
             r[4..6].copy_from_slice(&x.to_le_bytes());
         }
     } else { TLIT.with(|l| *l.borrow_mut() = None); }
+    // words as overlay lines: left edge, top, colour, the original width (the port font is squeezed to it)
+    let mut extra = if publish && layout { title_settings_row(&mut words, &roles, dy) } else { None };
+    // the game's own letters (FontMenus off, user 2026-12-01: "i am sure there is a ingame variant"): the port's own
+    // words of the panel are laid out in the game's sprite font too, as more glyph records for its drawer: the Settings
+    // row (as Start / Go back: lit by the selection, blinking as the game's lit words, lit 9 / unlit 11 steps), the
+    // description and the Select / Back labels (their button icons stay the overlay's)
+    let game_words = !font && kind != 0;
+    crate::menudraw::set_title_game_letters(game_words);
+    if !game_words { crate::menudraw::set_title_hint_x(None); }
+    if publish {
+        if kind == 0 { crate::menudraw::set_title_panel(None); } else {
+            // the selected item's line, and its colour as the pause menu's selection (light gold, code 7)
+            let sel = if kind == 2 && TROW.with(|t| t.get()) == Some(1) { Some("settings") } else { words.iter().zip(&roles).find(|(w, _)| w.3 == 1).map(|(_, r)| *r) };
+            // Quit game on the save-file screen ends the program (to the desktop; run-checked 2026-12-02)
+            let desc = crate::i18n::tr(match sel {
+                Some("start") => "Play from this save file", Some("settings") => "Video, sound and controls", Some("goback") => "Back to the save files",
+                Some("load") => "Load the chosen save file", Some("new") => "Start a new game", Some("quit") => "Quit to the desktop",
+                _ => "Choose a save file",
+            });
+            crate::menudraw::set_title_panel(Some(desc));
+            if game_words {
+                let blink = |lit: bool| (lit && crate::sdlwin::STEP.load(std::sync::atomic::Ordering::Relaxed) % 20 < 9) as u8;
+                if kind == 2 {
+                    // Start / Go back in the game's letters follow the port's selection (as the restyled words do)
+                    for (w, _) in words.iter().zip(&roles).filter(|(_, r)| **r == "start" || **r == "goback") {
+                        for r in keep.iter_mut() {
+                            let (x, y) = (i16::from_le_bytes([r[4], r[5]]) as i32, r[6] as i8 as i32);
+                            if y == w.2 && x >= w.0 && x < w.1 { r[7] = blink(w.3 == 1); }
+                        }
+                    }
+                    if extra.is_some() {
+                        let lit = TROW.with(|t| t.get()) == Some(1);
+                        keep.extend(game_glyphs(mem, base, crate::i18n::tr("Settings"), 0, true, -68 + dy, blink(lit)));
+                    }
+                }
+                // the description and the hint labels at the overlay's places (menudraw: description top 29.2 (30.7 in the port font), labels
+                // 41.28 panel units below the panel's centre; labels 8.64 right of each group's start at -57.7 / -12.3;
+                // a panel unit is panel_scale() game units down and 1.6 x that across), less the glyphs' 2.2 top offset
+                let (ps, pdy) = (crate::menudraw::panel_scale(), crate::menudraw::panel_dy());
+                let gy = |u: f32| (pdy + u * ps - 2.2).round() as i32;
+                keep.extend(game_glyphs(mem, base, desc, 0, true, gy(29.2), 0));   // just under the separator (27.5): the hint row needs the room
+                // the hint row centred on the panel: [icon] label   [icon] label, the labels' widths in the game's letters
+                // (an icon is 7.2 panel units, its label starts 8.64 after the icon's left edge, 12 units between groups)
+                let unit = ps * 1.6;   // game units across per panel unit
+                let wid = |t: &str| game_glyphs(mem, base, t, 0, false, 0, 0).last().map_or(0.0, |r| i16::from_le_bytes([r[4], r[5]]) as f32 + 8.0) / unit;
+                let (w1, w2) = (8.64 + wid(crate::i18n::tr("Select")), 8.64 + wid(crate::i18n::tr("Back")));
+                let x1 = -(w1 + 12.0 + w2) / 2.0;
+                let x2 = x1 + w1 + 12.0;
+                crate::menudraw::set_title_hint_x(Some([x1, x2]));
+                for (gx, label) in [(x1, crate::i18n::tr("Select")), (x2, crate::i18n::tr("Back"))] {
+                    // label centred on its icon's centre line (the glyphs' 2.2 top offset + half their 5.3 cap height)
+                    let y = (pdy + (43.2 - crate::menudraw::TITLE_HINT_DY) * ps - 4.85).round() as i32;
+                    keep.extend(game_glyphs(mem, base, label, ((gx + 8.64) * unit).round() as i32, false, y, 0));
+                }
+                extra = None;
+            }
+            for w in words.iter_mut() { if w.3 == 1 { w.3 = 7; } }
+            extra = extra.map(|e| e.replace(">CP1 ", ">CP7 "));
+        }
+    }
     // the game draws only what is not a letter; its list is restored afterwards
     crate::padglyph::remap(mem, &keep_src, buf);   // the controller glyphs follow their records
-    let saved: Vec<u8> = (0..8 * n).map(|i| mem.u8(buf + i)).collect();
+    // QA G1 (2026-12-02): the records written (the game's and the panel's own) never pass the buffer's capacity
+    // (0x4b3640 records, carved from the level arena by 0x42e7a0; 1000 on the title, at most ~96 used), and every byte
+    // written is restored
+    let cap = mem.i32(0x4b3640).max(0) as usize;
+    let (write, dropped) = glyph_write_count(n as usize, keep.len(), cap);
+    if dropped > 0 { eprintln!("[portmenu] title glyphs: {} records for a buffer of {cap}; {dropped} not drawn", keep.len()); }
+    keep.truncate(write);
+    let span = write.max(n as usize) as u32;
+    let saved: Vec<u8> = (0..8 * span).map(|i| mem.u8(buf + i)).collect();
     for (k, r) in keep.iter().enumerate() { for i in 0..8 { mem.set_u8(buf + 8 * k as u32 + i, r[i as usize]); } }
     mem.set_i32(0x4b39a8, keep.len() as i32);
     // the icons: their textures are 16x nearest-neighbour upscales (menudraw::replace_texture), sampled linearly
     h.run(mem, 0x44cfa0, &[buf]);
     mem.set_i32(0x4b39a8, n as i32);
     for (i, b) in saved.iter().enumerate() { mem.set_u8(buf + i as u32, *b); }
-    // words as overlay lines: left edge, top, colour, the original width (the port font is squeezed to it)
-    let mut extra = if publish && title_on(mem) { title_settings_row(&mut words, dy) } else { None };
-    if publish {
-        if kind == 0 { crate::menudraw::set_title_panel(None); } else {
-            // the selected item's line, and its colour as the pause menu's selection (light gold, code 7)
-            let sel = if kind == 2 && TROW.with(|t| t.get()) == Some(1) { Some("settings".to_string()) } else { words.iter().find(|w| w.3 == 1).map(|w| w.4.to_ascii_lowercase()) };
-            let desc = match sel.as_deref() {
-                Some("start") => "Play from this save file", Some("settings") => "Video, sound and controls", Some("go back") => "Back to the save files",
-                Some("load game") => "Load the chosen save file", Some("new game") => "Start a new game", Some("quit game") => "Leave the game",
-                _ => "Choose a save file",
-            };
-            crate::menudraw::set_title_panel(Some(desc));
-            for w in words.iter_mut() { if w.3 == 1 { w.3 = 7; } }
-            extra = extra.map(|e| e.replace(">CP1 ", ">CP7 "));
-        }
-    }
+    // the game's own letters (FontMenus off): only the port's own Settings row is drawn in the port font
+    if !font { words.clear(); }
     let mut lines: Vec<String> = words.iter().map(|(x0, x1, y, col, t)| format!(">CX{x0} >CY{y} >CW{} >CP{col} {t} >W1 ", x1 - x0)).collect();
     lines.extend(extra);
     if publish {
-        crate::menudraw::set_title_lines(if lines.is_empty() { None } else { Some(lines) });
+        // an empty list while the panel is up (the game's own letters): the overlay still draws the frame's art, the
+        // description and the hints (menudraw::draw runs on Some)
+        crate::menudraw::set_title_lines(if lines.is_empty() && kind == 0 { None } else { Some(lines) });
     }
     true
+}
+
+/// the game's own letters for `text` (glyph records as its text engine 0x44d100 lays them out: pointer, x i16, y i8,
+/// colour): a character with a glyph (table 0x4ae3a8, record `base + (g - 1) * 0x10`) is placed at x, then x =
+/// how many glyph records title_render_text may write (QA G1): all it has, at most the buffer's capacity (never fewer than
+/// the game's own n, which the game itself put there); and how many are dropped
+fn glyph_write_count(n: usize, have: usize, cap: usize) -> (usize, usize) {
+    let limit = cap.max(n);
+    (have.min(limit), have.saturating_sub(limit))
+}
+
+/// the roles of the title's menu words, by their layout (playtest 2026-12-02: the words differ per language): a line holding
+/// a number is a save slot, not a menu line; one line of three words is Load / New / Quit (left to right); two words on two
+/// lines are Start / Go back (top to bottom); anything else has no role
+fn title_roles(words: &[(i32, i32, i32, u8, String)]) -> Vec<&'static str> {
+    let mut roles = vec![""; words.len()];
+    let slot_line = |y: i32| words.iter().any(|w| w.2 == y && w.4.chars().any(|c| c.is_ascii_digit()));
+    let menu: Vec<usize> = (0..words.len()).filter(|&i| !slot_line(words[i].2)).collect();
+    let mut lines: Vec<i32> = menu.iter().map(|&i| words[i].2).collect();
+    lines.sort();
+    lines.dedup();
+    if let Some(&y) = lines.iter().find(|&&y| menu.iter().filter(|&&i| words[i].2 == y).count() == 3) {
+        let mut row: Vec<usize> = menu.iter().copied().filter(|&i| words[i].2 == y).collect();
+        row.sort_by_key(|&i| words[i].0);
+        for (i, r) in row.into_iter().zip(["load", "new", "quit"]) { roles[i] = r; }
+    } else if menu.len() == 2 && lines.len() == 2 {
+        let (a, b) = (menu[0], menu[1]);
+        let (top, bottom) = if words[a].2 < words[b].2 { (a, b) } else { (b, a) };
+        roles[top] = "start";
+        roles[bottom] = "goback";
+    }
+    roles
+}
+
+/// the character of each glyph index of the game's font table (0x4ae3a8): every Latin-1 letter the font has (playtest
+/// 2026-12-02: "ZURÜCK" - the table stopped at 126, so Ü / glyph 127 and every accented letter stayed with the game while
+/// the rest went to the overlay, which split the word); the first character of a shared glyph wins
+fn glyph_chars(mem: &Mem) -> [u8; 256] {
+    let mut rev = [0u8; 256];
+    for c in 33u32..=255 { let g = mem.u8(0x4ae3a8 + c); if g != 0 && rev[g as usize] == 0 { rev[g as usize] = c as u8; } }
+    rev
+}
+
+/// two panel words alike with their spaces ignored (the game's letters may split a word: "Q uit game")
+fn same_word(a: &str, b: &str) -> bool {
+    a.chars().filter(|c| *c != ' ').map(|c| c.to_ascii_lowercase()).eq(b.chars().filter(|c| *c != ' ').map(|c| c.to_ascii_lowercase()))
+}
+
+/// the plain letter of an accented Latin-1 / Œ letter (None: not an accented letter)
+fn plain_letter(c: char) -> Option<char> {
+    Some(match c {
+        'À'..='Å' => 'A', 'Ç' => 'C', 'È'..='Ë' => 'E', 'Ì'..='Ï' => 'I', 'Ñ' => 'N', 'Ò'..='Ö' | 'Ø' => 'O', 'Ù'..='Ü' => 'U', 'Ý' => 'Y',
+        'à'..='å' => 'a', 'ç' => 'c', 'è'..='ë' => 'e', 'ì'..='ï' => 'i', 'ñ' => 'n', 'ò'..='ö' | 'ø' => 'o', 'ù'..='ü' => 'u', 'ý' | 'ÿ' => 'y',
+        'ß' => 's', 'Œ' => 'O', 'œ' => 'o', _ => return None,
+    })
+}
+
+/// trunc(x + advance * scale) with the advance from the table's second half (0x4ae3a8 + 0x100 + char) and the scale
+/// the f32 at 0x4efb88 (the engine's own rule, helpers::x87_add_scaled_trunc); a space adds 6; anything without a glyph
+/// is skipped. `centre`: x is the run's centre (>CC), else its left edge. Local-model draft, the advance rule from the
+/// engine in review (the draft used the glyph box width at +0xc, which spaced the letters too wide).
+pub fn game_glyphs(mem: &Mem, base: u32, text: &str, x: i32, centre: bool, y: i32, col: u8) -> Vec<[u8; 8]> {
+    let scale = f32::from_bits(mem.u32(0x4efb88)) as f64;
+    // a Latin-1 letter through the font's own 256-entry table; one the font lacks as its plain letter (2026-12-02: the
+    // translated panel descriptions)
+    let one = |c: u32| -> Option<(u32, u32)> {
+        if !(33..=255).contains(&c) { return None; }
+        let g = mem.u8(0x4ae3a8 + c);
+        (g != 0).then(|| (base + (g as u32 - 1) * 0x10, mem.u8(0x4ae3a8 + 0x100 + c) as u32))
+    };
+    let glyph = |c: char| -> Option<(u32, u32)> { one(c as u32).or_else(|| plain_letter(c).and_then(|p| one(p as u32))) };
+    // the run's width: the same steps from 0
+    let mut w = 0i32;
+    for c in text.chars() { if c == ' ' { w += 6; } else if let Some((_, a)) = glyph(c) { w = (w as f64 + a as f64 * scale).trunc() as i32; } }
+    let mut cx = if centre { x - w / 2 } else { x };
+    let mut out = Vec::new();
+    for c in text.chars() {
+        if c == ' ' { cx += 6; continue; }
+        let Some((p, a)) = glyph(c) else { continue };
+        let mut r = [0u8; 8];
+        r[0..4].copy_from_slice(&p.to_le_bytes());
+        r[4..6].copy_from_slice(&(cx.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes());
+        r[6] = y.clamp(-128, 127) as i8 as u8;
+        r[7] = col;
+        out.push(r);
+        cx = (cx as f64 + a as f64 * scale).trunc() as i32;
+    }
+    out
+}
+
+#[cfg(test)]
+mod glyph_tests {
+    use super::*;
+    /// the game's letters laid out by the engine's rule (local-model draft; expected values recomputed in review)
+    #[test]
+    fn panel_words_with_a_split_letter() {
+        assert!(same_word("Q uit game", "Quit game") && same_word("LOAD GAME", "Load game") && !same_word("New game", "Quit game"));
+    }
+
+    #[test]
+    fn accented_letters_use_the_font_or_their_plain_letter() {
+        let mut m = Mem::default();
+        m.add(0x4ae000, vec![0; 0x1000]); m.add(0x4ef000, vec![0; 0x1000]);
+        m.set_u32(0x4efb88, 1.0f32.to_bits());
+        for (c, g, adv) in [(b'e', 1u8, 5u8), (0xe9u8, 2, 6)] { m.set_u8(0x4ae3a8 + c as u32, g); m.set_u8(0x4ae3a8 + 0x100 + c as u32, adv); }
+        m.set_u8(0x4ae3a8 + b'u' as u32, 3); m.set_u8(0x4ae3a8 + 0x100 + b'u' as u32, 4);
+        // 'é' has its own glyph (2); 'ü' has none: its plain 'u' (3)
+        let r = game_glyphs(&m, 0x100000, "éü", 0, false, 0, 0);
+        let p = |r: &[u8; 8]| u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+        assert_eq!(r.iter().map(p).collect::<Vec<_>>(), [0x100010, 0x100020]);
+    }
+
+    /// QA G1: never more glyph records than the buffer holds (the title: 1000, ~96 used)
+    #[test]
+    fn glyph_writes_stay_in_the_buffer() {
+        assert_eq!(super::glyph_write_count(65, 96, 1000), (96, 0));
+        assert_eq!(super::glyph_write_count(65, 96, 80), (80, 16));
+        assert_eq!(super::glyph_write_count(65, 96, 0), (65, 31), "no capacity read: the game's own n");
+        assert_eq!(super::glyph_write_count(0, 0, 1000), (0, 0));
+    }
+
+    /// playtest 2026-12-02: the title's menus are recognised by their layout in every language
+    #[test]
+    fn title_roles_by_layout() {
+        let w = |x: i32, y: i32, t: &str| (x, x + 20, y, 0u8, t.to_string());
+        // Load / New / Quit under the save slots (German), any order in the list
+        let main = vec![w(-60, -20, "1."), w(-50, -20, "17"), w(20, -20, "4."), w(30, -20, "LEER"),
+                        w(40, 10, "SPIEL BEENDEN"), w(-80, 10, "SPIEL LADEN"), w(-20, 10, "NEUES SPIEL")];
+        assert_eq!(super::title_roles(&main), vec!["", "", "", "", "quit", "load", "new"]);
+        // Start / Go back (the user's screenshot), and in English
+        assert_eq!(super::title_roles(&[w(0, -10, "START"), w(0, 5, "ZURÜCK")]), vec!["start", "goback"]);
+        assert_eq!(super::title_roles(&[w(0, 5, "Go back"), w(0, -10, "Start")]), vec!["goback", "start"]);
+        // anything else: no roles
+        assert!(super::title_roles(&[w(0, 0, "PRESS START")]).iter().all(|r| r.is_empty()));
+        assert!(super::title_roles(&[w(0, 0, "A"), w(30, 0, "B")]).iter().all(|r| r.is_empty()), "two words on one line");
+    }
+
+    /// playtest 2026-12-02: accented letters of the game's font map back to their characters (ZURÜCK stays one word)
+    #[test]
+    fn glyph_chars_cover_latin1() {
+        let mut m = Mem::default();
+        m.add(0x4ae000, vec![0u8; 0x1000]);
+        for (c, g) in [(b'Z', 62u8), (b'U', 57), (0xDCu8, 127), (0xFC, 80), (0xDF, 111)] { m.set_u8(0x4ae3a8 + c as u32, g); }
+        let r = super::glyph_chars(&m);
+        assert_eq!((r[62], r[57], r[127] as char, r[80] as char, r[111] as char), (b'Z', b'U', 'Ü', 'ü', 'ß'));
+    }
+
+    #[test]
+    fn game_glyphs_layout() {
+        let mut m = Mem::default();
+        let base = 0x100000u32;
+        let mut table = vec![0u8; 0x200];
+        table[65] = 1; table[66] = 2;                   // 'A', 'B' glyphs
+        table[0x100 + 65] = 8; table[0x100 + 66] = 6;   // their advances
+        m.add(0x4ae3a8, table);
+        m.add(base, vec![0; 0x40]);
+        m.add(0x4efb88, 1.5f32.to_bits().to_le_bytes().to_vec());
+        let x = |r: &[u8; 8]| i16::from_le_bytes([r[4], r[5]]) as i32;
+        let p = |r: &[u8; 8]| u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+        // 'A' at 10, x = trunc(10 + 8 * 1.5) = 22 for 'B', then trunc(22 + 9) = 31, the space + 6 = 37
+        let v = game_glyphs(&m, base, "AB A", 10, false, -5, 1);
+        assert_eq!(v.iter().map(x).collect::<Vec<_>>(), vec![10, 22, 37]);
+        assert_eq!(v.iter().map(p).collect::<Vec<_>>(), vec![base, base + 0x10, base]);
+        assert!(v.iter().all(|r| r[6] == 0xfb && r[7] == 1));
+        // centred "AB": width 21, left = -10
+        assert_eq!(game_glyphs(&m, base, "AB", 0, true, 0, 0).iter().map(x).collect::<Vec<_>>(), vec![-10, 2]);
+        assert_eq!(game_glyphs(&m, base, "A?\u{e9}", 0, false, 0, 0).len(), 1);
+    }
 }
 
 // The title's Start / Go back list gets a middle row, Settings (user 2026-11-25, as the PS1 had Controller
@@ -445,10 +731,10 @@ thread_local! {
     static TLIT: std::cell::RefCell<Option<(u8, String)>> = const { std::cell::RefCell::new(None) };
 }
 /// the restyled words of this step: the Start / Go back screen gets the Settings row (and loses its selection while it is on it)
-fn title_settings_row(words: &mut Vec<(i32, i32, i32, u8, String)>, dy: i32) -> Option<String> {
-    let find = |w: &Vec<(i32, i32, i32, u8, String)>, t: &str| w.iter().position(|x| x.4.eq_ignore_ascii_case(t));
+fn title_settings_row(words: &mut Vec<(i32, i32, i32, u8, String)>, roles: &[&'static str], dy: i32) -> Option<String> {
+    let find = |_w: &Vec<(i32, i32, i32, u8, String)>, t: &str| roles.iter().position(|r| *r == t);
     if sim::env_var!("TITLELOG").is_ok() { thread_local! { static L: std::cell::RefCell<String> = Default::default(); } let k = format!("{:?}", words.iter().map(|w| (&w.4, w.3)).collect::<Vec<_>>()); L.with(|l| if *l.borrow() != k { eprintln!("[titlewords] {k}"); *l.borrow_mut() = k; }); }
-    let (Some(st), Some(gb)) = (find(words, "Start"), find(words, "Go back")) else { TROW.with(|t| t.set(None)); GROW.with(|g| g.set(None)); return None };
+    let (Some(st), Some(gb)) = (find(words, "start"), find(words, "goback")) else { TROW.with(|t| t.set(None)); GROW.with(|g| g.set(None)); return None };
     // the selected word blinks (colour 1 / 0 every step): the original row changes only when one of them is lit
     let blink = if words[gb].3 == 1 { 2 } else if words[st].3 == 1 { 0 } else { TORIG.with(|o| o.get()) };
     // the game's row as the port moved it (instant); the blinking word only before the first move
@@ -458,7 +744,7 @@ fn title_settings_row(words: &mut Vec<(i32, i32, i32, u8, String)>, dy: i32) -> 
     words[gb].3 = (orig == 2) as u8;
     let row = TROW.with(|t| { let r = match t.get() { Some(1) => 1, _ => orig }; t.set(Some(r)); r });
     if row == 1 { words[st].3 = 0; words[gb].3 = 0; }
-    Some(format!(">CC0 >CY{} >CP{} Settings >W1 ", -68 + dy, if row == 1 { 1 } else { 0 }))
+    Some(format!(">CC0 >CY{} >CP{} {} >W1 ", -68 + dy, if row == 1 { 1 } else { 0 }, crate::i18n::tr("Settings")))
 }
 /// the title's input for the Settings row (before the game reads the packet); true = the port took it
 fn title_input(h: &mut RenderHost, mem: &mut Mem) {
@@ -468,10 +754,10 @@ fn title_input(h: &mut RenderHost, mem: &mut Mem) {
     if CFG_SCREEN.with(|c| c.get()) {
         if mem.u8(0x4b2260 + 0x1b) != 0x12 {
             CFG_SCREEN.with(|c| c.set(false));
-            let s = crate::settings::saves_dir().map(|d| crate::settings::PortSettings::load(&d)).unwrap_or_default();
+            let s = crate::settings::saves_dir().map(|d| crate::settings::PortSettings::load(&d)).unwrap_or_else(crate::settings::PortSettings::fresh);
             let full = crate::sdlwin::is_fullscreen();
             let (lay, ont) = layout_state(mem);
-            MENU.with(|m| { let mut m = m.borrow_mut(); m.open_pause(s, full); fill_display(&mut m); m.layout = lay; m.on_title = ont; m.tab = 2; m.row = 2; });
+            MENU.with(|m| { let mut m = m.borrow_mut(); m.open_pause(s, full); fill_display(&mut m); m.layout = lay; m.on_title = ont; m.go_to(crate::portmenu::Item::ButtonLayout); });
             TITLE_MENU.with(|t| t.set(true));
             PREV.with(|p| p.set(mem.u16(0x4b31c2)));
             SWALLOW.with(|w| w.set(w.get() | 0x4008));
@@ -501,7 +787,7 @@ fn title_input(h: &mut RenderHost, mem: &mut Mem) {
         else if pressed(0x0040) { TROW.with(|t| t.set(Some(2))); if orig != 0 { hide |= 0x0040; } else { set_game(2); } }
         else if pressed(0x4000) || pressed(0x0008) {
             // Settings: the port menu over the title (Video tab first); closing returns here
-            let s = crate::settings::saves_dir().map(|d| crate::settings::PortSettings::load(&d)).unwrap_or_default();
+            let s = crate::settings::saves_dir().map(|d| crate::settings::PortSettings::load(&d)).unwrap_or_else(crate::settings::PortSettings::fresh);
             let full = crate::sdlwin::is_fullscreen();
             let (lay, ont) = layout_state(mem);
             MENU.with(|m| { let mut m = m.borrow_mut(); m.open_pause(s, full); fill_display(&mut m); m.layout = lay; m.on_title = ont; m.tab = 1; });
@@ -532,7 +818,7 @@ fn set_layout(h: &mut RenderHost, mem: &mut Mem, n: u8) {
 /// its own): re-applied each poll when they differ; playable build only
 pub static LAYOUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 fn keep_layout(h: &mut RenderHost, mem: &mut Mem) {
-    if !crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) || CFG_SCREEN.with(|c| c.get()) { return; }
+    if !sim::features::on(sim::features::Feature::Port) || CFG_SCREEN.with(|c| c.get()) { return; }
     let g = mem.u32(0x52fd00); if g == 0 { return; }
     let n = LAYOUT.load(std::sync::atomic::Ordering::Relaxed);
     if mem.u8(g + 0x10051) != n { mem.set_u8(g + 0x10051, n); h.run(mem, 0x448fa0, &[]); }

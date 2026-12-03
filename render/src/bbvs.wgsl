@@ -6,7 +6,7 @@
 // one per-draw block (a retro-wgpu program has one, group 1 binding 0): the vertex stage's uniforms, then the fragment
 // stage's (BbFrag's fields, below)
 struct BbUniforms {
-    alpha: f32, xs_world: f32, xs_bb: f32, fadek: f32, szk: f32, fogs: i32, bgpass: i32, _pad: f32,
+    alpha: f32, xs_world: f32, xs_bb: f32, fadek: f32, szk: f32, fogs: i32, bgpass: i32, gdepth: i32,
     tex: i32, flat_: i32, afunc: i32, abr: i32, fadd: i32, stp: i32, centroid: i32, clampuv: i32,
     light: f32, akill: f32, aref: f32, gain: f32, fogD: f32, fogS: f32, hz: f32, hzTop: f32,
     hzThick: f32, hzNear: f32, hzFar: f32, hzMax: f32, hzA0: f32, hzA1: f32, fbh: f32, _p1: f32,
@@ -90,6 +90,10 @@ fn bb_vertex(i: BbIn, vid: u32) -> VOut {
         let wz = select(w, max(w - i.sz.x * u.szk, ZN * 1.01), (fw & 2) != 0);
         let zg = w * ((ZF + ZN) / (ZF - ZN) - 2.0 * ZF * ZN / ((ZF - ZN) * wz));
         o.position = vec4<f32>(n * d, (zg + w) * 0.5, w);
+        // depth as the original (2026-11-30, "Feet on the ground"; advisor): the original draws pre-transformed vertices
+        // under glOrtho, so its depth is linear in the view distance and interpolated across the screen; here the clip z
+        // is that linear depth times w, which the rasterizer turns back into it (bias, early-z and the shadow pull kept)
+        if (u.gdepth != 0) { o.position.z = (wz - ZN) / (ZF - ZN) * w; }
         // the 'sharp' fog: only far world vertices, not billboards; integer math as BBLIT
         if (c.a < 1.0 && i.flags.x < 0.5 && u.fogs > 10 && z < -8000.0) {
             let ai = i32(c.a * 255.0 + 0.5);
@@ -189,6 +193,8 @@ fn fs_bb(i: VOut) -> @location(0) vec4<f32> {
         let t = select(vec4<f32>(1.0), ts, u.tex != 0);
         var o = t * col;   // GL_MODULATE
         if (u.light > 0.0 && i.w > 0.0 && i.spr < 0.5) { o = vec4<f32>(min(t.rgb * col.rgb * u.light, vec3<f32>(1.0)), o.a); }
+        // PS1 HUD (spr 2, bbgpu.rs): the PS1's 2x modulation of textured polygons (vertex / 128 against the PC's / 255)
+        if (i.spr > 1.5 && u.tex != 0) { o = vec4<f32>(min(t.rgb * col.rgb * 2.0, vec3<f32>(1.0)), o.a); }
         if (!atest(o.a)) { discard; }
         // the alpha split's passes: akill > 0 keeps a >= akill, akill < 0 keeps the fringe a < -akill
         var kill = false;

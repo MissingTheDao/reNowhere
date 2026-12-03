@@ -24,8 +24,8 @@ PUBLIC = ['Cargo.toml', 'Cargo.lock', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE',
           'render/Cargo.toml', 'render/src/*', 'render/assets/*', 'render/examples/rplay.rs', 'launcher/*', 'upscale/*',
           'texdump/*', 'tools/c2rs.py', 'tools/c2rs_calls/*', 'tools/c2rs_split.py', 'tools/c2rs_script.py',
           'tools/fnindex.py', 'tools/objdump_compat.py', 'tools/refpatch.py', 'tools/refpatch_mkall.py', 'tools/refpatches/*', 'tools/gen_game.py',
-          'tools/decompile_game.py', 'tools/build_game.py', 'tools/build_tools.json', 'tools/make_appimage.sh', 'tools/release_linux.sh', 'tools/export_public.py', 'tools/ghidra/*', 'tools/c2rs_in/glslots.tsv',
-          'tools/c2rs_tests/*']
+          'tools/decompile_game.py', 'tools/build_game.py', 'tools/own_tools.py', 'tools/test_own_tools.py', 'tools/test_build_files.py', 'tools/build_tools.json', 'tools/make_appimage.sh', 'tools/release_linux.sh', 'tools/export_public.py', 'tools/ghidra/*', 'tools/c2rs_in/glslots.tsv',
+          'tools/c2rs_tests/*', 'tools/edition.py', 'tools/edition_map.py', 'tools/editions/*']
 RULES = {
     # Ghidra's labels of the game's code and data (FUN_/DAT_/PTR_/LAB_ + address): the public tree uses bare addresses
     'label': re.compile(r'\b_?(?:thunk_)?(?:FUN|DAT|PTR|LAB|EXT|SUB|switchD|caseD)_(?:\w+_)?[0-9a-fA-F]{6,8}\b'),
@@ -72,8 +72,12 @@ def reason(rel, gen):
     return None
 
 
-# files that hold addresses, widths and hashes only: every line of them must match this grammar (hotfix 0.2.4)
-GRAMMAR = {
+# the edition files hold addresses and primitive types only (tools/edition.py): every line of them must match this grammar
+EDITION_GRAMMAR = {
+    'tools/editions/*.pins.tsv': re.compile(r'(#.*|data [0-9a-f]{8} [124-]|func [+-][0-9a-f]{8})?'),
+    'tools/editions/*.tsv': re.compile(r'(#.*|blk\t[0-9a-f]{8}\t[0-9a-f]{8}\t[0-9a-f]+|ptr\t[0-9a-f]{8}\t[0-9a-f]{8}|'
+                                       r'iat\t[0-9a-f]{8}\t[0-9a-f]{8}\t[A-Z0-9_.]+![A-Za-z0-9_#]+)?'),
+    'tools/editions/*.sha256': re.compile(r'([0-9a-f]{64}  [\w./-]+)?'),
     'tools/ghidra/pins.txt': re.compile(r'(#.*|data [0-9a-f]{8} [124-]|func [+-][0-9a-f]{8})?'),
     'tools/ghidra/decomp.sha256': re.compile(r'([0-9a-f]{64}  (?:dec[235]n?/(?:[0-9a-f]{8}\.c)?|globaltypes\.tsv|scripts/gl_protos\.txt))?'),
 }
@@ -82,11 +86,14 @@ GRAMMAR = {
 def lint(outdir, files):
     found, names = collections.defaultdict(list), names_rule()
     for rel in files:
-        gram = GRAMMAR.get(rel)
+        gram = next((rx for p, rx in EDITION_GRAMMAR.items() if fnmatch.fnmatch(rel, p)), None)
         if gram is not None:
             for n, line in enumerate(open(os.path.join(outdir, 'port4', rel), encoding='utf-8').read().split('\n'), 1):
                 if not gram.fullmatch(line) or any(rx.search(line) for rx in list(RULES.values()) + [names]):
-                    found['grammar'].append((rel, n, line.strip()[:120]))
+                    found['edition'].append((rel, n, line.strip()[:120]))
+            continue
+        if rel.startswith('tools/editions/'):
+            found['edition'].append((rel, 0, 'not an edition map, pin or manifest file'))
             continue
         raw = open(os.path.join(outdir, 'port4', rel), 'rb').read()
         try:

@@ -8,18 +8,46 @@ use sim::gatehost::*;
 use sim::Sim;
 use render::{glhost::GlHost, renderhost::RenderHost};
 
+/// PRESENTLOG=1 (diagnostic, 2026-12-02): wgpu's own lines about the surface (the present mode it resolved from
+/// AutoVsync / AutoNoVsync, the configuration), which it writes only through the `log` crate
+struct PresentLog;
+impl log::Log for PresentLog {
+    fn enabled(&self, m: &log::Metadata) -> bool { m.target().starts_with("wgpu") }
+    fn log(&self, r: &log::Record) {
+        if !self.enabled(r.metadata()) { return; }
+        let t = r.args().to_string();
+        if t.contains("present") || t.contains("surface") || t.contains("Surface") { eprintln!("[presentlog] {}: {t}", r.target()); }
+    }
+    fn flush(&self) {}
+}
+static PRESENT_LOG: PresentLog = PresentLog;
 fn main() {
+    if sim::env_var!("PRESENTLOG").is_ok() && log::set_logger(&PRESENT_LOG).is_ok() { log::set_max_level(log::LevelFilter::Trace); }
     // PLAN 7d: port.cfg in the save folder fills the option variables not set in the environment (first, before threads)
+    // the toggles: ENHANCE=0 (tests) keeps the original for everything; otherwise the settings fill them (presets)
+    let player = sim::env_var!("ENHANCE").as_deref() != Ok("0");
+    sim::features::boot(player);
     let _settings = render::settings::apply_boot();
+    if !player { sim::features::boot(false); }
     render::menuhost::LAYOUT.store(_settings.button_layout & 3, std::sync::atomic::Ordering::Relaxed);   // the button layout (port.cfg)
     render::glhost::PS1.store(sim::env_var!("PRESET").as_deref() == Ok("ps1"), std::sync::atomic::Ordering::Relaxed);   // PLAN 7c
-    render::menudraw::ENHANCE.store(sim::env_var!("ENHANCE").as_deref() != Ok("0"), std::sync::atomic::Ordering::Relaxed);   // texture replacements (ENHANCE=0: originals)
     let a: Vec<String> = std::env::args().collect();
     // review fix (Claude): the documented defaults
     // argv: [<recording.rnsc>] [<command line>]. With a recording the machine profile is its step-0 record (tests,
     // replays: byte-identical boots); without one it is built from this machine (release; advisor 2026-11-27)
     let rec_path = a.get(1).filter(|p| p.ends_with(".rnsc")).cloned();
-    let cmdline = a.get(if rec_path.is_some() { 2 } else { 1 }).cloned().unwrap_or("bugs.exe /B04 /OPENGL /no_skip".into());
+    let mut cmdline = a.get(if rec_path.is_some() { 2 } else { 1 }).cloned().unwrap_or("bugs.exe /B04 /OPENGL /no_skip".into());
+    // the language screen (hand-written 2026-11-30): when it is due (settings: Original never, Modern the first start,
+    // the PS1 look every start) and the launcher converted LANGUAGE.BZE from the player's PS1 disc, the game starts
+    // without its level argument: the exe then loads level 2, the PS1's language screen, and the title after it
+    {
+        let game = std::path::PathBuf::from(sim::env_var!("GAMEDIR").unwrap_or("../run/game/bin".into())).parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let saved = render::settings::saves_dir().is_some_and(|d| d.join("config.pc").is_file());
+        if game.join("ps1lang").join("language.bze").is_file() && _settings.language_screen_due(saved) {
+            cmdline = cmdline.split(' ').filter(|w| !(w.len() >= 2 && w[..2].eq_ignore_ascii_case("/b"))).collect::<Vec<_>>().join(" ");
+            eprintln!("language screen: {cmdline}");
+        }
+    }
     let pad = vec![];
     let rec_prof = rec_path.map(|p| {
         let mut f = std::io::BufReader::with_capacity(1 << 22, std::fs::File::open(&p).expect("recording"));
@@ -88,7 +116,7 @@ fn main() {
         render_join = Some(std::thread::spawn(move || render_thread(h2, w as u32, h as u32, slots2, wide0, grx, crx, hz)));
         GlHost::new(&slots, None)
     } else {
-        let mut r = unsafe { retro_gl11::render::GlRenderer::new_window(backend(), handles, w as u32, h as u32, true) }.expect("renderer");
+        let mut r = unsafe { open_renderer(handles, w as u32, h as u32, true) };
         apply_aa(&mut r);
         GlHost::new(&slots, Some(r))
     };
@@ -117,6 +145,15 @@ fn main() {
     // PROFILEHOST=1 (test aid): the host profile with the recording's screen size, for boot-identity checks
     let rec_prof = match (rec_prof, sim::env_var!("PROFILEHOST").is_ok()) { (Some(p), true) => Some(render::profile::Profile::from_host(p.screen, render::profile::host_cpu_mhz())), (p, _) => p };
     let prof = rec_prof.unwrap_or_else(|| render::profile::Profile::from_host(render::sdlwin::with(|w| w.display_size()).unwrap_or((0, 0)), render::profile::host_cpu_mhz()));
+    // module 7 (2026-11-24; set before the boot since 2026-11-30: the boot reads config.pc, so a written one is used at the
+    // next start - the language screen's choice): saves and settings the game writes go to $RENOWHERE_SAVES or $XDG_DATA_HOME/renowhere/saves
+    // (default ~/.local/share/renowhere/saves), never into the game folder; SAVES=0 = off (writes dropped)
+    if sim::env_var!("SAVES").as_deref() != Ok("0") {
+        let d = sim::env_var!("RENOWHERE_SAVES").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+            sim::env_var!("XDG_DATA_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::PathBuf::from(sim::env_var!("HOME").unwrap_or(".".into())).join(".local/share")).join("renowhere/saves") });
+        eprintln!("saves: {}", d.display());
+        host.io.save_dir = Some(d);
+    }
     let r = host.boot(&mut mem, &prof, &cmdline);
     eprintln!("boot -> {r:#x} cow {}", sim::pages::COW_COPIES.load(std::sync::atomic::Ordering::Relaxed));
     if r == 0 {
@@ -136,14 +173,6 @@ fn main() {
     // FADEIN=<seconds> (default 1.0 since the user found 0.4 too subtle; 0 = off, the original's instant pop-in): objects that come into view fade in
     let fade_s = sim::env_var!("FADEIN").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(-1.0);   // < 0: BBLIT's fade-in (render/src/fadein.rs) instead
     if fade_s > 0.0 { host.io.fade = Some(render::loadio::Fade { secs: fade_s, ..Default::default() }); }
-    // module 7 (2026-11-24): saves and settings the game writes go to $RENOWHERE_SAVES or $XDG_DATA_HOME/renowhere/saves
-    // (default ~/.local/share/renowhere/saves), never into the game folder; SAVES=0 = off (writes dropped)
-    if sim::env_var!("SAVES").as_deref() != Ok("0") {
-        let d = sim::env_var!("RENOWHERE_SAVES").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-            sim::env_var!("XDG_DATA_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::PathBuf::from(sim::env_var!("HOME").unwrap_or(".".into())).join(".local/share")).join("renowhere/saves") });
-        eprintln!("saves: {}", d.display());
-        host.io.save_dir = Some(d);
-    }
     host.io.quad_fix = sim::env_var!("QUADFIX").as_deref() != Ok("0");   // pop-in: quads with one half facing the camera stay
     let pad_rec_path = sim::env_var!("PADREC").ok();
     if pad_rec_path.is_some() { host.io.pad_rec = Some(Vec::new()); host.io.pad_lv = Some(Vec::new()); }
@@ -192,7 +221,6 @@ fn main() {
     // audio thread (advisor 2026-11-26, root cause RC2): the game thread sends the DirectSound buffers' stores, written
     // regions and voice states once per step (render::dsmix::Sender); this thread keeps copies and mixes them on the real
     // clock into a retro-audio stream on the SDL3 output, so a slow or stalled step no longer silences the sound
-    use retro_audio::backend::{AudioOutput, Sdl3Output};
     let (tx, rx) = std::sync::mpsc::channel::<Vec<render::dsmix::DsEvent>>();
     let audio_quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let audio_join = {
@@ -200,10 +228,9 @@ fn main() {
         std::thread::Builder::new().name("audio".into()).spawn(move || -> Vec<f32> {
             let dump_on = sim::env_var!("AUDIODUMP").is_ok();
             let dump = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
-            let Ok(mut o) = Sdl3Output::open_default_at(44100) else { eprintln!("no audio output"); return Vec::new() };
-            let rate = o.format().sample_rate;
-            let (mut eng, mixer) = retro_audio::engine::Engine::new(retro_audio::engine::EngineConfig { sample_rate: rate, ..Default::default() });
-            if o.start(mixer).is_err() { eprintln!("audio output did not start"); return Vec::new(); }
+            // the output stays alive (and playing) while `_o` lives
+            let Some((_o, mut eng)) = start_audio() else { return Vec::new() };
+            let ring = render::dsmix::stream_ring(_o.device_frames());
             let mut mirror = render::dsmix::Mirror::new();
             let mute = sim::env_var!("MUTE").is_ok();
             let d2 = dump.clone();
@@ -215,10 +242,21 @@ fn main() {
                 if mute { out.iter_mut().for_each(|x| *x = 0.0); }
                 out.len() / 2
             };
-            if let Err(e) = eng.play_stream(src, retro_audio::buffer::Channels::Stereo, 44100, 4096, retro_audio::engine::PlayOptions::default()) {
-                eprintln!("audio stream: {e}"); return Vec::new();
+            // the stream ring: the mix runs this far ahead of the output (render::dsmix::STREAM_RING; 4096 before 0.3.0)
+            let voice = match eng.play_stream(src, retro_audio::buffer::Channels::Stereo, 44100, ring, retro_audio::engine::PlayOptions::default()) {
+                Ok(v) => v,
+                Err(e) => { eprintln!("audio stream: {e}"); return Vec::new(); }
+            };
+            let lat = sim::env_var!("AUDIOLAT").ok();
+            let (mut last, mut fill) = (std::time::Instant::now(), (usize::MAX, 0usize));
+            while !quit.load(std::sync::atomic::Ordering::Relaxed) {
+                eng.update();
+                // AUDIOLAT: per second the stream ring's fill range and its underrun frames so far
+                if lat.is_some() { if let Some(r) = eng.stream_ring(voice) { let a = r.available(); fill = (fill.0.min(a), fill.1.max(a));
+                    if last.elapsed().as_secs() >= 1 { eprintln!("[audiolat] ring fill {}..{} frames, underrun frames {}", fill.0, fill.1, r.underrun_frames()); fill = (usize::MAX, 0); last = std::time::Instant::now(); } } }
+                std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            while !quit.load(std::sync::atomic::Ordering::Relaxed) { eng.update(); std::thread::sleep(std::time::Duration::from_millis(2)); }
+            if let (Some(path), Some(p)) = (lat.as_ref(), AUDIO_PROBE.get()) { let _ = p.write_csv(std::path::Path::new(path)); eprintln!("[audiolat] probe written to {path}"); }
             drop(eng);
             let v = std::mem::take(&mut *dump.lock().unwrap()); v
         }).ok()
@@ -280,8 +318,16 @@ fn main() {
         render::sdlwin::STEP.store(calls, std::sync::atomic::Ordering::Relaxed);
         // FORCELEVEL=<call>:<level hex> (test aid, 2026-11-25): at that main-loop call, request a level change as a level
         // exit does (0x4384a0: game+0x10000 = level, 0x4b39bc = 1), e.g. to enter Nowhere from a directly booted level
-        if let Ok(v) = sim::env_var!("FORCELEVEL") { if let Some((c, l)) = v.split_once(':') { if c.parse::<u32>().ok() == Some(calls) {
+        // (2026-12-01: also a list <call>:<level>,<call>:<level>,... for a scripted tour of several loads)
+        if let Ok(v) = sim::env_var!("FORCELEVEL") { for (c, l) in v.split(',').filter_map(|e| e.split_once(':')) { if c.parse::<u32>().ok() == Some(calls) {
             let g = mem.u32(0x52fd00); if g != 0 { mem.set_u32(g + 0x10000, u32::from_str_radix(l, 16).unwrap_or(3)); mem.set_u16(0x4b39bc, 1); eprintln!("[forcelevel] call {calls} -> level {l}"); } } } }
+        // PAUSEAT=<call> (test aid, 2026-12-01): at that main-loop call, the pause request Esc makes (0x4b1908 = 1)
+        if sim::env_var!("PAUSEAT").ok().and_then(|v| v.parse::<u32>().ok()) == Some(calls) { mem.set_u32(0x4b1908, 1); eprintln!("[pauseat] call {calls}"); }
+        // CLOSEAT=<call>:back|confirm (test aid, 2026-12-01): at that main-loop call, close the port pause menu as Esc / B /
+        // Start (back) or Continue (confirm) do
+        if let Some((c, how)) = sim::env_var!("CLOSEAT").ok().and_then(|v| v.split_once(':').map(|(a, b)| (a.parse::<u32>().ok(), b.to_string()))) {
+            if c == Some(calls) { render::menuhost::test_nav(&mut host, &mut mem, how == "back"); eprintln!("[closeat] call {calls} {how}"); }
+        }
         // DUMPSTEP=<call>[,<call>...]:<dir> (2026-11-25): the game's memory at the start of those main-loop calls (dir/step_N.dump)
         if let Ok(v) = sim::env_var!("DUMPSTEP") { if let Some((l, d)) = v.split_once(':') { if l.split(',').any(|x| x.parse::<u32>().ok() == Some(calls)) {
             let _ = std::fs::create_dir_all(d); let p = format!("{d}/step_{calls}.dump"); mem.dump(&p); eprintln!("[dumpstep] {p}"); } } }
@@ -372,7 +418,12 @@ fn main() {
     let elapsed = started.elapsed();
     if let Some(c) = ctl_tx.as_ref() { let _ = c.send(Ctl::Quit); }
     if let Some(j) = render_join.take() { let _ = j.join(); }
-    eprintln!("main loop iterations: {calls}, frames shown: {}, elapsed: {:.3}s, game run flag 0x45f2b0 = {}, window quit = {:?}", host.gl.swaps, elapsed.as_secs_f64(), mem.u32(0x45f2b0), render::sdlwin::with(|w| w.quit()));
+    // "presents": calls that reached the swapchain, either thread (a blocking vsync present is one shown frame); "game
+    // swaps": the game's wglSwapBuffers calls, which in the threaded path are snapshot sends, not presents (DM 2026-12-02)
+    let pr: [u64; 3] = std::array::from_fn(|i| render::glhost::PRESENTS[i].load(std::sync::atomic::Ordering::Relaxed));
+    let secs = elapsed.as_secs_f64().max(1e-9);
+    eprintln!("main loop iterations: {calls}, presents: {} ({:.1}/s, call avg {:.2} ms, max {:.1} ms), game swaps: {}, elapsed: {:.3}s, game run flag 0x45f2b0 = {}, window quit = {:?}",
+        pr[0], pr[0] as f64 / secs, pr[1] as f64 / pr[0].max(1) as f64 / 1e6, pr[2] as f64 / 1e6, host.gl.swaps, secs, mem.u32(0x45f2b0), render::sdlwin::with(|w| w.quit()));
     // the renderer, then the window, then exit (close_window; N150 run3b: exit 0 once the window is dropped first)
     close_window(host);
 }
@@ -397,7 +448,16 @@ fn apply_aa(r: &mut retro_gl11::render::GlRenderer) {
     let num = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(d).max(1);
     let post = match sim::env_var!("POSTAA").unwrap_or_default().to_ascii_lowercase().as_str() {
         "fxaa" => PostAa::Fxaa, "smaa" => PostAa::Smaa, _ => PostAa::None };
-    let cfg = OutputConfig { scale: retro_wgpu::ScaleMode::Stretch, msaa: num("MSAA", 4), supersample: num("SSAA", 1), post, dither15: render::glhost::PS1.load(std::sync::atomic::Ordering::Relaxed) && sim::env_var!("DITHER").as_deref() != Ok("0"), ..Default::default() };   // PS1 preset: 15-bit + dither (PLAN 7c)
+    // widescreen off (Original): the 4:3 picture keeps its shape with bars at the sides (2026-11-30: it was stretched)
+    let scale = if sim::env_var!("WIDE").as_deref() == Ok("0") { retro_wgpu::ScaleMode::Fit } else { retro_wgpu::ScaleMode::Stretch };
+    #[allow(unused_mut)]
+    let mut cfg = OutputConfig { scale, msaa: num("MSAA", 4), supersample: num("SSAA", 1), post, dither15: render::glhost::PS1.load(std::sync::atomic::Ordering::Relaxed) && sim::env_var!("DITHER").as_deref() != Ok("0"), ..Default::default() };   // PS1 preset: 15-bit + dither (PLAN 7c)
+    // FSR=<render scale %> (experiment, local retro-gl11/retro-wgpu only): the scene renders smaller, FSR 1 upscales it
+    #[cfg(feature = "a2c")]
+    if let Some(p) = std::env::var("FSR").ok().and_then(|v| v.parse::<u32>().ok()).filter(|p| (25..=100).contains(p)) {
+        cfg.render_scale = p as f32 / 100.0;
+        cfg.fsr = true;
+    }
     r.set_output(cfg, &mut None);
     eprintln!("[aa] msaa {} ssaa {} post {:?}", cfg.msaa, cfg.supersample, cfg.post);
 }
@@ -413,12 +473,24 @@ unsafe impl Send for SendHandles {}
 /// BBLIT pacer.c bb_pacer_swapped (M4f): the display's vblank period measured from swap returns (the lowest cluster of
 /// 16 intervals 2..40 ms, then smoothed by 1/16), and a smoothed vblank grid (phase pulled by 1/8 of the error); a mode
 /// change (120 rejected intervals, or 8 grid misses) restarts the capture. Times in seconds.
-/// the renderer API: RENDERER=vulkan (default) / dx12 (Windows) / gl
-fn backend() -> retro_wgpu::Backend {
-    let b = match sim::env_var!("RENDERER").unwrap_or("vulkan").to_ascii_lowercase().as_str() { "dx12" | "d3d12" => retro_wgpu::Backend::Dx12, "gl" | "opengl" => retro_wgpu::Backend::Gl, _ => retro_wgpu::Backend::Vulkan };
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| eprintln!("[renderer] {b:?}"));
-    b
+/// the renderer APIs to try, in order (DM 2026-12-02, GTX 1060 report: Vulkan on Windows is a known limit there):
+/// RENDERER=vulkan / dx12 / gl names one (no fallback); otherwise retro-wgpu's order for the platform, Windows DX12,
+/// Vulkan, GL, elsewhere Vulkan, GL
+fn backend_order(env: Option<&str>, windows: bool) -> Vec<retro_wgpu::Backend> {
+    use retro_wgpu::Backend::*;
+    if let Some(b) = env.and_then(retro_wgpu::Backend::parse) { return vec![b]; }
+    if windows { vec![Dx12, Vulkan, Gl] } else { vec![Vulkan, Gl] }
+}
+/// the window's renderer on the first API that comes up; the log names it and every failed one before it
+unsafe fn open_renderer(handles: retro_wgpu::present::WindowHandles, w: u32, h: u32, vsync: bool) -> retro_gl11::render::GlRenderer {
+    let mut errs = Vec::new();
+    for b in backend_order(sim::env_var!("RENDERER").ok(), cfg!(windows)) {
+        match unsafe { retro_gl11::render::GlRenderer::new_window(b, handles, w, h, vsync) } {
+            Ok(r) => { eprintln!("[renderer] {b:?}{}", if errs.is_empty() { String::new() } else { format!(" (fallback; failed: {})", errs.join("; ")) }); return r; }
+            Err(e) => errs.push(format!("{b:?}: {e}")),
+        }
+    }
+    panic!("renderer: no graphics API came up ({})", errs.join("; "));
 }
 /// BBLIT P27's per-second stage times: (sum, max, count) for prep, upload, draw, present
 struct P27S { t: std::time::Instant, frames: u32, s: [(f32, f32, u32); 4] }
@@ -548,7 +620,7 @@ fn bb_prepare(a: &Option<Box<render::bbsnap::Snapshot>>, b: &mut render::bbsnap:
     mark("hud");
     lists.title_scan(b, b.level);
     mark("title");
-    lists.dc_scan(b, b.build, kb.as_ref(), cfg.decals != 0);
+    lists.dc_scan(b, b.build, kb.as_ref(), cfg.decals != 0 && sim::features::on(sim::features::Feature::Decals));   // the Decals toggle
     fadein.scan(b, b.build, b.level_gen, sa.is_some(), pair.cam_cut, ka.as_ref().zip(kb.as_ref()), 1.0 / b.fcull.max(1e-6) * hud_k);
     mark("dc+fade");
     let has_a = sa.is_some();
@@ -561,6 +633,23 @@ fn bb_prepare(a: &Option<Box<render::bbsnap::Snapshot>>, b: &mut render::bbsnap:
     let inp = render::bbgpu::UploadIn { pair: &pair_fn, ka: ka.as_ref(), kb: kb.as_ref(), cam_cut: pair.cam_cut, ghost_on: cfg.ghost != 0,
         trans_mode: cfg.trans_mode, fade_in: cfg.fade_in != 0, title_logo: cfg.title_logo, hud_k, frame, variant_mode: &vm };
     lists.build(ra.filter(|_| has_a), b, fadein, &inp, up);
+    // PARTLOG=1 (diagnostics, 2026-11-30 "sinking" check): every 60th build, the player's primitives with their list,
+    // tag, flags, state, depth and fade, to see whether the feet reach the lists
+    if sim::env_var!("PARTLOG").is_ok() && b.build % 60 == 0 {
+        for (i, p) in b.prims.iter().enumerate() {
+            let v0 = &b.verts[p.first as usize];
+            let near_feet = !b.pu_parts.contains(&v0.obj) && b.verts[p.first as usize..p.first as usize + p.nverts as usize].iter()
+                .any(|v| v.z < -1450.0 && v.z > -1650.0 && v.y > -40.0 && v.y < 40.0);
+            if !b.pu_parts.contains(&v0.obj) && !near_feet { continue; }
+            let vs = &b.verts[p.first as usize..p.first as usize + p.nverts as usize];
+            let (ylo, yhi) = vs.iter().fold((f32::MAX, f32::MIN), |(a, c), v| (a.min(v.y), c.max(v.y)));
+            let (zlo, zhi) = vs.iter().fold((f32::MAX, f32::MIN), |(a, c), v| (a.min(v.z), c.max(v.z)));
+            let st = &b.states[p.state as usize];
+            eprintln!("[part] build {} prim {i} obj {:#x} tag {} fl {} state {} caps {:#x} dfunc {:#x} list {} nv {} y {:.1}..{:.1} z {:.2}..{:.2} fade {:.2}",
+                b.build, v0.obj, v0.tag, v0.fl, p.state, st.caps, st.dfunc, lists.prim_list(b, i, cfg.trans_mode, &vm), p.nverts, ylo, yhi, zlo, zhi,
+                fadein.fade(b.build, v0, cfg.fade_in != 0));
+        }
+    }
     mark("build");
     if let Some(r) = gl.r.as_mut() { let (gpu, rr, _, _, _) = r.host_draw(); draw.upload(gpu, rr, up); }
     mark("upload");
@@ -595,7 +684,7 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
     // frame rate (port.cfg fps / vsync -> FPS / VSYNC; the pause menu's Frame rate row changes them live via RATE_REQ)
     let fps0: i32 = sim::env_var!("FPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
     let mut vsync = sim::env_var!("VSYNC").as_deref() != Ok("0") && sim::env_var!("NOVSYNC").is_err();
-    let mut r = unsafe { retro_gl11::render::GlRenderer::new_window(backend(), h.0, w, hh, vsync) }.expect("renderer");
+    let mut r = unsafe { open_renderer(h.0, w, hh, vsync) };
     apply_aa(&mut r);
     // plan item 11: BBLIT presents with one queued frame. FRAMELAT=<n> / NOVSYNC=1 (diagnostics, N150 Vulkan at ~30/s)
     r.set_frame_latency(sim::env_var!("FRAMELAT").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
@@ -903,5 +992,143 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
         if drew { let now = std::time::Instant::now(); if let Some(l) = last_draw { gaps.push(now.duration_since(l).as_secs_f32() * 1000.0); } last_draw = Some(now); }
         if !plain && !drew { std::thread::sleep(std::time::Duration::from_millis(1)); }
         if let (Some(p), true) = (dump.as_ref(), nframes == 300) { if let Some((fw, fh, px)) = host.gl.last_frame.take() { let _ = std::fs::write(format!("{p}_{fw}x{fh}.rgba"), &px); eprintln!("RTDUMP {p} {fw}x{fh}"); } host.gl.capture = false; }
+    }
+}
+
+/// the SDL3 audio output, started (N150 2026-12-01: "audio output did not start" with WASAPI and DirectSound, SDL's
+/// reason not logged): the default device at 44100 Hz, else at its own rate, else the same on every other audio driver
+/// (not dummy / disk); each failure logs SDL's error, the first also the playback devices. None = the game plays silent
+/// (the game thread ignores the closed channel). Local-model draft, review fixes by Claude (mutable output, no unwrap,
+/// owned driver names, the first attempt leaves SDL's driver choice alone).
+/// the AUDIOLAT probe (diagnostics), attached in start_audio
+static AUDIO_PROBE: std::sync::OnceLock<std::sync::Arc<retro_audio::probe::ProbeLog>> = std::sync::OnceLock::new();
+
+fn start_audio() -> Option<(retro_audio::backend::Sdl3Output, retro_audio::engine::Engine)> {
+    use retro_audio::backend::{AudioOutput, Sdl3Output};
+    use std::ffi::CString;
+
+    let mut devices_logged = false;
+
+    // Try default driver first
+    let drivers = [None]
+        .into_iter()
+        .chain((0..unsafe { sdl3_sys::audio::SDL_GetNumAudioDrivers() })
+            .filter_map(|i| {
+                let driver = unsafe { sdl3_sys::audio::SDL_GetAudioDriver(i) };
+                if driver.is_null() {
+                    None
+                } else {
+                    let driver_str = unsafe { std::ffi::CStr::from_ptr(driver) }.to_string_lossy().into_owned();
+                    if driver_str == "dummy" || driver_str == "disk" {
+                        None
+                    } else {
+                        Some(Some(driver_str))
+                    }
+                }
+            }));
+
+    for driver_opt in drivers {
+        let driver_name = match &driver_opt {
+            Some(name) => {
+                let Ok(cname) = CString::new(name.as_str()) else { continue };
+                // override: an SDL_AUDIO_DRIVER from the environment would win over a normal hint
+                unsafe { sdl3_sys::hints::SDL_SetHintWithPriority(sdl3_sys::hints::SDL_HINT_AUDIO_DRIVER, cname.as_ptr(), sdl3_sys::hints::SDL_HINT_OVERRIDE) };
+                name.clone()
+            }
+            None => "default".to_string(),
+        };
+
+        // Try two opening attempts per driver
+        for &rate in &[44100u32, 0] {
+            let output = match rate {
+                0 => Sdl3Output::open_default(),
+                _ => Sdl3Output::open_default_at(rate),
+            };
+
+            let mut output = match output {
+                Ok(output) => output,
+                Err(e) => {
+                    eprintln!("[audio] open failed (driver {driver_name}): {e}");
+                    continue;
+                }
+            };
+
+            let sample_rate = output.format().sample_rate;
+            let (engine, mixer) = retro_audio::engine::Engine::new(
+                retro_audio::engine::EngineConfig {
+                    sample_rate,
+                    ..Default::default()
+                }
+            );
+
+            // AUDIOLAT=<csv> (diagnostics, 2026-12-02 audio delay): retro-audio's SDL3 probe (per callback: the SDL queue
+            // before it, the frames rendered) is written to <csv> at exit
+            if sim::env_var!("AUDIOLAT").is_ok() {
+                let p = retro_audio::probe::ProbeLog::new(1, 1 << 16);
+                output.set_probe(p.clone());
+                let _ = AUDIO_PROBE.set(p);
+                eprintln!("[audiolat] device period {:?} frames, stream ring {} frames", output.device_frames(), render::dsmix::stream_ring(output.device_frames()));
+            }
+            match output.start(mixer) {
+                Ok(()) => {
+                    let current_driver = unsafe {
+                        let ptr = sdl3_sys::audio::SDL_GetCurrentAudioDriver();
+                        if ptr.is_null() {
+                            "unknown".to_string()
+                        } else {
+                            std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                        }
+                    };
+                    eprintln!("[audio] {current_driver} at {sample_rate} Hz");
+                    return Some((output, engine));
+                }
+                Err(e) => {
+                    eprintln!("[audio] start failed (driver {driver_name}, {sample_rate} Hz): {e}");
+                    {
+                        if !devices_logged {
+                            devices_logged = true;
+                            let mut count = 0;
+                            let devices = unsafe { sdl3_sys::audio::SDL_GetAudioPlaybackDevices(&mut count) };
+                            if !devices.is_null() {
+                                for i in 0..count {
+                                    let id = unsafe { *devices.add(i as usize) };
+                                    let name = unsafe {
+                                        let ptr = sdl3_sys::audio::SDL_GetAudioDeviceName(id);
+                                        if ptr.is_null() {
+                                            "unknown".to_string()
+                                        } else {
+                                            std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                                        }
+                                    };
+                                    eprintln!("[audio] device {}: {name}", id.0);
+                                }
+                                unsafe { sdl3_sys::stdinc::SDL_free(devices as *mut std::ffi::c_void) };
+                            }
+                        }
+                    }
+                    drop(output);
+                }
+            }
+        }
+    }
+
+    eprintln!("audio output did not start: the game plays silent");
+    unsafe { sdl3_sys::hints::SDL_ResetHint(sdl3_sys::hints::SDL_HINT_AUDIO_DRIVER) };
+    None
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::backend_order;
+    use retro_wgpu::Backend::*;
+    #[test]
+    fn order_per_platform_and_override() {
+        assert_eq!(backend_order(None, true), vec![Dx12, Vulkan, Gl]);
+        assert_eq!(backend_order(None, false), vec![Vulkan, Gl]);
+        assert_eq!(backend_order(Some("VULKAN"), true), vec![Vulkan]);
+        assert_eq!(backend_order(Some("d3d12"), true), vec![Dx12]);
+        assert_eq!(backend_order(Some("gl"), false), vec![Gl]);
+        // an unknown name: the platform's order, as if unset
+        assert_eq!(backend_order(Some("metal"), true), vec![Dx12, Vulkan, Gl]);
     }
 }

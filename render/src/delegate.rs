@@ -73,6 +73,7 @@ impl OutsideB for RenderHost {
     fn command_line(&mut self, mem: &mut Mem) -> u32 { self.r_command_line(mem) }
     fn qpf_at(&mut self, mem: &mut Mem, addr: u32) { self.r_qpf_at(mem, addr) }
     fn lang_id(&mut self, mem: &mut Mem) -> u32 { self.r_lang_id(mem) }
+    fn oem_key_scan(&mut self, mem: &mut Mem, ch: u32) -> u32 { self.r_oem_key_scan(mem, ch) }
     fn input_init(&mut self, mem: &mut Mem) { self.r_input_init(mem) }
     fn gl_probe(&mut self, mem: &mut Mem) -> u32 { self.r_gl_probe(mem) }
     fn machine_probe(&mut self, mem: &mut Mem) { self.r_machine_probe(mem) }
@@ -98,7 +99,15 @@ impl OutsideB for RenderHost {
     fn menu_cond(&mut self, mem: &mut Mem, id: u8) -> Option<u32> { self.r_menu_cond(mem, id) }
     fn draw_dist(&mut self, mem: &mut Mem, d: i32) -> i32 { self.r_draw_dist(mem, d) }
     fn screen_x(&mut self, mem: &mut Mem) -> i32 { self.r_screen_x(mem) }
+    /// HOST_PC_GRADE: the OpenGL path's colour grading of texture uploads (0x420960): off for the "PS1 texture colours" fix
+    /// (Modern; the PS1 has no such step, user hub item 2026-12-02) and in the PS1 base (ps1-extras); 1 = the original
+    fn pc_grade(&mut self, _mem: &mut Mem) -> i32 {
+        let ps1 = crate::settings::PS1_EXTRAS && crate::glhost::PS1.load(std::sync::atomic::Ordering::Relaxed);
+        if ps1 || sim::features::on(sim::features::Feature::Ps1TexColours) { 0 } else { 1 }
+    }
     fn quad_cull(&mut self, mem: &mut Mem) -> i32 { self.r_quad_cull(mem) }
+    /// the draw-list arena is reset: the PS1 semi-transparency modes of the old nodes end here (crate::ps1blend)
+    fn arena_reset(&mut self, _mem: &mut Mem) { crate::ps1blend::arena_reset() }
     fn fog_post(&mut self, mem: &mut Mem) { self.r_fog_post(mem) }
     fn pad_post(&mut self, mem: &mut Mem) { self.r_pad_post(mem) }
     fn quad_split(&mut self, mem: &mut Mem) -> u32 { self.r_quad_split(mem) }
@@ -126,5 +135,11 @@ impl OutsideB for RenderHost {
     fn sleep(&mut self, mem: &mut Mem, ms: u32) { self.r_sleep(mem, ms) }
     fn qpc(&mut self, mem: &mut Mem) { self.r_qpc(mem) }
     fn qpc_at(&mut self, mem: &mut Mem, addr: u32) { self.r_qpc_at(mem, addr) }
+    fn speech_stop(&mut self, mem: &mut Mem, s: u32) -> bool { self.r_speech_stop(mem, s) }
+    fn speech_open(&mut self, mem: &mut Mem, s: u32, _bytes: i32, _fd: u32) -> Option<u32> { self.r_speech_open(mem, s) }
+    fn speech_play(&mut self, mem: &mut Mem, s: u32) -> bool { self.r_speech_play(mem, s) }
+    fn speech_fill(&mut self, mem: &mut Mem, s: u32) -> Option<u32> { self.r_speech_fill(mem, s) }
+    fn speech_done(&mut self, mem: &mut Mem, s: u32) -> Option<u32> { self.r_speech_done(mem, s) }
+    fn speech_len(&mut self, mem: &mut Mem, lang: u32, id: u32) -> Option<u32> { self.r_speech_len(mem, lang, id) }
     fn pacer(&mut self, mem: &mut Mem) { self.r_pacer(mem) }
 }

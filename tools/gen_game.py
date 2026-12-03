@@ -51,7 +51,7 @@ SIM_FNS = [
     ('c2rs_in/004489f0', []),
     ('dec2/00448aa0', []),
     ('c2rs_in/004491c0', ['--global', '0x004b31c1=uint', '--global', '0x004b249c=ushort *']),
-    ('dec2/0043a880', ['--global', '0x004b3bc4=short *', '--global', '0x004b3248=ushort *', '--global', '0x004b3c20=short', '--global', '0x004b3bf4=short', '--global', '0x004b3bfc=short', '--global', '0x004efac0=short *', '--trace', '1']),
+    ('c2rs_in/0043a880', ['--global', '0x004b3bc4=short *', '--global', '0x004b3248=ushort *', '--global', '0x004b3c20=short', '--global', '0x004b3bf4=short', '--global', '0x004b3bfc=short', '--global', '0x004efac0=short *', '--trace', '1']),
     ('dec2/0044ba00', []),
     ('dec2/0044b4f0', []),
     ('dec2/004079e0', []),
@@ -222,11 +222,11 @@ RENDER_FNS = [
     ('dec3/00423490', []),
     ('dec3/004238e0', []),
     ('dec3/0040cda0', []),
-    ('dec3/00421770', []),
+    ('c2rs_in/00421770', []),   # HOST_PC_GRADE
     ('dec3/00421c70', []),
     ('dec3/00420b20', []),
     ('dec3/00420960', []),
-    ('dec3/fixed/00420d10', []),
+    ('c2rs_in/00420d10', []),   # make_00420d10.py (f32 sample slots, HOST_PC_GRADE)
     ('dec3/00421f50', []),
     ('dec3/fixed/00424ef0', []),
 ]
@@ -344,7 +344,7 @@ LOADER_FNS = [
     ('dec5/00401330', []),
     ('dec5/0041d900', []),
     ('dec5/0041d5e0', []),
-    ('dec5/0041e1e0', []),
+    ('dec5/fixed/0041e1e0', []),   # the speech language via the host (English speech)
     ('dec5/fixed/0041edb0', []),
     ('dec5/0041f620', []),
     ('dec5/0041e0e0', []),
@@ -409,7 +409,14 @@ def apply_patches():
         out = src_path(target)
         pats = ['tools/refpatches/%s.rp' % target] + sorted(glob.glob('tools/refpatches/%s.*.rp' % target))
         os.makedirs(os.path.dirname(out), exist_ok=True)
-        subprocess.run([PY, 'tools/refpatch.py', 'apply', DEC + '/' + base] + pats + [out], check=True)
+        r = subprocess.run([PY, 'tools/refpatch.py', 'apply', DEC + '/' + base] + pats + [out])
+        if r.returncode == 4:
+            # the decompile is not the release's here (Ghidra varies between runs / machines): exit 5, the build
+            # decompiles again; any other failure is a real error (no retry)
+            print('the decompile differs from the reference: no reference patch for %s' % base, flush=True)
+            sys.exit(5)
+        if r.returncode:
+            sys.exit('reference patch failed for %s (exit %d)' % (base, r.returncode))
         n += 1
     print('refpatch: %d inputs' % n)
 
@@ -505,6 +512,16 @@ def main():
     exe = os.path.abspath(a.exe) if os.path.isabs(a.exe) else a.exe
     JOBS = max(1, a.jobs)
     os.environ['PYTHONUTF8'] = '1'   # child Pythons read / write UTF-8 on every OS
+    sys.path.insert(0, 'tools'); import edition
+    ed = edition.identify(exe)
+    if ed is None:
+        sys.exit('unsupported bugs.exe: %s' % exe)
+    if edition.EDITIONS[ed][1]:   # another edition than US v1.6: c2rs reads its exe through the code-address map,
+        os.environ['C2RS_ADDRMAP'] = ed   # and a copy whose code pointers in .text are the US ones (same listing)
+        view = os.path.join(DEC, 'bugs.usview.exe')
+        print('US view of the exe: %d code pointers' % edition.write_us_view(exe, view, edition.AddrMap(ed)))
+        exe = view
+    print('edition: %s' % edition.EDITIONS[ed][2])
     os.environ['C2RS_OBJDUMP'] = pick_objdump()
     print('disassembler: %s' % os.environ['C2RS_OBJDUMP'])
     if not a.no_patch:
@@ -517,7 +534,7 @@ def main():
                         'render/src/gen_render.rs:crate::gen::,render/src/gen_loader.rs:crate::gen::', '--with-sim'],
                        check=True, stdout=subprocess.DEVNULL)
     if not a.only:
-        sys.exit(check_manifest())
+        sys.exit(check_manifest(manifest_of(ed)))
 
 
 # every file gen writes that the build reads: whole folders (any file, not only the expected names), so a missing or an
@@ -528,8 +545,14 @@ GENERATED = ['sim/src/gen/*', 'sim/src/gen/fns/*', 'render/src/gen_render.rs', '
 NOT_GENERATED = {'sim/src/gen/selftest.rs', 'sim/src/gen/fns'}
 
 
-def check_manifest():
-    """SHA-256 of every generated source vs tools/ghidra/gen.sha256 (the build ID = hash of that list). 0 = match."""
+def manifest_of(ed):
+    """the reference list of generated sources of an edition: US v1.6 tools/ghidra/gen.sha256, others
+    tools/editions/gen.<name>.sha256"""
+    return 'tools/ghidra/gen.sha256' if ed == 'us16' else 'tools/editions/gen.%s.sha256' % ed
+
+
+def check_manifest(ref='tools/ghidra/gen.sha256'):
+    """SHA-256 of every generated source vs the edition's reference list (the build ID = hash of that list). 0 = match."""
     import hashlib
     rows = []
     for pat in GENERATED:
@@ -539,7 +562,7 @@ def check_manifest():
             rows.append('%s  %s' % (hashlib.sha256(open(p, 'rb').read()).hexdigest(), p.replace(os.sep, '/')))
     got = '\n'.join(rows) + '\n'
     open('gen.sha256', 'w', newline='\n').write(got)
-    want = open('tools/ghidra/gen.sha256').read() if os.path.exists('tools/ghidra/gen.sha256') else ''
+    want = open(ref).read() if os.path.exists(ref) else ''
     bid = hashlib.sha256(got.encode()).hexdigest()[:16]
     if got == want:
         print('generated sources match the reference: build %s' % bid)

@@ -33,7 +33,8 @@ impl Default for BbCfg {
         // ps1_light: the PS1 brightness setting (renowhere.cfg ps1_light -> PS1LIGHT; 2026-11-27: was always 18, the setting
         // did nothing in gameplay); 0 = off, as BBLIT's remaster.ini ps1_light=0
         BbCfg { ps1_light: if sim::env_var!("PS1LIGHT").as_deref() == Ok("0") { 0 } else { 18 }, ps1_gain: 20, ps1_stp: 1, uv_centroid: 1, uv_clamp: 1, alpha_split: 1, fog: 1, fog_start: 75, fog_sharp: 25,
-                shadow_act: 25, trans_mode: 1, title_logo: 85, hud_aspect: 178, hud_edges: 1, ghost: 1, fade_in: 1, push_r: 50, decals: 1 }
+                // shadow_act: the late shadow pass (BBLIT 25); SHADOWACT=0 = the original shadows (settings: Shadows)
+                shadow_act: sim::env_var!("SHADOWACT").ok().and_then(|v| v.parse().ok()).unwrap_or(25), trans_mode: 1, title_logo: 85, hud_aspect: 178, hud_edges: 1, ghost: 1, fade_in: 1, push_r: 50, decals: 1 }
     }
 }
 const DC_BITS: u32 = 12;
@@ -363,18 +364,24 @@ pub struct GpuVert { pub pa: [f32; 3], pub pb: [f32; 3], pub uv: [f32; 4], pub c
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct GpuCmd { pub first: u32, pub count: u32, pub state: u16, pub abr: i8, pub trans: u8, pub wide: u8, pub uvin: u8,
     /// the player's own part (list 1): clears the late-shadow stencil (user-decided deviation 2026-11-27)
-    pub player: u8 }
+    pub player: u8,
+    /// floor layers (crate::bblayers): 0 = none, 1 = layer base (opaque), 2 = layer (translucent)
+    pub layer: u8,
+    /// the layer surface group of a base / layer command (1..=127), 0 otherwise
+    pub lgroup: u8 }
 
 pub const NLIST: usize = 6;
 
 /// the pair's buffers: vertices (B's, then the ghost faces'), indices, commands per list (list 5 = ghost faces, A's states)
 #[derive(Default)]
-pub struct Upload { pub verts: Vec<GpuVert>, pub idx: Vec<u32>, pub cmds: [Vec<GpuCmd>; NLIST] }
+pub struct Upload { pub verts: Vec<GpuVert>, pub idx: Vec<u32>, pub cmds: [Vec<GpuCmd>; NLIST],
+    /// per vertex its identity (snapshot obj << 16 | local; 0 = none), for crate::bblayers' per-face cache
+    pub vkeys: Vec<u64> }
 
 impl Upload {
     /// BBLIT gpu_cmd_add: extends the list's last command when it continues it with the same state
     pub fn cmd_add(&mut self, list: usize, first: u32, n: u32, state: u16, abr: i8, trans: bool, wide: bool, uvin: bool, player: bool) {
-        let c = GpuCmd { first, count: n, state, abr, trans: trans as u8, wide: wide as u8, uvin: uvin as u8, player: player as u8 };
+        let c = GpuCmd { first, count: n, state, abr, trans: trans as u8, wide: wide as u8, uvin: uvin as u8, player: player as u8, layer: 0, lgroup: 0 };
         if let Some(l) = self.cmds[list].last_mut() {
             if l.first + l.count == first && l.state == state && l.abr == abr && l.trans == c.trans && l.wide == c.wide && l.uvin == c.uvin && l.player == c.player { l.count += n; return; }
         }
@@ -430,6 +437,9 @@ impl Lists {
         let ka = if a.is_some() { inp.ka } else { kb };
         let pu_on = !b.pu_parts.is_empty() && ((b.pu_d[0] != 0.0 || b.pu_d[2] != 0.0) || a.is_some_and(|a| a.pu_d[0] != 0.0 || a.pu_d[2] != 0.0));
         let pda = a.map_or([0.0; 3], |a| a.pu_d);
+        let gdepth = sim::features::on(sim::features::Feature::GroundDepth);
+        if up.vkeys.len() < up.verts.len() { up.vkeys.resize(up.verts.len(), 0); }
+        let hud_ps1 = sim::features::on(sim::features::Feature::Ps1Hud);
         for (i, p) in b.prims.iter().enumerate() {
             let st = &b.states[p.state as usize];
             let o = &st.ortho;
@@ -446,6 +456,7 @@ impl Lists {
                     w = pu_shift(w, kb, &b.pu_d);
                     if let Some(uu) = u { u = Some(pu_shift(uu, ka, &pda)); }
                 }
+                up.vkeys[vi] = if v.obj != 0 { (v.obj as u64) << 16 | v.local as u64 } else { 0 };
                 let g = &mut up.verts[vi];
                 let n = ndc_xy(w[0] as f64, w[1] as f64, o);
                 g.pb = [n[0], n[1], w[2]];
@@ -460,14 +471,19 @@ impl Lists {
                     let anchor = self.hud_anchor.get(i).copied().unwrap_or(0);
                     if anchor != 0 {
                         let sh = (if anchor == 1 { inp.hud_k - inp.frame } else { inp.frame - inp.hud_k }) as f32;
-                        g.pa[0] = (g.pa[0] as f64 * inp.hud_k) as f32 + sh;
-                        g.pb[0] = (g.pb[0] as f64 * inp.hud_k) as f32 + sh;
+                        // PS1 HUD: BBLIT's x * hud_k expects the engine's 4:3 ortho (+-256); ours is the Hor+ one (+-341.5 at
+                        // 16:9), so the counters came out at 0.75 of their width and too far in. Measured against the 4:3
+                        // half width they keep the PS1's proportions and their distance to the 4:3 edge, moved to the frame's
+                        let k = if hud_ps1 { ((o[1] - o[0]) / ((o[3] - o[2]) * 4.0 / 3.0)).max(1.0) } else { 1.0 };
+                        g.pa[0] = (g.pa[0] as f64 * k * inp.hud_k) as f32 + sh;
+                        g.pb[0] = (g.pb[0] as f64 * k * inp.hud_k) as f32 + sh;
                     }
                     g.flags[0] = 0; g.flags[1] = 1;
                     g.sz[1] = ((-2.0 * w[2] as f64 - (o[5] + o[4])) / (o[5] - o[4])) as f32;
                     g.sz[0] = ((-2.0 * ub[2] as f64 - (o[5] + o[4])) / (o[5] - o[4])) as f32;
                 }
-                g.flags[2] = (v.tag == TAG_BB || plate) as u8;
+                // 2 = the PS1's 2x texture modulation (vertex / 128 against the PC's / 255) on the 3D HUD (bbvs.wgsl fs_bb)
+                g.flags[2] = if hud_ps1 && v.tag == TAG_HUD3D { 2 } else { (v.tag == TAG_BB || plate) as u8 };
                 g.flags[3] = (world && v.fl & crate::bbsnap::VF_NOFOG != 0) as u8 | ((list == 4) as u8) << 1;
                 g.fade = if world { fade.fade(b.build, &v, inp.fade_in) } else { 1.0 };
                 if world {
@@ -498,6 +514,10 @@ impl Lists {
             let ix = &mut up.idx[base as usize..(base + n) as usize];
             ix[0] = f; ix[1] = f + 1; ix[2] = f + 2;
             if n == 6 { ix[3] = f; ix[4] = f + 2; ix[5] = f + 3; }
+            // "Feet on the ground": a world quad split as the original's GL driver does, (0,1,3)+(1,2,3) (retro-gl11's
+            // split, bit-identical to the reference driver); with the depth interpolated linearly across the screen the
+            // diagonal decides a large floor quad's depth (B07: (0,2) put the ledge in front of Bugs' feet, GL path too)
+            if n == 6 && world && gdepth { ix.copy_from_slice(&[f, f + 1, f + 3, f + 1, f + 2, f + 3]); }
             nidx[list] += n;
             let trans = world && (is_translucent(b, p, inp.trans_mode, vm) || list == 4);
             let uvin = (0..p.nverts as usize).all(|k| { let g = &up.verts[p.first as usize + k]; (0.0..=1.0).contains(&g.uv[0]) && (0.0..=1.0).contains(&g.uv[1]) });
@@ -508,11 +528,13 @@ impl Lists {
                 || (!world && { let o = &st.ortho; o[1] - o[0] > (o[3] - o[2]) * 4.0 / 3.0 * 1.01 });
             // user-decided deviation 2026-11-27 ("bugs shadow ... below him so he is on top of it", advisor option A): the
             // player's parts (list +0x78, as the push-out) clear the late-shadow stencil, so no shadow is drawn over Bugs
-            let player = list == 1 && b.verts[p.first as usize].tag == TAG_ACTOR && b.pu_parts.contains(&b.verts[p.first as usize].obj);
+            let player = sim::features::on(sim::features::Feature::ShadowOverBugs) && list == 1 && b.verts[p.first as usize].tag == TAG_ACTOR && b.pu_parts.contains(&b.verts[p.first as usize].obj);
             up.cmd_add(list, base, n, p.state, abr0, trans, wide, uvin, player);
         }
         if crate::menudraw::title_panel_on() { title_panel_place(b, inp.hud_k, up); } else { crate::menudraw::set_overlay_light(1.0); }
         if let Some(a) = a { if inp.ghost_on && !inp.cam_cut { self.ghost_build(a, b, inp, up); } }
+        // floor layers: the world lists' layers on their bases (bblayers; bbdraw draws them with the stencil)
+        if crate::bblayers::enabled() { crate::bblayers::mark_layers(up, &[3, 1]); }
     }
 
 }
@@ -526,6 +548,14 @@ fn title_panel_place(b: &Snapshot, hud_k: f64, up: &mut Upload) {
     let panel = |p: &BbPrim| { let st = &b.states[p.state as usize]; st.caps & CAP_TEXTURE != 0 && crate::glhost::is_panel_tex(st.tex) && is_world(&b.verts[p.first as usize]) };
     let vs: Vec<usize> = b.prims.iter().filter(|p| panel(p)).flat_map(|p| p.first as usize..(p.first + p.nverts as u32) as usize).collect();
     crate::menudraw::PLAQUE_DRAWN.store(!vs.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    // TITLELOG (diagnostic): the plaque's prims, all and those taken as world, when that changes
+    if sim::env_var!("TITLELOG").is_ok() {
+        let all = b.prims.iter().filter(|p| { let st = &b.states[p.state as usize]; st.caps & CAP_TEXTURE != 0 && crate::glhost::is_panel_tex(st.tex) }).count();
+        let tags: Vec<(u8, i32)> = b.prims.iter().filter(|p| { let st = &b.states[p.state as usize]; st.caps & CAP_TEXTURE != 0 && crate::glhost::is_panel_tex(st.tex) }).map(|p| { let v = &b.verts[p.first as usize]; (v.tag, v.z as i32) }).take(4).collect();
+        thread_local! { static LAST: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((usize::MAX, 0)) }; }
+        let now = (all, vs.len());
+        if LAST.with(|l| l.replace(now)) != now { eprintln!("[titlelog] plaque prims {all}, world verts {} (tag, z) {tags:?}", vs.len()); }
+    }
     // the title fades by the plaques' vertex colour (0xff down to 0x10 over 15 steps, measured 2026-11-27): the overlay's
     // frame and words follow it (user: "check fades": they stayed bright over the black)
     let light = vs.iter().map(|&i| (b.verts[i].rgba & 0xff) as f32 / 255.0).fold(0.0f32, f32::max);
@@ -596,6 +626,8 @@ impl Lists {
             up.idx.extend_from_slice(&[nv, nv + 1, nv + 2]);
             let mut n = 3;
             if p.nverts == 4 { up.idx.extend_from_slice(&[nv, nv + 2, nv + 3]); n = 6; }
+            // the original's quad diagonal with "Feet on the ground" (as the main build above)
+            if n == 6 && sim::features::on(sim::features::Feature::GroundDepth) { up.idx[ni as usize..].copy_from_slice(&[nv, nv + 1, nv + 3, nv + 1, nv + 2, nv + 3]); }
             up.cmd_add(5, ni, n, p.state, -1, false, false, false, false);
         }
     }
@@ -674,8 +706,8 @@ mod tests {
         let mut up = Upload::default();
         l.build(None, &b, &f, &inp, &mut up);
         // list 3 first in the index buffer (lists 0, 1, 2 empty), then list 4
-        assert_eq!(up.cmds[3], vec![GpuCmd { first: 0, count: 12, state: 0, abr: -1, trans: 0, wide: 0, uvin: 1, player: 0 }]);
-        assert_eq!(up.cmds[4], vec![GpuCmd { first: 12, count: 6, state: 0, abr: -1, trans: 1, wide: 0, uvin: 1, player: 0 }]);
+        assert_eq!(up.cmds[3], vec![GpuCmd { first: 0, count: 12, state: 0, abr: -1, trans: 0, wide: 0, uvin: 1, player: 0, layer: 0, lgroup: 0 }]);
+        assert_eq!(up.cmds[4], vec![GpuCmd { first: 12, count: 6, state: 0, abr: -1, trans: 1, wide: 0, uvin: 1, player: 0, layer: 0, lgroup: 0 }]);
         assert_eq!(&up.idx[..6], &[0, 1, 2, 0, 2, 3]);
         // the shadow: margin 0.35 x the view-space diagonal + 8 (40 x 30 screen at z -1000 = 100 x 75 view: 125) = 51.75
         assert!((up.verts[8].sz[0] - 51.75).abs() < 1e-3, "{:?}", up.verts[8].sz);

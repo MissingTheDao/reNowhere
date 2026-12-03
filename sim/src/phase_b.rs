@@ -180,6 +180,9 @@ pub trait OutsideB: Outside {
     fn qpf_at(&mut self, _mem: &mut Mem, _addr: u32) {}
     /// `GetSystemDefaultLangID()`.
     fn lang_id(&mut self, _mem: &mut Mem) -> u32 { 0x409 }
+    /// `OemKeyScan(ch)` (Europe v1.0 0x409a90, its AZERTY test): scan code (set 1) | shift state << 16 of the key typing
+    /// `ch` in the user's keyboard layout, 0xffff_ffff if none. Default: a US QWERTY layout (headless hosts, gates).
+    fn oem_key_scan(&mut self, _mem: &mut Mem, ch: u32) -> u32 { crate::edition::qwerty_scan(ch) }
     /// 0x402610: DirectInput set-up (COM); writes the device-found flag 0x4b18c8.
     fn input_init(&mut self, _mem: &mut Mem) {}
     /// 0x40e050: the OpenGL driver probe (LoadLibrary opengl32, entry points, pixel format); nonzero = usable.
@@ -236,6 +239,12 @@ pub trait OutsideB: Outside {
     fn draw_dist(&mut self, _mem: &mut Mem, d: i32) -> i32 { d }
     /// HOST_SCREEN_X (make_00447d40.py): the actor on-screen test's x half-width; 0x100 = the original (4:3)
     fn screen_x(&mut self, _mem: &mut Mem) -> i32 { 0x100 }
+    /// HOST_ARENA_RESET (make_004065e0.py / make_00405950.py): right after the draw-list arena is reset (0x4efb8c =
+    /// 0x4e5e44); nothing = the original
+    fn arena_reset(&mut self, _mem: &mut Mem) {}
+    /// HOST_PC_GRADE (make_00420d10.py, c2rs_in/00421770): the OpenGL path's colour grading of texture uploads (0x420960)
+    /// runs when the game enables it; 1 = the original
+    fn pc_grade(&mut self, _mem: &mut Mem) -> i32 { 1 }
     /// HOST_QUADCULL (make_0040fdc0.py): non-zero = a quad face is culled only when both halves face away; 0 = original
     fn quad_cull(&mut self, _mem: &mut Mem) -> i32 { 0 }
     /// after 0x40cc80's stores: the host may switch the engine's vertex fog off (BBLIT fog_post); nothing = the original
@@ -299,6 +308,16 @@ pub trait OutsideB: Outside {
     fn qpc(&mut self, _mem: &mut Mem) {}
     /// QueryPerformanceCounter(addr): the host writes the 8-byte counter at addr (the pacer's clock reads).
     fn qpc_at(&mut self, _mem: &mut Mem, _addr: u32) {}
+    /// "PS1 speech" (2026-11-30): the speech stream calls of 0x41e2b0 (struct 0x5532a0): a host that plays the clip itself
+    /// returns Some / true; the defaults leave every call to the original stream functions (0x401490 stop, 0x4013c0 open,
+    /// 0x4018d0 play, 0x4014f0 refill, 0x401930 done)
+    fn speech_stop(&mut self, _mem: &mut Mem, _s: u32) -> bool { false }
+    fn speech_open(&mut self, _mem: &mut Mem, _s: u32, _bytes: i32, _fd: u32) -> Option<u32> { None }
+    fn speech_play(&mut self, _mem: &mut Mem, _s: u32) -> bool { false }
+    fn speech_fill(&mut self, _mem: &mut Mem, _s: u32) -> Option<u32> { None }
+    fn speech_done(&mut self, _mem: &mut Mem, _s: u32) -> Option<u32> { None }
+    /// the fallback timer's clip size (bytes of the PC clip, timed at 0x45c968 bytes/s); None = the PC table
+    fn speech_len(&mut self, _mem: &mut Mem, _lang: u32, _id: u32) -> Option<u32> { None }
     /// 0x406ee0: the frame pacer (waits for the next step; reads/writes only the pacer words 0x7c95ec..0x7c9608).
     fn pacer(&mut self, _mem: &mut Mem) {}
 }

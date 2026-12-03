@@ -4,7 +4,7 @@
 //! record stands for; when 0x44cfa0 draws that record (HOST_GLYPH) the port draws the pad type's icon in its box in the
 //! overlay pass. The game's strings are never copied or rewritten (a string copy kept hint objects alive: the level 0x33
 //! freeze, 2026-11-30). Icons: Kenney Input Prompts (CC0, assets/padglyphs/License-kenney.txt). Keyboard play, gates and
-//! ENHANCE=0 keep the original names. Draft by the local model; review fixes: statics, the quad, the texture cache.
+//! Feature::ButtonIcons off keeps the original names. Draft by the local model; review fixes: statics, the quad, the texture cache.
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -13,7 +13,7 @@ use std::ffi::c_void;
 
 use sim::mem::Mem;
 use retro_gl11::render::{GlRenderer, OverlayVertex};
-use crate::menudraw::{ENHANCE, GLYPH_STYLE, glyph_style};
+use crate::menudraw::{GLYPH_STYLE, glyph_style};
 use crate::sdlwin::{last_device, pad_present};
 
 /// the icon set of the pad in use: 0 Xbox, 1 PlayStation, 2 Switch, 3 GameCube, 4 Steam Controller, 5 Steam Deck, 6 generic
@@ -54,7 +54,7 @@ pub fn detect_set() -> u8 {
 }
 
 fn active() -> bool {
-    ENHANCE.load(Relaxed)
+    sim::features::on(sim::features::Feature::ButtonIcons)
         && (glyph_style() != 4 
             || (GLYPH_STYLE.load(Relaxed) == 0 
                 && last_device() == 0 
@@ -121,7 +121,7 @@ pub fn key_name(mem: &mut Mem, site: i32, buf: u32, p: u32, x: i32) {
 
 /// HOST_GLYPH: a glyph record `rec` about to draw as sprite `prim`; 1 = an icon of ours (queued), skip the game's draw
 pub fn glyph(mem: &mut Mem, rec: u32, prim: u32) -> i32 {
-    if !ENHANCE.load(Relaxed) {
+    if !sim::features::on(sim::features::Feature::ButtonIcons) {
         return 0;
     }
     

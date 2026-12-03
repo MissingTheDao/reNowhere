@@ -18,9 +18,21 @@ pub enum GlOut {
 /// a frame that is one flat picture (the startup logos are one textured quad at a single depth): at most 24 vertices,
 /// all at the same depth
 fn image_frame(v: &[retro_gl11::state::Vertex]) -> bool { !v.is_empty() && v.len() <= 24 && v.iter().all(|q| q.pos[2] == v[0].pos[2]) }
-fn present_splash(r: &mut GlRenderer, splash: &mut Option<([f32; 3], u32, u32, u32, u32)>, done: bool, vp: (i32, i32, i32, i32), capture: bool) -> Result<Option<retro_wgpu::Image>, String> {
+/// R1 (2026-12-01): the x span a one-picture frame covers inside its viewport, as fractions (0..1) of the viewport
+/// width, through the frame's projection: the startup logos and loading pictures are drawn 4:3 inside the wide viewport
+/// (renderhost r_indirect 0x4b1a7c), so their bars are not a narrower viewport any more
+pub fn image_band(v: &[retro_gl11::state::Vertex], proj: &[f32; 16]) -> Option<(f32, f32)> {
+    if !image_frame(v) { return None; }
+    let ndc = |p: [f32; 3]| { let w = proj[3] * p[0] + proj[7] * p[1] + proj[11] * p[2] + proj[15]; (proj[0] * p[0] + proj[4] * p[1] + proj[8] * p[2] + proj[12]) / if w != 0.0 { w } else { 1.0 } };
+    let (lo, hi) = v.iter().map(|q| ndc(q.pos)).fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
+    let (lo, hi) = (((lo + 1.0) / 2.0).clamp(0.0, 1.0), ((hi + 1.0) / 2.0).clamp(0.0, 1.0));
+    (lo > 0.01 && hi > lo).then_some((lo, hi))
+}
+fn present_splash(r: &mut GlRenderer, splash: &mut Option<([f32; 3], u32, u32, u32, u32)>, done: bool, vp: (i32, i32, i32, i32), band: Option<(f32, f32)>, capture: bool) -> Result<Option<retro_wgpu::Image>, String> {
     let (iw, _) = r.internal_size();
-    let pill = !done && vp.0 > 0 && crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && sim::env_var!("SPLASHFILL").as_deref() != Ok("0");
+    // the picture's part of the viewport: the 4:3 band of a picture drawn inside the wide viewport (R1), else the viewport
+    let vp = match band { Some((lo, hi)) if vp.0 == 0 => (vp.0 + (lo * vp.2 as f32).round() as i32, vp.1, ((hi - lo) * vp.2 as f32).round() as i32, vp.3), _ => vp };
+    let pill = !done && vp.0 > 0 && sim::features::on(sim::features::Feature::ReplacedTextures) && sim::env_var!("SPLASHFILL").as_deref() != Ok("0");
     if sim::env_var!("SPLASHLOG").is_ok() { eprintln!("SPLASH vp {:?} internal {:?} surface {:?} done {} pill {} fill {:?}", vp, r.internal_size(), r.surface_size(), done, pill, splash); }
     if pill {
         if let Some((rgb, l, rr, tp, bt)) = *splash {
@@ -78,6 +90,14 @@ pub fn scan_variants(mem: &Mem) -> Vec<i8> {
     })
 }
 
+/// texture `t`'s PS1 semi mode at its upload: the loader 0x422a40 writes the texture's own slot (mode [0x52fd72+48t],
+/// [0x52fd74+48t+4*mode] = t) right before it uploads it, so this reads that slot instead of the per-build scan (which a
+/// level load caches before most of its variants exist: D74 had 0 of 43 variants recognised, 2026-12-01)
+fn upload_variant_mode(mem: &Mem, t: u32) -> i16 {
+    if t == 0 || t >= 0x800 { return -1; }
+    let m = mem.i16(0x52fd72 + 48 * t);
+    if (0..4).contains(&m) && mem.u32(0x52fd74 + 48 * t + 4 * m as u32) == t { m } else { -1 }
+}
 fn variant_mode(mem: &Mem, t: u32) -> i16 {
     if t >= 0x800 { return -1; }
     let _ = scan_variants(mem);
@@ -92,6 +112,8 @@ use sim::mem::Mem;
 
 /// the PS1 preset (PLAN 7c, port.cfg preset=ps1 / PRESET=ps1, read at start)
 /// the process's monotonic time base shared by the game and render threads (snapshot publish times, the pacer)
+/// ms since t0 (diagnostics)
+pub fn t0_ms() -> u64 { t0().elapsed().as_millis() as u64 }
 pub fn t0() -> std::time::Instant { static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new(); *T0.get_or_init(std::time::Instant::now) }
 pub static PS1: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub struct GlHost {
@@ -126,6 +148,8 @@ pub struct GlHost {
     pub pool_kind: Vec<u8>,
     /// keys of this frame's vertices in draw order (KEYSTAT diagnostics / the recorder)
     pub frame_keys: Vec<u64>,
+    /// the frame's vertex identities in vertex order, for crate::bblayers (retro-gl11 Vertex::src indexes it)
+    pub layer_keys: Vec<u64>,
     /// the first recorded frame has arrived (rplay): the startup logos are over (crate::splash)
     pub splash_done: bool,
     /// the frame's colour scale before the per-texture exception (scale_for)
@@ -152,6 +176,8 @@ pub struct GlHost {
     pub counts: std::collections::BTreeMap<String, u32>,
     /// BBLIT probe.c c8_draw's `ours` for this step: skip flag 0x4b1d00 clear and prims 0x4e5e40 > 0 (set by the repaint)
     pub ours: bool,
+    /// the build [0x4b18fc] last presented by the game thread's own swap (present once per new frame)
+    last_build: Option<u32>,
     /// BBLIT bb_gl_sink: true only while the draw 0x4124b0 runs in an `ours` step; the recorder records only then, all
     /// other calls are the game's own frame (logos, loading pictures; 2026-11-27, advisor: the loading screens were lost)
     pub rec_window: bool,
@@ -176,6 +202,73 @@ fn set_has(s: &std::sync::Mutex<Vec<u32>>, n: u32) -> bool { s.lock().unwrap().c
 pub fn is_plaque_tex(t: u32) -> bool { set_has(&PLAQUES, t) }
 /// a piece of the title's menu panel (the two 128x128 plaque textures; the snapshot path's draw needs it too)
 pub fn is_panel_tex(t: u32) -> bool { set_has(&PANELS, t) }
+/// the game's next step deadline, slept to (the pacer's clock, renderhost::pacer_sleep, without its limiter check: the
+/// game draws uncapped between steps); no usable deadline: 1 ms, so a skipped swap never spins
+fn sleep_to_step(mem: &Mem) {
+    let q = (mem.u32(0x4b1918) as u64 | (mem.u32(0x4b191c) as u64) << 32).max(1) as i128;
+    let tpf = (mem.u32(0x7c95c8) as u64 | (mem.u32(0x7c95cc) as u64) << 32) as i64 as i128;
+    let deadline = (mem.u32(0x7c95e8) as u64 | (mem.u32(0x7c95ec) as u64) << 32) as i64 as i128 + tpf;
+    let remain = deadline - crate::sdlwin::raw_elapsed().as_nanos() as i128 * q / 1_000_000_000;
+    let ns = if tpf > 0 && remain > 0 && remain <= 2 * tpf { (remain * 1_000_000_000 / q) as u64 } else { 1_000_000 };
+    std::thread::sleep(std::time::Duration::from_nanos(ns));
+}
+/// presents of the whole process (game thread and render thread): count, summed ns, longest ns of the present call
+pub static PRESENTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// one present into PRESENTS (the present call's time includes its vsync block); `GlHost::swaps` counts the game's
+/// wglSwapBuffers calls instead, which are not presents in the threaded path (DM 2026-12-02)
+fn count_present(t0: std::time::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ns = t0.elapsed().as_nanos() as u64;
+    // LOADLOG: the presents within 2 s after a file open, with the time and the uploads since that open
+    if sim::env_var!("LOADLOG").is_ok() {
+        let since = crate::loadio::LAST_OPEN_MS.load(Relaxed);
+        let now = t0_ms();
+        if since != 0 && now.saturating_sub(since) < 2000 {
+            eprintln!("[loadlog] present t {now} ms (+{} after the last open), call {:.1} ms, uploads so far {} ({:.1} ms)", now - since, ns as f64 / 1e6,
+                crate::loadio::LOAD_UPLOADS[0].load(Relaxed), crate::loadio::LOAD_UPLOADS[1].load(Relaxed) as f64 / 1000.0);
+        }
+    }
+    PRESENTS[0].fetch_add(1, Relaxed); PRESENTS[1].fetch_add(ns, Relaxed); PRESENTS[2].fetch_max(ns, Relaxed);
+}
+/// the title's plaque moved onto the pause panel's rectangle on the plain renderer (rc4, hand-written, local model
+/// unavailable, DM OK): bbgpu::title_panel_place's twin for the frames retro-gl11 draws. The plaque's vertices go to NDC
+/// through the frame's projection (column-major GL; ortho or frustum, so x and y solve back with the vertex's own z and
+/// w), are mapped from their bounding box onto the panel rectangle there, and set the overlay's light, box and
+/// PLAQUE_DRAWN as BBLIT does. Off (New menus off): only the overlay light is reset, the frame stays the game's own.
+fn title_plaque_place(v: &mut [Vertex], ops: &[Op], p: &[f32; 16], vp: (i32, i32, i32, i32)) {
+    if !crate::menudraw::title_panel_on() { crate::menudraw::set_overlay_light(1.0); return; }
+    let idx: Vec<usize> = ops.iter().filter_map(|o| match o { Op::Draw(d) if d.key.textured && is_panel_tex(d.texture) => Some(d.first as usize..(d.first + d.count) as usize), _ => None })
+        .flatten().filter(|&i| i < v.len()).collect();
+    crate::menudraw::PLAQUE_DRAWN.store(!idx.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    if sim::env_var!("TITLELOG").is_ok() {
+        thread_local! { static LAST: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) }; }
+        if LAST.with(|l| l.replace(idx.len())) != idx.len() { eprintln!("[titlelog] plain path: plaque verts {}", idx.len()); }
+    }
+    let light = idx.iter().map(|&i| v[i].color[0]).fold(0.0f32, f32::max);
+    crate::menudraw::set_overlay_light(if idx.is_empty() { 1.0 } else { light });
+    if idx.is_empty() { return; }
+    // hidden under the port menu, as bbdraw skips it there (two frames otherwise)
+    if crate::menuhost::OPEN_FLAG.load(std::sync::atomic::Ordering::Relaxed) { for &i in &idx { v[i].color[3] = 0.0; } return; }
+    let clip = |q: [f32; 3]| { let [x, y, z] = q; (p[0] * x + p[4] * y + p[8] * z + p[12], p[1] * x + p[5] * y + p[9] * z + p[13], p[3] * x + p[7] * y + p[11] * z + p[15]) };
+    let ndc: Vec<(f32, f32, f32)> = idx.iter().map(|&i| { let (x, y, w) = clip(v[i].pos); (x / w, y / w, w) }).collect();
+    let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+    for &(x, y, _) in &ndc { x0 = x0.min(x); x1 = x1.max(x); y0 = y0.min(y); y1 = y1.max(y); }
+    if x1 - x0 < 1e-4 || y1 - y0 < 1e-4 || p[0] == 0.0 || p[5] == 0.0 { return; }
+    // the 4:3 panel inside the viewport (a wide viewport: narrower in NDC)
+    let k = if vp.2 > 0 && vp.3 > 0 { (4.0 / 3.0) / (vp.2 as f32 / vp.3 as f32) } else { 1.0 };
+    let half_x = 0.89625 * k;
+    crate::menudraw::set_title_box(-y1.max(y0) * 120.0, (x1 - x0) / 2.0 * (143.4 / half_x));
+    let f = crate::menudraw::panel_scale();
+    let (tx, ty) = (half_x * f, 0.48 * f);
+    let oy = crate::menudraw::panel_dy() / 120.0 * if y0 + y1 > 0.0 { -1.0 } else { 1.0 };
+    let map = |q: f32, a: f32, b: f32, t: f32| -t + (q - a) / (b - a) * 2.0 * t;
+    for (&i, &(nx, ny, w)) in idx.iter().zip(&ndc) {
+        let (mx, my) = (map(nx, x0, x1, tx), map(ny, y0, y1, ty) + oy);
+        let z = v[i].pos[2];
+        v[i].pos[0] = (mx * w - p[8] * z - p[12]) / p[0];
+        v[i].pos[1] = (my * w - p[9] * z - p[13]) / p[5];
+    }
+}
 /// the GL name bit of a variant texture's unconverted copy (as the engine uploaded it; BBLIT's fragment shader converts)
 pub const RAW_TEX: u32 = 0x4000_0000;
 /// BBLIT's GPU path on (BBGPU=1, read at start): the swap also builds BBLIT's snapshot (GPU blend step 3)
@@ -211,6 +304,7 @@ impl GlHost {
             pool_local: vec![0; 35016],
             pool_kind: vec![0; 35016],
             frame_keys: Vec::new(),
+            layer_keys: Vec::new(),
             splash_done: false,
             scale_base: 1.0,
             ps1_path: false,
@@ -225,6 +319,7 @@ impl GlHost {
             capture: false,
             counts: Default::default(),
             ours: false,
+            last_build: None,
             rec_window: false,
         }
     }
@@ -251,7 +346,9 @@ impl GlHost {
                 };
                 r.frame(&v, &ops, &proj, vp);
                 crate::menudraw::draw(r); crate::padglyph::draw(r);   // the port settings menu overlay (PLAN 7d)
-                let res = present_splash(r, &mut self.splash, !image_frame(&v), vp, self.capture);
+                let pt = std::time::Instant::now();
+                let res = present_splash(r, &mut self.splash, !image_frame(&v), vp, image_band(&v, &proj), self.capture);
+                if res.is_ok() { count_present(pt); }
                 if let Ok(Some(img)) = &res { self.last_frame = Some((img.width, img.height, img.rgba.clone())); }   // FRAMESHOT
                 if let Err(e) = res { thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } N.with(|c| { c.set(c.get() + 1); if c.get() <= 5 || c.get() % 500 == 0 { eprintln!("[gl] present failed ({}x): {e}", c.get()); } }); }
                 self.swaps += 1;
@@ -259,6 +356,18 @@ impl GlHost {
         }
     }
     pub fn call(&mut self, mem: &Mem, slot: u32, w: &[u32]) -> u32 {
+        // LOADLOG (diagnostic, 2026-12-02: the loading picture stays ~280 ms against the original's ~90): the texture
+        // uploads since the last file open, counted and timed (crate::loadio::LOAD_UPLOADS, printed with each present)
+        if sim::env_var!("LOADLOG").is_ok() && self.names.get(&slot).is_some_and(|n| n == "glTexImage2D") {
+            let t = std::time::Instant::now();
+            let r = self.call_body(mem, slot, w);
+            crate::loadio::LOAD_UPLOADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::loadio::LOAD_UPLOADS[1].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            return r;
+        }
+        self.call_body(mem, slot, w)
+    }
+    fn call_body(&mut self, mem: &Mem, slot: u32, w: &[u32]) -> u32 {
         if self.mute { return 0; }
         let name = match self.names.get(&slot) { Some(n) => n.clone(), None => panic!("glhost: unmapped GL slot {slot:08x}") };
         // the PS1 preset (PLAN 7c, Research F15), set at each frame's clear: point sampling; the PS1's 2x texture
@@ -270,7 +379,7 @@ impl GlHost {
         // R2 (2026-11-30): decided at every frame's clear, 1.0 when the conditions fail (it was only ever set to 1.8, so a
         // loading picture inherited the scene before it: brightness differed per picture and per path)
         if name == "glClear" && !PS1.load(std::sync::atomic::Ordering::Relaxed) { self.set_color_scale(1.0); }
-        if name == "glClear" && !PS1.load(std::sync::atomic::Ordering::Relaxed) && crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed)
+        if name == "glClear" && !PS1.load(std::sync::atomic::Ordering::Relaxed) && sim::features::on(sim::features::Feature::Ps1Light)
             && sim::env_var!("PS1LIGHT").as_deref() != Ok("0")
             // only in BBLIT's steps (`ours`): the game's own frames (logos, loading pictures) are never brightened in BBLIT
             // (2026-11-27, user: "recheck all loading screens for ps1 brightness": the docks picture came out x1.53)
@@ -386,12 +495,12 @@ impl GlHost {
                         let g = mem.u32(0x52fd00);
                         sn.level = if g != 0 { Some(mem.u32(g + 0x10000)) } else { None };
                         sn.paused = mem.u8(0x4b226c) != 0;
-                        sn.fog_d = self.frame_fog_d.filter(|&d| d > 0 && self.fog_on && sim::env_var!("FOG").as_deref() != Ok("0")).map_or(0.0, |d| d as f64);
+                        sn.fog_d = self.frame_fog_d.filter(|&d| d > 0 && self.fog_on && sim::env_var!("FOG").as_deref() == Ok("1")).map_or(0.0, |d| d as f64);
                         // our Hor+ expands 3D x by xscale3d (aspect / 4:3); BBLIT's F_cull is the camera's compression, its inverse
                         sn.fcull = if self.state.xscale3d > 1.0 { 1.0 / self.state.xscale3d as f64 } else { 1.0 };
                     }
                     let hz = { let g = mem.u32(0x52fd00); let p = mem.u32(0x4b324c); (if g != 0 { mem.u32(g + 0x10000) } else { 0 }, if p > 0x10000 { mem.i32(p + 0xe8) } else { 0 }, crate::renderhost::LEVEL_GEN.load(std::sync::atomic::Ordering::Relaxed)) };
-                    let _ = self.state.take_frame(); self.frame_keys.clear();
+                    let _ = self.state.take_frame(); self.frame_keys.clear(); self.layer_keys.clear();
                     self.ours = false;
                     let xs = self.state.xscale3d;
                     if let Some(sk) = self.sink.as_ref() { let build = mem.u32(0x4b18fc); let _ = sk.send(GlOut::Rec { cam: self.rec_cam, base: self.base, xs, cam8, hz, build, snap }); }
@@ -422,6 +531,9 @@ impl GlHost {
     /// a vertex with its key: billboards (tag 2) and the 3D HUD (tag 3) keep the neutral colour (BBLIT: sprites v_spr and
     /// screen geometry v_w <= 0 get neither ps1_light nor the PS1 gain; audit B5)
     fn vertex_keyed(&mut self, x: f32, y: f32, z: f32, key: u64) {
+        // the vertex's identity for crate::bblayers (not uploaded; 0 / 1 = none)
+        self.state.vertex_src = self.layer_keys.len() as u32;
+        self.layer_keys.push(if key > 1 { key } else { 0 });
         let tag = if key > 1 { (key >> 16) & 3 } else { 0 };
         if (tag == 2 || tag == 3) && self.state.color_scale != 1.0 && sim::env_var!("SPRLIGHT").as_deref() != Ok("1") {
             let k = self.state.color_scale;
@@ -431,6 +543,7 @@ impl GlHost {
         } else {
             self.state.vertex(x, y, z);
         }
+        self.state.vertex_src = u32::MAX;
     }
     /// the colour scale for draws with texture `t`: the frame's; with the PS1 brightness (1.8, BBLIT ps1_light) a primitive in
     /// BBLIT's PS1 path (crate::primsort rnPs1: abr >= 0) gets its gain 2.0 (ps1_gain 20)
@@ -445,6 +558,19 @@ impl GlHost {
         let vert = v.map(|(x, y, z, tag, k, vf)| { let (obj, local) = if k > 1 { ((k >> 16) as u32, k as u16) } else { (0, 0) }; (x, y, z, tag, obj, local, vf) });
         self.bbrec.get_or_insert_with(Default::default).call(name, w, vert);
     }
+    /// present once per new game frame (Original's game-thread path; DM 2026-12-02, the N150's Vulkan blocks): the game
+    /// redraws uncapped between its 30 Hz steps, so a swap of the build already presented shows nothing new; it is not
+    /// presented and the loop sleeps to the step deadline instead of blocking in the present. Presented anyway while our
+    /// animated overlays are up (title menu, pause menu: display-rate animation, DM decision (b)), inside a load (0x42e7a0)
+    /// and while the loading picture waits for its hold (LOADPIC), so those paths stay as they were. Real time only (the
+    /// gates' harnesses compare every swap). PRESENTALL=1: off.
+    fn same_frame(&mut self, mem: &Mem) -> bool {
+        let build = mem.u32(0x4b18fc);
+        let skip = crate::sdlwin::active() && self.last_build == Some(build) && sim::env_var!("PRESENTALL").is_err() && !crate::menudraw::overlay_animating()
+            && crate::menuhost::LOADPIC.lock().unwrap().is_none() && !sim::gen::CALLS.with(|c| c.borrow().contains(&0x42e7a0));
+        if skip { sleep_to_step(mem); } else { self.last_build = Some(build); }
+        skip
+    }
     pub fn present_frame(&mut self, v: &[retro_gl11::state::Vertex], ops: &[retro_gl11::state::Op]) {
         let Some(r) = self.r.as_mut() else { return };
         let (x, y, w, h) = self.state.viewport_rect();
@@ -458,8 +584,23 @@ impl GlHost {
         };
         r.frame(v, ops, &self.state.matrix(0x1701), vp);
         crate::menudraw::draw(r); crate::padglyph::draw(r);   // the port settings menu overlay (PLAN 7d)
-        match present_splash(r, &mut self.splash, !image_frame(v), vp, self.capture) {
-            Ok(Some(img)) => { if let Some(cb) = self.on_frame.as_mut() { cb(img.width, img.height, &img.rgba); } self.last_frame = Some((img.width, img.height, img.rgba)) }
+        let proj = self.state.matrix(0x1701);
+        // FRAMESHOT=<dir>:<s>,... (test aid) on the frames the game thread presents itself (Original), as <dir>/orig_<s>.rgba
+        let shot = sim::env_var!("FRAMESHOT").ok().and_then(|v| { let (d, l) = v.split_once(':')?; let t = crate::sdlwin::elapsed().as_secs_f64();
+            thread_local! { static DONE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+            l.split(',').find(|x| x.parse::<f64>().is_ok_and(|s| t >= s) && !DONE.with(|dn| dn.borrow().iter().any(|y| y == x))).map(|x| { DONE.with(|dn| dn.borrow_mut().push(x.to_string())); (d.to_string(), x.to_string()) }) });
+        let pt = std::time::Instant::now();
+        // FRAMESTEPS=<dir>:<step>,... (test aid, 2026-12-02): the first frame presented at or after those main-loop steps,
+        // as <dir>/step_<n>.rgba (step-exact, for comparing two runs of the same scene, e.g. present-once vs PRESENTALL)
+        let shot = shot.or_else(|| sim::env_var!("FRAMESTEPS").ok().and_then(|v| { let (d, l) = v.split_once(':')?; let t = crate::sdlwin::STEP.load(std::sync::atomic::Ordering::Relaxed);
+            thread_local! { static DONE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+            l.split(',').find(|x| x.parse::<u32>().is_ok_and(|s| t >= s) && !DONE.with(|dn| dn.borrow().iter().any(|y| y == x))).map(|x| { DONE.with(|dn| dn.borrow_mut().push(x.to_string())); (d.to_string(), format!("s{x}")) }) }));
+        let res = present_splash(r, &mut self.splash, !image_frame(v), vp, image_band(v, &proj), self.capture || shot.is_some());
+        if res.is_ok() { count_present(pt); }
+        match res {
+            Ok(Some(img)) => {
+                if let Some((d, x)) = &shot { let n = if let Some(st) = x.strip_prefix('s') { format!("step_{st}") } else { format!("orig_{x}") }; let _ = std::fs::write(format!("{d}/{n}.rgba"), &img.rgba); let _ = std::fs::write(format!("{d}/{n}.txt"), format!("{} {}", img.width, img.height)); }
+                if let Some(cb) = self.on_frame.as_mut() { cb(img.width, img.height, &img.rgba); } self.last_frame = Some((img.width, img.height, img.rgba)) }
             _ => {}
         }
     }
@@ -545,7 +686,7 @@ impl GlHost {
                 // the title's plaques: the menu panel as on the PS1: its TMD (title #3) gives vertex colour 255 there and the
                 // PS1 modulates with 128 = neutral, so 255/128 (the PC draws it at 1.0); the logo stays at the PC's 1.0 (open:
                 // its PS1 TMD also says 255); playable build
-                if crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && sim::env_var!("PLAQUEDEPTH").as_deref() != Ok("0")
+                if sim::features::on(sim::features::Feature::TitleLogoDepth) && sim::env_var!("PLAQUEDEPTH").as_deref() != Ok("0")
                     && set_has(&PLAQUES, self.state.bound_texture()) {
                     let t = self.state.bound_texture(); let k = if set_has(&PANELS, t) && !set_has(&PACKED, t) { 255.0 / 128.0 } else { 1.0 };   // pack art: its own colours (user 2026-11-26: "decrease the brightness")
                     self.state.color(k, k, k, f32::from_bits(w[3]));
@@ -581,7 +722,7 @@ impl GlHost {
                 // 0x3f7b7b7c), which cut the panel's outer gold line (user 2026-11-25: "the frame is cut"); the PS1 and the
                 // unclamped table 0x467f50 give byte / 255. The plaques' uv bytes are 0 and 255 only, so the clamp ends are
                 // undone exactly (0 and 1); playable build
-                if crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && sim::env_var!("PLAQUEDEPTH").as_deref() != Ok("0")
+                if sim::features::on(sim::features::Feature::TitleLogoDepth) && sim::env_var!("PLAQUEDEPTH").as_deref() != Ok("0")
                     && set_has(&PLAQUES, self.state.bound_texture()) {
                     // ends at the edge texels' centres (0.5 / size): bilinear filtering with the renderer's repeat wrap then
                     // reads the edge texel only, no bleed from the opposite edge (user 2026-11-25: seams between the pieces
@@ -702,7 +843,7 @@ impl GlHost {
                 if PANELV.with(|c| c.replace(false)) { eprintln!("v {:.1} {:.1} {:.1} key {key:#x} calls {:x?}", x, y, z, sim::gen::CALLS.with(|c| c.borrow().clone())); }
                 // the title's plaques (logo, menu panel): closer to the eye (crate::menudraw::is_plaque); playable build
                 // (recorder mode: rplay does it at replay, with BBLIT's title_scan of the same frame; audit M13)
-                if z < 0.0 && !self.rec_mode && crate::menudraw::ENHANCE.load(std::sync::atomic::Ordering::Relaxed) && sim::env_var!("PLAQUEDEPTH").as_deref() != Ok("0")
+                if z < 0.0 && !self.rec_mode && sim::features::on(sim::features::Feature::TitleLogoDepth) && sim::env_var!("PLAQUEDEPTH").as_deref() != Ok("0")
                     && set_has(&PLAQUES, self.state.bound_texture()) {
                     z *= crate::menudraw::PLAQUE_DEPTH;
                     // BBLIT: the plaques carry the sprite flag, so ps1_light does not burn them out; neutral for the primitive
@@ -792,8 +933,10 @@ impl GlHost {
                         // 0, 1, 3), rgb = (max(rgb^1.2 - (1 - m), 0))^(1/1.2); mode 2 keeps its colour. Only while the frame
                         // sort draws every variant in its PS1 mode.
                         let rgba = {
-                            let m = variant_mode(mem, name);
+                            let m = upload_variant_mode(mem, name);
                             set_put(&PS1VAR, name, crate::ps1blend::enabled() && matches!(m, 0 | 1 | 3));
+                            // UPLOADVAR=1 (diagnostics, 2026-12-01): an upload where the per-build scan and the texture's own slot disagree
+                            if sim::env_var!("UPLOADVAR").is_ok() { let c = variant_mode(mem, name); eprintln!("UPLOADVAR tex {name} slot {m} scan {c}{}", if c != m { " MISS" } else { "" }); }
                             if sim::env_var!("TEXCOUNT").ok().and_then(|v| v.parse::<u32>().ok()) == Some(name) { eprintln!("TEXUPLOAD {name} vm {m} on {}", crate::ps1blend::enabled()); }
                             if crate::ps1blend::enabled() && matches!(m, 0 | 1 | 3) {
                                 // BBLIT's GPU path converts per texel in its fragment shader (ps1_color): the texture as the
@@ -852,13 +995,19 @@ impl GlHost {
                     self.prev_keys = Some(set);
                 }
                 if sim::env_var!("SWAPLOG").is_ok() { thread_local! { static T0: std::time::Instant = std::time::Instant::now(); } T0.with(|t| eprintln!("[swap] {:.3}", t.elapsed().as_secs_f64() * 1000.0)); }
-                let (v, ops) = self.state.take_frame();
+                let (mut v, mut ops) = self.state.take_frame();
+                // the title's plaque on the pause panel rectangle in plain frames (BBLIT's snapshot frames: bbgpu::title_panel_place;
+                // they return before this). Both presets: Modern draws the title as plain frames too (the snapshot gate is off there)
+                title_plaque_place(&mut v, &ops, &self.state.matrix(0x1701), self.state.viewport_rect());
+                // floor layers (crate::bblayers): layers drawn over their own surface as the PS1 draws them; PCLAYERS=1 = the PC
+                let lk = std::mem::take(&mut self.layer_keys);
+                if crate::bblayers::enabled() { crate::bblayers::mark_layers_gl(&v, &mut ops, &lk); }
                 if sim::env_var!("SWAPLOG").as_deref() == Ok("2") && self.sink.is_some() && self.swaps % 200 == 0 { eprintln!("[swap-sink] {} calls {:x?} ops {}", self.swaps, sim::gen::CALLS.with(|c| c.borrow().clone()), ops.len()); }
                 // the loading picture's first frame (the hold counts from it)
                 { let mut lp = crate::menuhost::LOADPIC.lock().unwrap(); if *lp == Some(None) { *lp = Some(Some(std::time::Instant::now())); } }
                 if let Some(s) = self.sink.as_ref() {
                     let _ = s.send(GlOut::Frame { v, ops, proj: self.state.matrix(0x1701), vp: self.state.viewport_rect(), base: self.base });
-                } else { self.present_frame(&v, &ops); }
+                } else if !self.same_frame(mem) { self.present_frame(&v, &ops); }
                 1
             }
             "wglChoosePixelFormat" => 1,
@@ -868,5 +1017,51 @@ impl GlHost {
             "wglCreateContext" => 1,
             _ => panic!("glhost: unhandled GL call {name}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod plaque_tests {
+    use super::*;
+    use retro_gl11::state::{DrawCall, PipelineKey};
+    fn key() -> PipelineKey { PipelineKey { textured: true, blend: None, alpha_test: None, depth_test: None, depth_write: false, nearest: false, clamp: false, fog: None, blend_mode: 0xff, fade: 0, stencil: 0, offset: false } }
+    fn vert(x: f32, y: f32, z: f32) -> Vertex { Vertex { pos: [x, y, z], uv: [0.0, 0.0], color: [0.5, 0.5, 0.5, 1.0], src: u32::MAX } }
+    fn ndc_box(v: &[Vertex], p: &[f32; 16]) -> (f32, f32, f32, f32) {
+        let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+        for q in v { let [x, y, z] = q.pos; let w = p[3] * x + p[7] * y + p[11] * z + p[15];
+            let (nx, ny) = ((p[0] * x + p[8] * z + p[12]) / w, (p[5] * y + p[9] * z + p[13]) / w);
+            x0 = x0.min(nx); x1 = x1.max(nx); y0 = y0.min(ny); y1 = y1.max(ny); }
+        (x0, x1, y0, y1)
+    }
+    /// the plaque (two panel-textured quads in the upper half) lands on +-tx across and ty around panel_dy, under an ortho
+    /// and a frustum projection alike; the expected values come from the box the call stored, not from the function
+    #[test]
+    fn title_plaque_on_the_panel_rectangle() {
+        set_put(&PANELS, 77, true);
+        crate::menudraw::set_title_panel(Some("test"));
+        let ortho: [f32; 16] = [2.0 / 640.0, 0.0, 0.0, 0.0, 0.0, -2.0 / 480.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 1.0, 0.0, 1.0];
+        // glFrustum(-1, 1, -0.75, 0.75, 1, 100)
+        let (n, fa) = (1.0f32, 100.0f32);
+        let frustum: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0 / 0.75, 0.0, 0.0, 0.0, 0.0, -(fa + n) / (fa - n), -1.0, 0.0, 0.0, -2.0 * fa * n / (fa - n), 0.0];
+        for (p, quad) in [(ortho, [(200.0, 80.0, 0.0), (440.0, 80.0, 0.0), (440.0, 180.0, 0.0), (200.0, 180.0, 0.0)]),
+                          (frustum, [(-3.0, 1.0, -10.0), (3.0, 1.0, -10.0), (3.0, 4.0, -10.0), (-3.0, 4.0, -10.0)])] {
+            let mut v: Vec<Vertex> = quad.iter().chain(quad.iter()).map(|&(x, y, z)| vert(x, y, z)).collect();
+            v.push(vert(1.0, 2.0, -5.0));   // not the plaque: unchanged
+            let ops = vec![Op::Draw(DrawCall { key: key(), texture: 77, first: 0, count: 8, tag: 0 }), Op::Draw(DrawCall { key: key(), texture: 5, first: 8, count: 1, tag: 0 })];
+            title_plaque_place(&mut v, &ops, &p, (0, 0, 640, 480));
+            assert!(crate::menudraw::PLAQUE_DRAWN.load(std::sync::atomic::Ordering::Relaxed));
+            let f = crate::menudraw::panel_scale();
+            let (tx, ty) = (0.89625 * f, 0.48 * f);
+            let oy = -crate::menudraw::panel_dy() / 120.0;   // the plaque is in the upper half
+            let (x0, x1, y0, y1) = ndc_box(&v[..8], &p);
+            for (got, want) in [(x0, -tx), (x1, tx), (y0, -ty + oy), (y1, ty + oy)] { assert!((got - want).abs() < 1e-4, "{got} vs {want}"); }
+            assert_eq!(v[8].pos, [1.0, 2.0, -5.0]);
+            for q in &v[..8] { assert_eq!(q.color, [0.5, 0.5, 0.5, 1.0]); }
+        }
+        // New menus off: nothing moves
+        crate::menudraw::set_title_panel(None);
+        let mut v = vec![vert(200.0, 80.0, 0.0), vert(440.0, 180.0, 0.0)];
+        title_plaque_place(&mut v, &[Op::Draw(DrawCall { key: key(), texture: 77, first: 0, count: 2, tag: 0 })], &ortho, (0, 0, 640, 480));
+        assert_eq!(v[1].pos, [440.0, 180.0, 0.0]);
     }
 }

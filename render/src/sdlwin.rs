@@ -16,6 +16,13 @@ pub struct SdlWin {
     /// key-down events (virtual-key codes) since the last take, for the game's WM_KEYDOWN handling (Esc pause, F1..F4)
     keydowns: Vec<u8>,
     resized: Option<(u32, u32)>,
+    /// the mouse (WASD keys, mouse camera; player feedback 2026-12-02): left / right button, the horizontal motion not yet
+    /// turned into a camera step, a click since the capture was released (windowed: capture only after one), captured now
+    mouse_l: bool,
+    mouse_r: bool,
+    mouse_dx: f32,
+    clicked: bool,
+    captured: bool,
 }
 
 impl SdlWin {
@@ -24,6 +31,9 @@ impl SdlWin {
     /// SDL_PROP_WINDOW_X11_DISPLAY_POINTER, _SCREEN_NUMBER, _WINDOW_NUMBER), as in the reference's `native()`.
     pub unsafe fn open(title: &CStr, w: u32, h: u32) -> Result<(SdlWin, WindowHandles), String> {
         if !SDL_Init(SDL_INIT_VIDEO) { return Err("SDL_Init failed".into()); }   // review fix: SDL3 returns bool
+        // WINTITLE=<text> (diagnostic, 2026-12-02): test runs say so in the title bar, so a watcher never takes them for the game
+        let diag = sim::env_var!("WINTITLE").ok().and_then(|t| std::ffi::CString::new(t).ok());
+        let title = diag.as_deref().unwrap_or(title);
         let window = SDL_CreateWindow(title.as_ptr(), w as i32, h as i32, SDL_WINDOW_RESIZABLE);
         if window.is_null() { return Err("SDL_CreateWindow failed".into()); }
         
@@ -60,6 +70,11 @@ impl SdlWin {
                 keys: [0; 256],
                 keydowns: Vec::new(),
                 resized: None,
+                mouse_l: false,
+                mouse_r: false,
+                mouse_dx: 0.0,
+                clicked: false,
+                captured: false,
             },
             handles,
         ))
@@ -84,7 +99,22 @@ impl SdlWin {
                     self.focused = false;
                 }
                 SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
-                    self.resized = Some(unsafe { (ev.window.data1 as u32, ev.window.data2 as u32) });
+                    // review C7: a minimised window reports 0 x 0 (or a zero height); keep the last real size, the restore
+                    // event brings the next one
+                    let (w, h) = unsafe { (ev.window.data1, ev.window.data2) };
+                    if w > 0 && h > 0 { self.resized = Some((w as u32, h as u32)); }
+                }
+                SDL_EVENT_MOUSE_MOTION => {
+                    if self.captured { self.mouse_dx += unsafe { ev.motion.xrel }; }
+                }
+                SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
+                    let down = SDL_EventType(unsafe { ev.r#type }) == SDL_EVENT_MOUSE_BUTTON_DOWN;
+                    match unsafe { ev.button.button } as i32 {
+                        1 => self.mouse_l = down,
+                        3 => self.mouse_r = down,
+                        _ => {}
+                    }
+                    if down { self.clicked = true; }
                 }
                 SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
                     // review fix (Claude): SDL3 key events carry the scancode directly; repeats are ignored
@@ -94,9 +124,36 @@ impl SdlWin {
                 _ => {}
             }
         }
+        self.update_capture();
         self.quit
     }
-    
+
+    /// the mouse is captured (hidden, relative motion) while the mouse camera is on and the game is being played: in a
+    /// level, no menu open, the window focused; in a window only after a click into it (capture_wanted)
+    fn update_capture(&mut self) {
+        let playing = crate::menuhost::IN_LEVEL.load(std::sync::atomic::Ordering::Relaxed) && !crate::menuhost::is_open();
+        let want = capture_wanted(MOUSE_CAM.load(std::sync::atomic::Ordering::Relaxed), playing, self.focused, is_fullscreen(), self.clicked);
+        if want != self.captured {
+            unsafe { SDL_SetWindowRelativeMouseMode(self.win, want); }
+            self.captured = want;
+            if !want { self.clicked = false; self.mouse_dx = 0.0; self.mouse_l = false; self.mouse_r = false; }
+        }
+    }
+    /// the mouse buttons (left, right) while captured (a click that captures the window is not a game press)
+    pub fn mouse_buttons(&self) -> (bool, bool) { if self.captured { (self.mouse_l, self.mouse_r) } else { (false, false) } }
+    /// the camera step of the mouse motion so far (yaw units, right = +), the remainder kept
+    pub fn take_mouse_step(&mut self) -> i32 {
+        let k = 0.5 * MOUSE_SENS.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0 * if MOUSE_INV.load(std::sync::atomic::Ordering::Relaxed) { -1.0 } else { 1.0 };
+        let v = self.mouse_dx * k;
+        let st = v.trunc() as i32;
+        self.mouse_dx -= st as f32 / k;
+        st
+    }
+    pub fn peek_mouse_step(&self) -> i32 {
+        let k = 0.5 * MOUSE_SENS.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0 * if MOUSE_INV.load(std::sync::atomic::Ordering::Relaxed) { -1.0 } else { 1.0 };
+        (self.mouse_dx * k).trunc() as i32
+    }
+
     pub fn quit(&self) -> bool {
         self.quit
     }
@@ -495,9 +552,72 @@ thread_local! { static VIRT: std::cell::Cell<[bool; 11]> = const { std::cell::Ce
 thread_local! { static CAM_STEP: std::cell::Cell<i32> = const { std::cell::Cell::new(0) }; }
 /// the analog right stick's yaw step of the last poll (BBLIT K2: round(52 t^1.5), at least 1, t past the 12 % deadzone;
 /// right = +); 0 = none
-pub fn cam_step() -> i32 { CAM_STEP.with(|c| c.get()) }
+pub fn cam_step() -> i32 { CAM_STEP.with(|c| c.get()) + if mouse_cam_on() { with(|w| w.peek_mouse_step()).unwrap_or(0) } else { 0 } }
 /// consumed by the turn (BBLIT zeroes cam_step after use)
-pub fn cam_take() -> i32 { CAM_STEP.with(|c| c.replace(0)) }
+pub fn cam_take() -> i32 { CAM_STEP.with(|c| c.replace(0)) + if mouse_cam_on() { with(|w| w.take_mouse_step()).unwrap_or(0) } else { 0 } }
+
+/// the input settings (WASD keys, mouse camera, its speed and direction), applied at start and from the pause menu
+pub static WASD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static MOUSE_CAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static MOUSE_SENS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+pub static MOUSE_INV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn apply_input(s: &crate::settings::PortSettings) {
+    use std::sync::atomic::Ordering::Relaxed;
+    WASD.store(s.t.wasd_keys, Relaxed);
+    MOUSE_CAM.store(s.t.mouse_camera, Relaxed);
+    MOUSE_SENS.store(s.mouse_sens, Relaxed);
+    MOUSE_INV.store(s.mouse_invert, Relaxed);
+}
+pub fn mouse_cam_on() -> bool { MOUSE_CAM.load(std::sync::atomic::Ordering::Relaxed) && replaying_free() }
+/// no live mouse in replays and recordings (they carry their own input)
+fn replaying_free() -> bool { sim::env_var!("PADREC").is_err() && sim::env_var!("PADPLAY").is_err() }
+
+/// the capture rule: only with the mouse camera on, while playing (a level, no menu) and focused; in a window only after a
+/// click into it, in fullscreen at once
+pub fn capture_wanted(mouse_cam: bool, playing: bool, focused: bool, fullscreen: bool, clicked: bool) -> bool {
+    mouse_cam && playing && focused && (fullscreen || clicked)
+}
+
+/// WASD keys: the game's own key table (config.pc offset 0x46 at 0x9ca866: the scancodes of up, down, right, left, L2 camera
+/// right, R2 camera left, L1 roll, R1 action, triangle look, circle crouch, cross jump, square kick; research GROUNDWORK.md)
+/// stays as the player set it; the physical WASD layout presses the keys that table names. W A S D move, Q / E camera left /
+/// right, Space jump, Shift roll, Ctrl crouch, F action, R look, J or the left mouse button kick, the right mouse button
+/// action. Arrows, Tab, Enter and Esc keep working. `table` = the game's 12 scancodes in that order; `k` = the key-state
+/// array (virtual keys)
+pub const WASD_SOURCES: [&[u8]; 12] = [
+    &[0x57], &[0x53], &[0x44], &[0x41],            // W up, S down, D right, A left
+    &[0x45], &[0x51],                              // E camera right (L2), Q camera left (R2)
+    &[0x10, 0xA0, 0xA1], &[0x46],                  // Shift roll (L1), F action (R1)
+    &[0x52], &[0x11, 0xA2, 0xA3], &[0x20], &[0x4A],// R look, Ctrl crouch, Space jump, J kick
+];
+pub fn wasd_keys(k: &mut [u8; 256], table: [u8; 12], mouse: (bool, bool)) {
+    let held = |vks: &[u8], k: &[u8; 256]| vks.iter().any(|&v| k[v as usize] & 0x80 != 0);
+    let mut on = [false; 12];
+    for (i, src) in WASD_SOURCES.iter().enumerate() { on[i] = held(src, k); }
+    if mouse.0 { on[11] = true; }   // left button: kick
+    if mouse.1 { on[7] = true; }    // right button: action
+    for src in WASD_SOURCES { for &v in src { k[v as usize] = 0; } }
+    for (i, &dik) in table.iter().enumerate() {
+        if on[i] { for &vk in vk_of_dik(dik) { k[vk as usize] = 0x80; } }
+    }
+}
+/// the virtual keys that give a DirectInput scancode (the keys a key table can hold: letters, digits, arrows, Tab, Enter,
+/// Space, Shift, Ctrl, Alt)
+pub fn vk_of_dik(d: u8) -> &'static [u8] {
+    const LETTERS: [(u8, u8); 26] = [(0x10, b'Q'), (0x11, b'W'), (0x12, b'E'), (0x13, b'R'), (0x14, b'T'), (0x15, b'Y'), (0x16, b'U'), (0x17, b'I'),
+        (0x18, b'O'), (0x19, b'P'), (0x1E, b'A'), (0x1F, b'S'), (0x20, b'D'), (0x21, b'F'), (0x22, b'G'), (0x23, b'H'), (0x24, b'J'), (0x25, b'K'),
+        (0x26, b'L'), (0x2C, b'Z'), (0x2D, b'X'), (0x2E, b'C'), (0x2F, b'V'), (0x30, b'B'), (0x31, b'N'), (0x32, b'M')];
+    static ONE: std::sync::OnceLock<Vec<[u8; 1]>> = std::sync::OnceLock::new();
+    let one = ONE.get_or_init(|| (0..=255u8).map(|v| [v]).collect());
+    if let Some(&(_, vk)) = LETTERS.iter().find(|(s, _)| *s == d) { return &one[vk as usize]; }
+    match d {
+        0x02..=0x0A => &one[(b'1' + d - 0x02) as usize], 0x0B => &one[b'0' as usize],
+        0xC8 => &one[0x26], 0xD0 => &one[0x28], 0xCD => &one[0x27], 0xCB => &one[0x25],
+        0x0F => &one[0x09], 0x1C => &one[0x0D], 0x39 => &one[0x20],
+        0x2A => &[0x10, 0xA0], 0x36 => &[0x10, 0xA1], 0x1D => &[0x11, 0xA2], 0x9D => &[0x11, 0xA3], 0x38 => &[0x12, 0xA4],
+        _ => &[],
+    }
+}
 pub fn virt_buttons() -> ([bool; 11], u8) { (VIRT.with(|v| v.get()), STICK_TURN.with(|c| c.get())) }
 pub fn pad_bits() -> (u8, u8) {
     use retro_sdl::gamepad::*;
@@ -550,7 +670,7 @@ pub fn pad_bits() -> (u8, u8) {
     let (trig_l, trig_r) = (s.axes[LEFT_TRIGGER] as i32 > 30 * 32767 / 255, s.axes[RIGHT_TRIGGER] as i32 > 30 * 32767 / 255);
     // BBLIT cam_swap 1 (its default): LT / RT turn the camera toward the trigger's side, i.e. LT = R2, RT = L2; CAMSWAP=0
     // keeps the original's L2 / R2 directions
-    let swap = sim::env_var!("CAMSWAP").as_deref() != Ok("0");
+    let swap = sim::env_var!("CAMSWAP").as_deref() == Ok("1");
     let (trig_l, trig_r) = if swap { (trig_r, trig_l) } else { (trig_l, trig_r) };
     // action 0x1 (L2) turns the yaw 0x4b3e1a up, 0x2 (R2) down (0x4318f0); BBLIT K2: stick right = yaw up, so the
     // stick's right goes to L2 (with cam_swap that is also RT's side)
@@ -594,5 +714,53 @@ mod di_tests {
         assert_eq!(di_dirs(0, -32767), 0x10);
         assert_eq!(di_dirs(0, 32767), 0x40);
         assert_eq!(di_dirs(0, 0), 0);
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    const DEFAULT: [u8; 12] = [0xc8, 0xd0, 0xcd, 0xcb, 0x10, 0x11, 0x12, 0x13, 0x1e, 0x1f, 0x20, 0x21];   // the disc's config.pc
+    fn keys(vks: &[u8]) -> [u8; 256] { let mut k = [0u8; 256]; for &v in vks { k[v as usize] = 0x80; } k }
+    fn down(k: &[u8; 256]) -> Vec<u8> { (0..=255u8).filter(|&v| k[v as usize] != 0).collect() }
+
+    /// WASD on the game's default table: each modern key presses the key the table names for its action
+    #[test]
+    fn wasd_presses_the_games_keys() {
+        let mut k = keys(&[0x57]); wasd_keys(&mut k, DEFAULT, (false, false)); assert_eq!(down(&k), vec![0x26], "W = forward = Up arrow");
+        let mut k = keys(&[0x44]); wasd_keys(&mut k, DEFAULT, (false, false)); assert_eq!(down(&k), vec![0x27], "D = right, not the table's D = jump");
+        let mut k = keys(&[0x20]); wasd_keys(&mut k, DEFAULT, (false, false)); assert_eq!(down(&k), vec![b'D'], "Space = jump = the table's D");
+        let mut k = keys(&[0x10, 0xA0]); wasd_keys(&mut k, DEFAULT, (false, false)); assert_eq!(down(&k), vec![b'E'], "Shift = roll (L1, E)");
+        let mut k = keys(&[0x11, 0xA2]); wasd_keys(&mut k, DEFAULT, (false, false)); assert_eq!(down(&k), vec![b'S'], "Ctrl = crouch (circle, S)");
+        let mut k = keys(&[0x51]); wasd_keys(&mut k, DEFAULT, (false, false)); assert_eq!(down(&k), vec![b'W'], "Q = camera left (R2, W)");
+        let mut k = keys(&[0x45]); wasd_keys(&mut k, DEFAULT, (false, false)); assert_eq!(down(&k), vec![b'Q'], "E = camera right (L2, Q)");
+        let mut k = keys(&[]); wasd_keys(&mut k, DEFAULT, (true, true)); assert_eq!(down(&k), vec![b'F', b'R'], "left click kick (F), right click action (R)");
+        // keys outside the layout keep working (arrows, Enter, Esc, F1)
+        let mut k = keys(&[0x26, 0x0D, 0x1B, 0x70]); wasd_keys(&mut k, DEFAULT, (false, false)); assert_eq!(down(&k), vec![0x0D, 0x1B, 0x26, 0x70]);
+        // a table the player changed in the game's Controls screen is followed (jump on K)
+        let mut t = DEFAULT; t[10] = 0x25;
+        let mut k = keys(&[0x20]); wasd_keys(&mut k, t, (false, false)); assert_eq!(down(&k), vec![b'K']);
+    }
+
+    /// the mouse is captured only with the camera on, while playing and focused; in a window only after a click
+    #[test]
+    fn mouse_capture_rule() {
+        assert!(capture_wanted(true, true, true, true, false), "fullscreen: at once");
+        assert!(!capture_wanted(true, true, true, false, false), "window: not before a click");
+        assert!(capture_wanted(true, true, true, false, true), "window: after a click");
+        assert!(!capture_wanted(true, false, true, true, true), "menu or title: released");
+        assert!(!capture_wanted(true, true, false, true, true), "focus lost: released");
+        assert!(!capture_wanted(false, true, true, true, true), "mouse camera off: never");
+    }
+
+    /// Modern has WASD keys and the mouse camera, Original the game's keys and no mouse camera
+    #[test]
+    fn input_preset_defaults() {
+        use crate::settings::Toggles;
+        assert!(Toggles::modern().wasd_keys && Toggles::modern().mouse_camera);
+        assert!(!Toggles::original().wasd_keys && !Toggles::original().mouse_camera);
+        let s = crate::settings::PortSettings::parse("cfg_version=2\npreset=modern\nmouse_sens=200\nmouse_invert=1\n");
+        assert_eq!((s.mouse_sens, s.mouse_invert), (200, true));
+        assert_eq!(crate::settings::PortSettings::parse(&s.to_text()), s);
     }
 }

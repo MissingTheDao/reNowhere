@@ -15,6 +15,18 @@ pub struct Pack {
     pub version: u32,
     pub chunks: Vec<ChunkEntry>,
     pub checksum_ok: bool,
+    /// reGranwich packs only (the next port's game): the header word after the version (round numbers such as 200000 / 250000 in all 58 packs;
+    /// not the file length; meaning not established yet)
+    pub extra: Option<u32>,
+}
+
+/// The two games' pack headers: Lost in Time {version, n} then the table from byte 8; reGranwich (the next port's game)
+/// {version, extra, n} then the table from byte 12 (checked 2026-11-30 on all 58 of its packs: chunks end at the file end, checksums
+/// match). Chunk data, alloc stepping and the checksum are the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    LostInTime,
+    ReGranwich,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,18 +60,27 @@ impl fmt::Display for LzError {
 /// each chunk at the previous offset + alloc. Checksum: the sum of bytes 0..0x7fc read as i8, compared with the
 /// i32 at 0x7fc. Returns None if data is shorter than SECTOR or the table does not fit in it.
 pub fn read_pack(data: &[u8]) -> Option<Pack> {
+    read_pack_as(data, Layout::LostInTime)
+}
+
+/// [`read_pack`] for a given game's header layout.
+pub fn read_pack_as(data: &[u8], layout: Layout) -> Option<Pack> {
     if data.len() < SECTOR {
         return None;
     }
 
     let version = u32::from_le_bytes(data[0..4].try_into().ok()?);
-    let n = u32::from_le_bytes(data[4..8].try_into().ok()?);
+    let (extra, table) = match layout {
+        Layout::LostInTime => (None, 8usize),
+        Layout::ReGranwich => (Some(u32::from_le_bytes(data[4..8].try_into().ok()?)), 12usize),
+    };
+    let n = u32::from_le_bytes(data[table - 4..table].try_into().ok()?);
 
     let mut chunks = Vec::with_capacity(n as usize);
     let mut off = SECTOR;
 
     for i in 0..n {
-        let base = 8usize + 12 * i as usize;
+        let base = table + 12 * i as usize;
         if base + 12 > data.len() {
             return None;
         }
@@ -89,6 +110,7 @@ pub fn read_pack(data: &[u8]) -> Option<Pack> {
         version,
         chunks,
         checksum_ok,
+        extra,
     })
 }
 
@@ -287,5 +309,24 @@ mod tests {
         assert_eq!(pack.version, 1);
         assert_eq!(pack.chunks.len(), 1);
         assert!(!pack.checksum_ok);
+    }
+
+    #[test]
+    fn time_busters_header_has_one_more_word() {
+        // version 0, extra 250000, n = 1, entry {kind 7, size 16, alloc 0x800}; one chunk of 0x800 bytes after the header
+        let mut data = vec![0u8; SECTOR + 0x800];
+        data[4..8].copy_from_slice(&250000u32.to_le_bytes());
+        data[8..12].copy_from_slice(&1u32.to_le_bytes());
+        data[12..16].copy_from_slice(&7u32.to_le_bytes());
+        data[16..20].copy_from_slice(&16u32.to_le_bytes());
+        data[20..24].copy_from_slice(&0x800u32.to_le_bytes());
+        let sum: i32 = data[..0x7fc].iter().map(|&b| b as i8 as i32).sum();
+        data[0x7fc..0x800].copy_from_slice(&sum.to_le_bytes());
+        let p = read_pack_as(&data, Layout::ReGranwich).unwrap();
+        assert_eq!(p.extra, Some(250000));
+        assert_eq!(p.chunks, vec![ChunkEntry { kind: 7, size: 16, alloc: 0x800, offset: SECTOR }]);
+        assert!(p.checksum_ok);
+        // read with Lost in Time's layout, the extra word is taken as the entry count: that table does not fit
+        assert!(read_pack(&data).is_none());
     }
 }

@@ -24,6 +24,25 @@ pub fn ev_line(e: &DsEvent) -> String {
     }
 }
 
+/// the mixer is paused (silence, voice positions kept): the loading picture's hold stops the game, and the audio with it
+pub static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// frames the audio thread mixes ahead of the output (rplay's retro-audio stream ring, kept full by the engine's
+/// update): the sound's fixed delay behind the game. 4096 (93 ms) made speech audibly late behind the picture (user,
+/// 0.3.0 playtest: "audio is slightly desync"; measured 2026-12-02 against the EU original under Wine, level start
+/// picture to music: original +12 ms, 4096 +118 ms, 1024 +10 ms). At least one device period (one callback takes that
+/// many frames at once), a power of two (retro-audio's StreamRing rounds up to one)
+pub const STREAM_RING: usize = 1024;
+/// the stream ring for a device period of `device` frames (None = unknown); AUDIORING=<frames> overrides (diagnostics)
+pub fn stream_ring(device: Option<u32>) -> usize {
+    sim::env_var!("AUDIORING").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| (64..=65536).contains(&n))
+        .unwrap_or_else(|| ring_for(device))
+}
+/// STREAM_RING, or the device period rounded up to a power of two when that is larger
+pub fn ring_for(device: Option<u32>) -> usize {
+    STREAM_RING.max(device.map_or(0, |d| (d as usize).next_power_of_two()))
+}
+
 #[derive(Default)]
 pub struct Sender {
     stores: HashMap<u32, u32>, // data -> size
@@ -153,6 +172,7 @@ impl Mirror {
 
     pub fn mix(&mut self, out: &mut [f32]) {
         out.iter_mut().for_each(|x| *x = 0.0);
+        if PAUSED.load(std::sync::atomic::Ordering::Relaxed) { return; }   // silence, no voice advances
         let bank = &self.bank;
         for v in self.voices.iter_mut().flatten() {
             if !v.playing || v.bits != 16 || v.size == 0 { continue; }
@@ -246,5 +266,55 @@ mod tests {
         assert_eq!(events.len(), 2); // Store and Voice
         let events2 = sender.diff(&mut ds, &mem);
         assert_eq!(events2.len(), 0);
+    }
+
+    /// the delay from the audio thread's mix to the output, measured on the engine as rplay runs it: a stream of
+    /// STREAM_RING frames kept full by update() between device-sized renders; a sound mixed while output frame P plays
+    /// must be heard within the ring plus one device period after P
+    #[test]
+    fn stream_ring_delay() {
+        use retro_audio::engine::{Engine, EngineConfig, PlayOptions};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        let period = 512usize;
+        let mut lead = Vec::new();
+        for ring in [STREAM_RING, 4096] {
+            let (mut eng, mut mixer) = Engine::new(EngineConfig { sample_rate: 44100, ..Default::default() });
+            // the output position (frames played so far) the source sees when it mixes; it mixes one loud frame at its
+            // first pull after 1 s of output, and records the output position at that moment
+            let played = Arc::new(AtomicU64::new(0));
+            let mixed_at = Arc::new(AtomicU64::new(u64::MAX));
+            let (p2, m2) = (played.clone(), mixed_at.clone());
+            let mut fired = false;
+            let src = move |out: &mut [f32]| -> usize {
+                out.iter_mut().for_each(|x| *x = 0.0);
+                if !fired && p2.load(Ordering::Relaxed) >= 44100 && !out.is_empty() { out[0] = 0.9; out[1] = 0.9; fired = true; m2.store(p2.load(Ordering::Relaxed), Ordering::Relaxed); }
+                out.len() / 2
+            };
+            eng.play_stream(src, retro_audio::buffer::Channels::Stereo, 44100, ring, PlayOptions::default()).unwrap();
+            let mut out = vec![0f32; period * 2];
+            let mut heard = None;
+            for _ in 0..400 {
+                eng.update();
+                mixer.render(&mut out, 2);
+                let p = played.load(Ordering::Relaxed);
+                if heard.is_none() { if let Some(k) = out.chunks(2).position(|f| f[0].abs() > 0.5) { heard = Some(p + k as u64); } }
+                played.store(p + period as u64, Ordering::Relaxed);
+            }
+            let (heard, at) = (heard.expect("impulse never heard"), mixed_at.load(Ordering::Relaxed));
+            eprintln!("ring {ring}: mixed while output frame {at} played, heard at output frame {heard}: {} frames = {:.1} ms late", heard - at, (heard - at) as f64 * 1000.0 / 44100.0);
+            lead.push(heard - at);
+        }
+        assert!(lead[0] <= (STREAM_RING + period) as u64, "ring {STREAM_RING}: {} frames late", lead[0]);
+        assert!(lead[1] > lead[0], "the old 4096 ring must be later than the new one");
+    }
+
+    #[test]
+    fn ring_follows_the_device_period() {
+        assert_eq!(ring_for(None), STREAM_RING);
+        assert_eq!(ring_for(Some(441)), STREAM_RING);    // a 10 ms Windows period
+        assert_eq!(ring_for(Some(1024)), 1024);          // PipeWire's default quantum
+        assert_eq!(ring_for(Some(1500)), 2048);          // larger periods: the next power of two
+        assert_eq!(ring_for(Some(4096)), 4096);
     }
 }

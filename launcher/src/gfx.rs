@@ -138,6 +138,8 @@ impl Gfx {
 
     fn font(&self, f: FontId) -> &fontdue::Font { match f { FontId::Title => &self.title, FontId::Body => &self.body } }
 
+    /// the font has a glyph for `c` (Noto Sans has no CJK: a Japanese folder name is shown with '?')
+    pub fn has_glyph(&self, f: FontId, c: char) -> bool { self.font(f).lookup_glyph_index(c) != 0 }
     pub fn measure(&self, f: FontId, px: f32, s: &str) -> f32 {
         let font = self.font(f);
         s.chars().map(|c| font.metrics(c, px).advance_width).sum()
@@ -188,6 +190,12 @@ impl Gfx {
         let x = (cx - w / 2.0).round();
         self.image(t, x + 2.0, y + 2.0, w, h, (0, 0, 0), 180);
         self.image(t, x, y, w, h, c, 255);
+    }
+
+    /// left-aligned text at x
+    pub fn text(&mut self, f: FontId, px: f32, s: &str, x: f32, y: f32, c: (u8, u8, u8)) {
+        let w = self.measure(f, px, s);
+        self.text_centered(f, px, s, x + w / 2.0, y, c);
     }
 
     /// text height of a font size (for vertical centring)
