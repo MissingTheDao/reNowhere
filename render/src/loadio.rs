@@ -8,15 +8,94 @@ use std::path::{Path, PathBuf};
 
 /// high frame rate state (step4/HIRES_HFR.md B): step N's snapshots, the cameras of steps N-1 and N, times
 pub struct Hfr { pub gl: Option<retro_gl11::state::State>, pub cwh: (u32, u32), pub snap: Mem, pub prev_snap: Option<Mem>, pub needs_prep: bool, pub prev: [i32; 6], pub cur: [i32; 6], pub t: std::time::Instant, pub last: std::time::Instant }
+/// the game's malloc heap (0x44fc30 / 0x44fd70 hosted by LoadIo): one constant for every host (players, tools, tests).
+/// 128 MB since 2026-12-04: the 32 MB heap ran out after 13 level loads in one 27-minute session (L03A -> L03A2: the
+/// loader's 3 MB buffer failed, the level loaded empty and the loading picture stayed); the original's Win32 heap grows
+pub const HEAP_BASE: u32 = 0x3000_0000;
+pub const HEAP_SIZE: u32 = 0x0800_0000;
+
+/// DirectSound buffer memory (2026-12-04, DM decision A): its own region, outside the game's heap, as in the original,
+/// where DirectSound's memory is not the C runtime heap. The game itself leaks the 8 duplicates of every looped sample
+/// (0x41e630 makes 10 buffers, the unload in 0x41da00 releases 2), about 1 MB per level load: kept as the original's
+/// (Original exact), it now grows only this region; 256 MB = roughly 250 loads
+pub const DS_BASE: u32 = 0x3800_0000;
+pub const DS_SIZE: u32 = 0x1000_0000;
+
+/// a first-fit heap over one Mem region (the game's malloc heap, the DirectSound region): freed blocks merge with their
+/// neighbours; a block at the top returns to the bump area; never a silent null (exhaustion ends the game loudly)
+#[derive(Clone)]
+pub struct Arena {
+    pub name: &'static str,
+    pub base: u32,
+    pub size: u32,
+    pub next: u32,
+    pub blocks: HashMap<u32, u32>,
+    pub free_list: std::collections::BTreeMap<u32, u32>,
+}
+
+impl Arena {
+    pub fn new(name: &'static str, base: u32, size: u32) -> Arena {
+        Arena { name, base, size, next: base, blocks: HashMap::new(), free_list: std::collections::BTreeMap::new() }
+    }
+    pub fn live(&self) -> u64 { self.blocks.values().map(|&s| s as u64).sum() }
+    /// one line for HEAPSTAT
+    pub fn stat(&self) -> String {
+        format!("{}: top {:#x} of {:#x}, live {:#x} in {} blocks, free list {:#x} in {} (largest {:#x})", self.name,
+            self.next - self.base, self.size, self.live(), self.blocks.len(), self.free_list.values().map(|&s| s as u64).sum::<u64>(),
+            self.free_list.len(), self.free_list.values().max().copied().unwrap_or(0))
+    }
+    pub fn alloc(&mut self, mem: &mut Mem, n: u32) -> u32 {
+        if mem.find(self.base, 1).is_none() {
+            // shared zero pages (copied on the first write): the region costs only the pages in use
+            mem.regions.push((self.base, sim::pages::Pages::zeroed(self.size as usize)));
+        }
+        if n > 0xffff_0000 { return 0; }
+        let size = ((n + 15) & !15).max(16);
+        let hit = self.free_list.iter().find(|(_, &bs)| bs >= size).map(|(&a, &bs)| (a, bs));
+        if let Some((addr, bs)) = hit {
+            self.free_list.remove(&addr);
+            if bs - size >= 16 { self.free_list.insert(addr + size, bs - size); }
+            let mut a = addr;
+            while a < addr + size { mem.set_u32(a, 0); a += 4; }
+            self.blocks.insert(addr, size);
+            if size >= 0x10000 && sim::env_var!("HEAPLOG").is_ok() { eprintln!("[heap] {} alloc {addr:#x} size {size:#x} (reused)", self.name); }
+            return addr;
+        }
+        if self.next + size > self.base + self.size {
+            // never a silent null (2026-12-04): the loader read a level into a null buffer and reported success; the game
+            // ends here through the crash path (crash log in ~/renowhere-dumps) with this message
+            let msg = format!("reNowhere: the game's {} is exhausted: allocation of {n:#x} with {:#x} of {:#x} used ({:#x} live in {} blocks, largest free block {:#x}). Please report this with the crash log.",
+                self.name, self.next - self.base, self.size, self.live(), self.blocks.len(), self.free_list.values().max().copied().unwrap_or(0));
+            eprintln!("[loadio] {msg} (level {:#x})", { let g = mem.u32(0x52fd00); if g != 0 { mem.u32(g + 0x10000) } else { 0 } });
+            panic!("{msg}");
+        }
+        let addr = self.next;
+        self.next += size;
+        self.blocks.insert(addr, size);
+        if size >= 0x10000 && sim::env_var!("HEAPLOG").is_ok() { eprintln!("[heap] {} alloc {addr:#x} size {size:#x}", self.name); }
+        addr
+    }
+    /// unknown or null pointers are ignored
+    pub fn free(&mut self, p: u32) {
+        let Some(size) = (if p == 0 { None } else { self.blocks.remove(&p) }) else { return };
+        if size >= 0x10000 && sim::env_var!("HEAPLOG").is_ok() { eprintln!("[heap] {} free {p:#x} size {size:#x}", self.name); }
+        let (mut a, mut s) = (p, size);
+        if let Some((&pa, &ps)) = self.free_list.range(..a).next_back() {
+            if pa + ps == a { self.free_list.remove(&pa); a = pa; s += ps; }
+        }
+        if let Some(ns) = self.free_list.remove(&(a + s)) { s += ns; }
+        if a + s == self.next { self.next = a; } else { self.free_list.insert(a, s); }
+    }
+}
+
 pub struct LoadIo {
     root: PathBuf,
     files: HashMap<u32, File>,
     next_fd: u32,
-    heap_base: u32,
-    heap_size: u32,
-    heap_next: u32,
-    heap_blocks: HashMap<u32, u32>,
-    heap_free_list: std::collections::BTreeMap<u32, u32>,
+    /// the game's malloc heap (0x44fc30 / 0x44fd70)
+    pub heap: Arena,
+    /// DirectSound buffer memory (render::dsound through renderhost): DS_BASE / DS_SIZE
+    pub ds_heap: Arena,
     pub log: bool,
     /// sscanf source (bytes, cursor) while str_scanf runs
     scan_src: Option<(Vec<u8>, usize)>,
@@ -95,11 +174,8 @@ impl LoadIo {
             root,
             files: HashMap::new(),
             next_fd: 3,
-            heap_base,
-            heap_size,
-            heap_next: heap_base,
-            heap_blocks: HashMap::new(),
-            heap_free_list: std::collections::BTreeMap::new(),
+            heap: Arena::new("memory heap", heap_base, heap_size),
+            ds_heap: Arena::new("sound memory", DS_BASE, DS_SIZE),
             log: false,
             scan_src: None,
             streams: HashMap::new(),
@@ -270,48 +346,17 @@ impl LoadIo {
     /// bump area (fix 2026-11-24, drafted by the local model from a spec, reviewed by Claude: free was a no-op, so after
     /// a few level loads (3 MB loader buffer each) the 32 MB heap ran out at the cutscene -> hub change; the loader then
     /// read into a null buffer and the hub never loaded = the stuck Loading screen)
-    pub fn heap_alloc(&mut self, mem: &mut Mem, n: u32) -> u32 {
-        if mem.find(self.heap_base, 1).is_none() {
-            mem.add(self.heap_base, vec![0; self.heap_size as usize]);
-        }
-        if n > 0xffff_0000 { return 0; }
-        let size = ((n + 15) & !15).max(16);
-        let hit = self.heap_free_list.iter().find(|(_, &bs)| bs >= size).map(|(&a, &bs)| (a, bs));
-        if let Some((addr, bs)) = hit {
-            self.heap_free_list.remove(&addr);
-            if bs - size >= 16 { self.heap_free_list.insert(addr + size, bs - size); }
-            let mut a = addr;
-            while a < addr + size { mem.set_u32(a, 0); a += 4; }
-            self.heap_blocks.insert(addr, size);
-            if size >= 0x10000 && sim::env_var!("HEAPLOG").is_ok() { eprintln!("[heap] alloc {addr:#x} size {size:#x} (reused)"); }
-            return addr;
-        }
-        if self.heap_next + size > self.heap_base + self.heap_size {
-            if self.log { eprintln!("[loadio] heap exhausted: malloc({n:#x}) with {:#x} of {:#x} used", self.heap_next - self.heap_base, self.heap_size); }
-            return 0;
-        }
-        let addr = self.heap_next;
-        self.heap_next += size;
-        self.heap_blocks.insert(addr, size);
-        if size >= 0x10000 && sim::env_var!("HEAPLOG").is_ok() { eprintln!("[heap] alloc {addr:#x} size {size:#x}"); }
-        addr
-    }
+    pub fn heap_alloc(&mut self, mem: &mut Mem, n: u32) -> u32 { self.heap.alloc(mem, n) }
 
-    /// the heap bookkeeping, saved around a pass on a discarded memory copy (the draw-only picture pass)
-    pub fn heap_state(&self) -> (u32, HashMap<u32, u32>, std::collections::BTreeMap<u32, u32>) { (self.heap_next, self.heap_blocks.clone(), self.heap_free_list.clone()) }
-    pub fn heap_restore(&mut self, s: (u32, HashMap<u32, u32>, std::collections::BTreeMap<u32, u32>)) { (self.heap_next, self.heap_blocks, self.heap_free_list) = s; }
+    /// free (0x44fd70)
+    pub fn heap_free(&mut self, _mem: &mut Mem, p: u32) { self.heap.free(p) }
+    /// DirectSound buffer memory (DS_BASE region)
+    pub fn ds_alloc(&mut self, mem: &mut Mem, n: u32) -> u32 { self.ds_heap.alloc(mem, n) }
+    pub fn ds_free(&mut self, p: u32) { self.ds_heap.free(p) }
 
-    /// free (0x44fd70): unknown or null pointers are ignored; neighbours are merged; a block at the top returns to the bump area
-    pub fn heap_free(&mut self, _mem: &mut Mem, p: u32) {
-        let Some(size) = (if p == 0 { None } else { self.heap_blocks.remove(&p) }) else { return };
-        if size >= 0x10000 && sim::env_var!("HEAPLOG").is_ok() { eprintln!("[heap] free {p:#x} size {size:#x}"); }
-        let (mut a, mut s) = (p, size);
-        if let Some((&pa, &ps)) = self.heap_free_list.range(..a).next_back() {
-            if pa + ps == a { self.heap_free_list.remove(&pa); a = pa; s += ps; }
-        }
-        if let Some(ns) = self.heap_free_list.remove(&(a + s)) { s += ns; }
-        if a + s == self.heap_next { self.heap_next = a; } else { self.heap_free_list.insert(a, s); }
-    }
+    /// the heaps' bookkeeping, saved around a pass on a discarded memory copy (the draw-only picture pass)
+    pub fn heap_state(&self) -> (Arena, Arena) { (self.heap.clone(), self.ds_heap.clone()) }
+    pub fn heap_restore(&mut self, s: (Arena, Arena)) { (self.heap, self.ds_heap) = s; }
 
     fn format(&self, mem: &Mem, fmt: u32, va: &[u32]) -> String {
         let fmt_str = self.cstr(mem, fmt);
@@ -574,7 +619,60 @@ mod tests {
         let mut mem = Mem::default(); let mut l = io();
         let a = l.heap_alloc(&mut mem, 5); let b = l.heap_alloc(&mut mem, 1);
         assert_eq!((a, b), (0x10000, 0x10010));
-        assert_eq!(l.heap_alloc(&mut mem, 0x2000), 0);
+    }
+    /// an exhausted heap ends the game loudly, never a null pointer the game reads as a buffer
+    #[test]
+    #[should_panic(expected = "heap is exhausted")]
+    fn heap_exhausted_panics() {
+        let mut mem = Mem::default(); let mut l = io();
+        let _ = l.heap_alloc(&mut mem, 0x2000);
+    }
+    /// DirectSound memory lives in its own region: it never takes from the game's heap, frees go back to it, and its
+    /// exhaustion is reported as its own
+    #[test]
+    fn ds_memory_is_its_own_region() {
+        let mut mem = Mem::default(); let mut l = io();
+        let d = l.ds_alloc(&mut mem, 0x100);
+        assert_eq!(d, DS_BASE);
+        assert!(l.heap.blocks.is_empty() && l.heap.next == l.heap.base, "the game heap is untouched");
+        let e = l.ds_alloc(&mut mem, 0x10);
+        l.ds_free(d); l.ds_free(e);
+        assert_eq!((l.ds_heap.next, l.ds_heap.blocks.len(), l.ds_heap.free_list.len()), (DS_BASE, 0, 0), "freed back to the bump area");
+    }
+    #[test]
+    #[should_panic(expected = "sound memory is exhausted")]
+    fn ds_memory_exhaustion_is_loud() {
+        let mut mem = Mem::default();
+        let mut a = Arena::new("sound memory", 0x10000, 0x1000);
+        let _ = a.alloc(&mut mem, 0x2000);
+    }
+    /// the game heap, the DirectSound region, the actor pool and the text slots do not overlap (hotfix-0.3.1)
+    #[test]
+    fn port_regions_do_not_overlap() {
+        let r: [(&str, u64, u64); 4] = [("heap", HEAP_BASE as u64, HEAP_SIZE as u64), ("sound", DS_BASE as u64, DS_SIZE as u64),
+            ("actor pool", crate::actdist::PP_BASE as u64, crate::actdist::PP_MAX as u64 * 0xb8), ("text slots", crate::menuhost::SCRATCH as u64, 0x10000)];
+        for (i, &(n1, b1, l1)) in r.iter().enumerate() {
+            for &(n2, b2, l2) in &r[i + 1..] { assert!(b1 + l1 <= b2 || b2 + l2 <= b1, "{n1} and {n2} overlap"); }
+        }
+    }
+    /// every host builds its heap from HEAP_BASE / HEAP_SIZE (2026-12-04: the size was a literal in six places)
+    #[test]
+    fn every_host_uses_the_heap_constants() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut seen = 0;
+        for dir in ["render/src", "render/examples", "texdump/src"] {
+            for e in std::fs::read_dir(root.join(dir)).unwrap() {
+                let p = e.unwrap().path();
+                if p.extension().map_or(true, |x| x != "rs") || p.ends_with("loadio.rs") { continue; }
+                let t = std::fs::read_to_string(&p).unwrap();
+                for l in t.lines().filter(|l| l.contains("LoadIo::new(")) {
+                    seen += 1;
+                    assert!(l.contains("HEAP_BASE") && l.contains("HEAP_SIZE"), "{}: heap not from the constants: {}", p.display(), l.trim());
+                }
+                assert!(!t.contains("0x0200_0000"), "{}: the old heap size literal", p.display());
+            }
+        }
+        assert!(seen >= 6, "only {seen} LoadIo::new calls found");
     }
 }
 

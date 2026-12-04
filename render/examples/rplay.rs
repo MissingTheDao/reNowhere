@@ -123,7 +123,7 @@ fn main() {
     gl.capture = false;
     gl.sink = gl_tx;
     let mut host = RenderHost { inner: Host { pad, log: BTreeMap::new(), hs: hs.clone() }, gl, sim: Rc::new(Sim {}),
-        io: render::loadio::LoadIo::new(std::path::PathBuf::from(sim::env_var!("GAMEDIR").unwrap_or("../run/game/bin".into())), 0x3000_0000, 0x0200_0000) };
+        io: render::loadio::LoadIo::new(std::path::PathBuf::from(sim::env_var!("GAMEDIR").unwrap_or("../run/game/bin".into())), render::loadio::HEAP_BASE, render::loadio::HEAP_SIZE) };
     let sim = host.sim.clone();
     // WIDE=<output w>,<output h>,<virtual w> (step4/WIDESCREEN.md): the drawing pass at a wider view
     // the demo default (hand-written 2026-11-24): widescreen matched to the window's aspect (height 384, width and virtual
@@ -692,7 +692,7 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
     let mut gl = GlHost::new(&slots, Some(r)); gl.capture = false;
     let hs = Rc::new(RefCell::new(HostStep { step: 0, ticks: 0, music: None, load: None, voices: None }));
     let mut host = RenderHost { inner: Host { pad: vec![], log: BTreeMap::new(), hs }, gl, sim: Rc::new(Sim {}),
-        io: render::loadio::LoadIo::new(std::path::PathBuf::from("."), 0x3000_0000, 0x0200_0000) };
+        io: render::loadio::LoadIo::new(std::path::PathBuf::from("."), render::loadio::HEAP_BASE, render::loadio::HEAP_SIZE) };
     host.io.wide = wide;
     host.io.win = Some((w, hh));
     let rt0 = render::glhost::t0();   // HFRLOG2 time base; shared with the game thread (snapshot publish times)

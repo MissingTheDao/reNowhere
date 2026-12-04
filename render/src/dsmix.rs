@@ -53,9 +53,11 @@ impl Sender {
     pub fn diff(&mut self, ds: &mut DSound, mem: &Mem) -> Vec<DsEvent> {
         let mut events = Vec::new();
 
+        // stores freed by a last Release (their address may come back with other samples)
+        for d in ds.dropped.drain(..) { self.stores.remove(&d); }
         // Process stores (data buffers)
         for buffer in &ds.buffers {
-            if buffer.primary { continue; }
+            if buffer.primary || buffer.dead { continue; }
             let data = buffer.data;
             let size = buffer.size;
             
@@ -86,7 +88,7 @@ impl Sender {
 
         // Process write events for dirty regions (drained)
         for buffer in ds.buffers.iter_mut() {
-            if buffer.primary { buffer.dirty.clear(); continue; }
+            if buffer.primary || buffer.dead { buffer.dirty.clear(); continue; }
             let (data, size) = (buffer.data, buffer.size);
             for (off, len) in buffer.dirty.drain(..) {
                 if off >= size { continue; }

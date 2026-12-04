@@ -935,7 +935,7 @@ impl RenderHost {
     pub fn r_ds_create(&mut self, m: &mut Mem, _guid: u32, out: u32, _outer: u32) -> u32 {
         let mut ds = std::mem::take(&mut self.io.ds);
         let io = &mut self.io;
-        let r = ds.create(m, &mut |mm: &mut Mem, n: u32| io.heap_alloc(mm, n), out);
+        let r = ds.create(m, &mut |mm: &mut Mem, n: u32| io.ds_alloc(mm, n), out);
         self.io.ds = ds;
         r
     }
@@ -945,7 +945,8 @@ impl RenderHost {
         ds.log = sim::env_var!("DSLOG").is_ok();
         if ds.log { eprintln!("[dsound] caller {:x?}", sim::gen::CALLS.with(|c| c.borrow().clone())); }
         let io = &mut self.io;
-        let r = ds.call(m, &mut |mm: &mut Mem, n: u32| io.heap_alloc(mm, n), obj, off, args, now, per);
+        let r = ds.call(m, &mut |mm: &mut Mem, n: u32| io.ds_alloc(mm, n), obj, off, args, now, per);
+        for p in ds.to_free.drain(..) { self.io.ds_free(p); }
         self.io.ds = ds;
         // as on DirectSound hardware, a buffer call takes effect at once (2026-11-27, user: the pause menu repeated sound:
         // the game stops the music outside the sound updates, so the stop waited for the next update)

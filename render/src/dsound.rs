@@ -23,6 +23,8 @@ pub struct Buffer {
     pub freq: u32,
     pub primary: bool,
     pub dirty: Vec<(u32, u32)>,
+    /// released for the last time: its object (and its data, when no live duplicate shares it) went back to the heap
+    pub dead: bool,
 }
 
 #[derive(Default)]
@@ -36,6 +38,11 @@ pub struct DSound {
     /// review C4: COM reference counts of buffer objects beyond the first (AddRef +1, Release -1); the last Release
     /// stops the buffer and forgets the object, as DirectSound frees it
     pub extra_refs: HashMap<u32, u32>,
+    /// heap blocks a last Release gave up, freed by the caller after the call (2026-12-04, L03A2 freeze: Release freed
+    /// nothing, so every level's sound bank stayed on the 32 MB heap until a level load found no room)
+    pub to_free: Vec<u32>,
+    /// sample stores freed since the mirror's last diff: a new buffer at the same address must be sent again
+    pub dropped: Vec<u32>,
 }
 
 pub enum Kind {
@@ -51,6 +58,8 @@ impl DSound {
             log: false,
             changed: true,
             extra_refs: HashMap::new(),
+            to_free: Vec::new(),
+            dropped: Vec::new(),
         }
     }
 
@@ -101,7 +110,7 @@ impl DSound {
                 let o = alloc(mem, 16);
                 mem.set_u32(o, 0x0D5B0000 + self.buffers.len() as u32);
                 self.buffers.push(Buffer { obj: o, data, size, rate, channels, bits, block_align: block_align.max(1), avg_bytes,
-                    playing: false, looping: false, play_start: 0, start_pos: 0, volume: 0, pan: 0, freq: rate, primary, dirty: Vec::new() });
+                    playing: false, looping: false, play_start: 0, start_pos: 0, volume: 0, pan: 0, freq: rate, primary, dirty: Vec::new(), dead: false });
                 self.objects.insert(o, Kind::Buffer(self.buffers.len() - 1));
                 if out != 0 { mem.set_u32(out, o); }
             }
@@ -116,7 +125,7 @@ impl DSound {
                 let s = &self.buffers[si];
                 let nb = Buffer { obj: o, data: s.data, size: s.size, rate: s.rate, channels: s.channels, bits: s.bits,
                     block_align: s.block_align, avg_bytes: s.avg_bytes, playing: false, looping: false, play_start: 0,
-                    start_pos: 0, volume: s.volume, pan: s.pan, freq: s.freq, primary: false, dirty: Vec::new() };
+                    start_pos: 0, volume: s.volume, pan: s.pan, freq: s.freq, primary: false, dirty: Vec::new(), dead: false };
                 self.buffers.push(nb);
                 self.objects.insert(o, Kind::Buffer(self.buffers.len() - 1));
                 if out != 0 { mem.set_u32(out, o); }
@@ -160,8 +169,13 @@ impl DSound {
                     Some(n) if *n > 0 => { *n -= 1; return *n + 1; }
                     _ => {
                         if b.playing { b.playing = false; self.changed = true; }
+                        // as DirectSound frees the buffer: its object, and its samples once no live duplicate uses them
+                        b.dead = true;
+                        let data = b.data;
                         self.extra_refs.remove(&obj);
                         self.objects.remove(&obj);
+                        self.to_free.push(obj);
+                        if !self.buffers.iter().any(|o| !o.dead && o.data == data) { self.to_free.push(data); self.dropped.push(data); }
                         return 0;
                     }
                 }
@@ -234,6 +248,32 @@ mod tests {
         ds.call(&mut mem, &mut alloc, buf, 0x30, &[buf, 0, 0, 1], 0, 100);
         ds.call(&mut mem, &mut alloc, buf, 0x10, &[buf, 0x1020, 0], 300, 100);
         assert_eq!(mem.u32(0x1020), (3 * 5880) % 0x1000);
+    }
+    #[test]
+    fn last_release_frees_object_and_unshared_data() {
+        let mut ds = DSound::new();
+        let mut mem = Mem::default();
+        mem.add(0x1000, vec![0; 0x10000]);
+        let mut next = 0x8000u32;
+        let mut alloc = |_m: &mut Mem, n: u32| { let a = next; next += (n + 15) & !15; a };
+        ds.create(&mut mem, &mut alloc, 0x1000);
+        let dev = mem.u32(0x1000);
+        mem.set_u32(0x2008, 0x100);
+        ds.call(&mut mem, &mut alloc, dev, 0x0c, &[dev, 0x2000, 0x1004, 0], 0, 100);
+        let buf = mem.u32(0x1004);
+        ds.call(&mut mem, &mut alloc, dev, 0x14, &[dev, buf, 0x1008], 0, 100);
+        let dup = mem.u32(0x1008);
+        let data = ds.buffers[0].data;
+        ds.call(&mut mem, &mut alloc, buf, 0x04, &[buf], 0, 100);
+        ds.call(&mut mem, &mut alloc, buf, 0x08, &[buf], 0, 100);
+        assert!(ds.to_free.is_empty(), "a Release after AddRef keeps the buffer");
+        ds.call(&mut mem, &mut alloc, buf, 0x08, &[buf], 0, 100);
+        assert_eq!(ds.to_free, vec![buf], "the duplicate still uses the samples");
+        ds.to_free.clear();
+        ds.call(&mut mem, &mut alloc, dup, 0x08, &[dup], 0, 100);
+        assert_eq!(ds.to_free, vec![dup, data]);
+        assert_eq!(ds.dropped, vec![data]);
+        assert!(ds.buffers.iter().all(|b| b.dead));
     }
     #[test]
     fn buffer_end_is_exact_in_real_time() {

@@ -17,16 +17,33 @@ Data root: `$RENOWHERE_HOME`, else `$XDG_DATA_HOME/renowhere` (`~/.local/share/r
 
 | Path | Content |
 |---|---|
-| `run/game/{bin,bze,data,speeches,track}`, `run/game/ScrnBgEn.bmp` | copied from the disc's `Datas/` |
+| `run/discs/<id>/` (`us16`, `eu10`) | each imported PC disc's files from its `Datas/`, hash-checked, read-only |
+| `run/game/{bin,bze,data,speeches,track}`, `run/game/ScrnBgEn.bmp` | the game folder, assembled from the discs (below) |
+| `discs.tsv` | the install record: the imported discs, their files, the base disc |
+| `view.tsv` | what the last assembly of `run/game` placed (crash recovery) |
 | `work/` | empty; the game runs with this as its folder so its built-in `../run/game/bin/bugs.exe` resolves |
 | `art/<hash>.rgba` | the four title textures from the capture run |
-| `launcher.cfg` | `disc=`, `setup=done`, `upscale=kept/original/skipped/done` |
+| `launcher.cfg` | `disc=` (the base), `setup=done`, `upscale=kept/original/skipped/done`, `built_base=`, `tool.<name>=` own tool folders |
 | `saves/`, `texpack/` | as before (the game's own) |
 
 The game is started as `<game> "bugs.exe /OPENGL"` (no recording: it builds its machine profile from this computer,
 render/src/profile.rs, main session bd50688) with `GAMEDIR`, `TEXPACK`, `RENOWHERE_SAVES`
 set; the user's settings file `saves/renowhere.cfg` (formerly `port.cfg`, still read when the new one is missing) applies as usual. On Linux the launcher `exec`s the game (one process); on Windows it waits
 for it and exits with its code.
+
+## Several discs (US 1.6 and Europe 1.0)
+The first imported PC disc is the base: the game code is built from its `bugs.exe`, and its files win where both discs
+have a file. "Discs…" on the last setup screen adds the other disc (its languages and loading screens join; no
+rebuild), switches the base ("Play as …", the game is built again) or removes the non-base disc. Every disc's files
+stay in `run/discs/<id>`; `run/game` holds hard links to them (copies where the file system has no hard links, e.g.
+FAT/exFAT: then the game files take twice the space). `bin/config.pc` is always a copy.
+
+- The game folder's files are read-only links into the discs' files: do not edit them. Settings the game writes
+  (`config.pc`, saves) are in `saves/`; edit `saves/config.pc`, not `run/game/bin/config.pc`.
+- First start after updating from a one-disc install (before the stores): the launcher moves that disc's files into
+  `run/discs/<id>` once, checking each file's hash (a minute or two). A file that no longer matches the disc stops
+  this with a message to import the disc again; a changed `bin/config.pc` is kept as `saves/config.pc` first.
+- Files in `run/game` that no disc installed (other tools' output) are never touched.
 
 ## Game program
 `$RENOWHERE_GAME`, else `renowhere-game` next to the launcher, else `examples/rplay` next to it (a developer build:
@@ -35,6 +52,24 @@ for it and exits with its code.
 "Building the game" for a release = preparing the data from the disc (above); the program itself comes prebuilt or
 from `cargo build --release -p launcher --example rplay`. Whether a binary containing the translated code may be
 distributed at all is the user's open decision (see the release questions); nothing here is public.
+
+## Own tools and offline builds (0.2.5)
+The game is built on this computer by `tools/build_game.py`, which downloads pinned tools from their official sites
+(`tools/build_tools.json`, sha256 checked). Two ways around a failing download or a stale link:
+
+- **Own tools.** Setup → *Own tools…* (also offered when a build fails): per tool a switch, a folder button, the
+  version found and *Test*. Linux: Ghidra (the install folder with `Ghidra/application.properties`), Java (a JDK
+  folder with `bin/java`, Java 25 or newer), Rust (a toolchain folder with `bin/rustc` and `bin/cargo`, host
+  `x86_64-unknown-linux-gnu`, e.g. `~/.rustup/toolchains/<name>`); Windows also Python (the folder with
+  `python.exe`), llvm-mingw and CMake (their install folders). Kept in `launcher.cfg` as `tool.<name>=<folder>` and
+  `tool.<name>.use=yes|no`. A version other than the pinned one is used with a warning: a different Ghidra or Java
+  can decompile differently, which the build detects by comparing the decompile with the release's manifest
+  (`tools/ghidra/decomp.sha256`). The driver alone: `build_game.py ... --tool ghidra=<dir>` or
+  `RENOWHERE_TOOL_GHIDRA=<dir>` (also `JAVA`, `RUST`, `PYTHON`, `LLVM_MINGW`, `CMAKE`); `build_game.py --check-tools
+  --tool ...` only checks. The own folders are never changed or deleted.
+- **Offline files.** A pinned archive put into `<data root>/build-cache/downloads` is used without downloading when its
+  sha256 matches. When a download fails, the error screen lists the missing files and *Open folder* opens that folder;
+  `MISSING.txt` there names each file with its sha256 and official link.
 
 ## Frame and colours
 The launcher draws the same frame as the game's title and pause menus (user 2026-11-27: "match the game"): the

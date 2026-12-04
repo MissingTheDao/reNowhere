@@ -140,7 +140,7 @@ pub fn dive_gated(actor: u32) -> bool {
 // ---- the part pool (BBLIT fog.c on_part_pool / pp_keep, part_extra 1024): far actors need parts; the pool (carved by the
 // loader next to other pools) is moved to an own buffer of PP_MAX parts with its capacity raised by PART_EXTRA; levels
 // loaded from a menu only rewrite the capacity, pp_keep raises it again (new slots free as 0x448890 leaves them) ----
-const PP_MAX: i32 = 8000;
+pub const PP_MAX: i32 = 8000;
 const PART_EXTRA: i32 = 1024;
 /// the pool buffer's address in the port's memory (a region of its own)
 pub const PP_BASE: u32 = 0x5800_0000;
