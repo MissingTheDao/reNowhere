@@ -4,6 +4,8 @@
 //! here, plus this crate's own generated functions in `gen`.
 pub use sim::{anim, helpers, kinds, mem, phase_b, Sim};
 pub mod decal;
+pub mod langscreen;
+pub mod levelentry;
 pub mod ps1voice;
 pub mod padglyph;
 pub mod profile;
@@ -18,6 +20,7 @@ pub mod bbrec;
 pub mod bbgpu;
 pub mod bblayers;
 pub mod bbdraw;
+pub mod bbframe;
 pub mod haze;
 pub mod fadein;
 pub mod actdist;
@@ -32,6 +35,14 @@ pub mod settings;
 pub mod portmenu;
 pub mod i18n;
 pub mod menuhost;
+pub mod menuscript;
+pub mod menumode;
+pub mod pausefeed;
+pub mod lettering;
+pub mod pagenames;
+pub mod pauseguide;
+pub mod wasdkeys;
+pub mod settingspages;   // the Settings pages in the game's own style (MENU-HIRES 12.7; DRAFT, held)
 pub mod menudraw;
 pub mod ps1blend;
 mod delegate;
@@ -39,9 +50,26 @@ mod delegate;
 pub mod byaddr;
 #[allow(clippy::all, unused_imports)]
 pub mod gen {
-    pub use sim::gen::*;
-    use crate::mem::Mem; use crate::Sim; use crate::phase_b::OutsideB;
-    include!("gen_render.rs");
-    include!("gen_loader.rs");   // the level loader 0x42e7a0 and its closure (tools/loader_gen.sh)
+    // the generated render and loader functions and sim's generated code, re-exported by ONE glob so that a
+    // replacement's explicit `pub use` in perf/select.rs shadows its generated original for every caller (0.4.0,
+    // release/0.4.0-PERF-MECHANISM.md); inside `generated` its own definitions shadow sim's of the same name, as before
+    pub use generated::*;
+    include!("perf/select.rs");
+    #[allow(clippy::all, unused_imports)]
+    pub mod generated {
+        pub use sim::gen::*;
+        use crate::mem::Mem; use crate::Sim; use crate::phase_b::OutsideB;
+        include!("gen_render.rs");
+        include!("gen_loader.rs");   // the level loader 0x42e7a0 and its closure (tools/loader_gen.sh)
+    }
 }
+/// x87 extended precision for the functions c2rs translates with --x87-ext (finding 19)
+pub mod x87;
+/// 0.4.0 hand-written replacements of generated render / loader functions (release/0.4.0-PERF-MECHANISM.md)
+pub mod perf;
 
+
+/// PADREC / PADPLAY (the input recorder and its replay; diagnostic switches, compiled out of release builds)
+pub fn env_rec_path(name: &'static str) -> Result<&'static str, ()> {
+    match name { "PADREC" => sim::env_var!("PADREC"), "PADPLAY" => sim::env_var!("PADPLAY"), _ => Err(()) }
+}

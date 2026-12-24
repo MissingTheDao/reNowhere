@@ -9,6 +9,11 @@ cd "$(dirname "$0")/.."
 # no builder paths in the binary (QA S2): the home, cargo and rustup folders and the tree are remapped (later flags win)
 CH=${CARGO_HOME:-$HOME/.cargo} RH=${RUSTUP_HOME:-$HOME/.rustup}
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=home --remap-path-prefix=$CH=cargo --remap-path-prefix=$RH=rustup --remap-path-prefix=$PWD=renowhere"
+# the player build's scripts import under the launcher's embeddable Python (no script folder, no site-packages; N150 rc0
+# 2026-12-19: c2rs.py's `import genio` broke every Windows player build after 12-07)
+python3 tools/check_isolated_imports.py
+# both editions' generated-source manifests match this tree's generator (N150 rc1 2026-12-19: a stale EU manifest)
+tools/check_gen_refs.sh
 cargo build --release -p launcher
 mkdir -p "$OUT"
 python3 tools/package.py --version "$V" --os linux --launcher target/release/renowhere --out "$OUT"

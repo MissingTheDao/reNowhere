@@ -8,7 +8,7 @@ use std::collections::HashMap;
 pub const FADE_TICKS: f64 = 8.0;
 
 /// BBLIT's fade-in is on: FADEIN unset or negative (port.cfg fade_in = -1, the default since 2026-11-26 for parity);
-/// FADEIN=<seconds> > 0 = "Soft", our own alpha fade of every new object (user-tuned 2026-11-24); 0 = off
+/// FADEIN=<seconds> > 0 = "Soft", our own alpha fade of every new object (tuned 2026-11-24); 0 = off
 pub fn on() -> bool {
     sim::env_var!("FADEIN").ok().and_then(|v| v.parse::<f32>().ok()).map_or(true, |s| s < 0.0)
 }
@@ -28,11 +28,13 @@ impl FadeIn {
     pub fn scan(&mut self, build: u32, level: u32, test: bool, cut: bool, verts: &[(u64, f32)], in_a: &mut dyn FnMut(usize) -> bool) {
         if self.level != Some(level) { self.level = Some(level); self.level_build = build; }
         let grace = build < self.level_build + FADE_GRACE;
-        if self.tab.len() > 2048 { self.tab.retain(|_, o| o.last + 2 >= build); }
+        if self.tab.len() > 2048 { self.tab.retain(|_, o| o.last + FADE_TICKS as u32 >= build); }
         for (i, &(obj, z)) in verts.iter().enumerate() {
             let o = self.tab.entry(obj).or_default();
             if o.last != build {
-                if o.last + 1 < build {   // absent in the previous step: it appears now
+                // gone for less than a fade (blinking): no newcomer, as bbgpu.rs
+                let blink = o.last != 0 && build - o.last <= FADE_TICKS as u32;
+                if o.last + 1 < build && !blink {   // absent in the previous step: it appears now
                     o.first = build;
                     o.distant = !grace && (o.last != 0 || build > 2);
                     o.inview = !test && !cut;   // no previous camera: as before; a cut: at once
@@ -72,6 +74,13 @@ mod tests {
         assert_eq!(FadeIn::hide16(0.0), 16);
         assert_eq!(FadeIn::hide16(1.0), 0);
         assert_eq!(FadeIn::hide16(0.5), 8);
+        // away for a step: whole at once; away for longer than a fade: it fades in again
+        let mut g = FadeIn::default();
+        for b in 1..=60 { g.scan(b, 5, true, false, if b == 58 { &[] } else { &far }, &mut |_| true); }
+        assert_eq!(g.shown(1, 59, 0.0).min(1.0), 1.0);
+        for b in 61..=75 { g.scan(b, 5, true, false, &[], &mut |_| true); }
+        g.scan(76, 5, true, false, &far, &mut |_| true);
+        assert_eq!(g.shown(1, 76, 0.0), 0.0);
         // revealed by turning (not on screen from the previous camera): at once
         let mut g = FadeIn::default();
         for b in 1..=50 { g.scan(b, 5, true, false, &far, &mut |_| true); }

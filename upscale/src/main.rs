@@ -170,6 +170,9 @@ fn batch(tex: &str, pack: &str, weights: Option<&str>) -> i32 {
     // the pack's colour tag from the dump (texdump writes colour.txt; missing = pc): the game uses only a pack of its colours
     let colour = std::fs::read_to_string(std::path::Path::new(tex).join("colour.txt")).map(|t| t.trim().to_string()).unwrap_or_else(|_| "pc".into());
     if let Err(e) = std::fs::write(std::path::Path::new(pack).join("colour.txt"), format!("{colour}\n")) { eprintln!("[upscale] {pack}: {e}"); return 1; }
+    // the completion marker (player report P7, 2026-12-05): written after the last texture, removed while a run is going, so
+    // a run ended part-way (the launcher closed, a crash) leaves a pack the launcher offers to continue
+    let _ = std::fs::remove_file(std::path::Path::new(pack).join(COMPLETE));
     let list = ordered(tex);
     let total = list.len();
     let nlevels = list.iter().filter(|x| x.4 != 999).map(|x| x.4).collect::<std::collections::BTreeSet<_>>();
@@ -218,8 +221,11 @@ fn batch(tex: &str, pack: &str, weights: Option<&str>) -> i32 {
     if nlevels.contains(&cur_level) { levels_done += 1; println!("level {levels_done} {}", nlevels.len()); }
     eprintln!("[upscale] {runs} model runs (deduped) for {total} textures");
     eprintln!("[upscale] {total} textures in {:.1} s", t0.elapsed().as_secs_f32());
+    if let Err(e) = std::fs::write(std::path::Path::new(pack).join(COMPLETE), format!("{total}\n")) { eprintln!("[upscale] {pack}: {e}"); return 1; }
     0
 }
+/// the pack's completion marker (launcher setup::texpack_complete)
+const COMPLETE: &str = "complete.txt";
 
 #[cfg(test)]
 mod estimate_tests {

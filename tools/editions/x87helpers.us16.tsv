@@ -1,0 +1,21 @@
+# x87gen helper table (tools/x87gen.py) for bugs.exe US v1.6, sha256 6e15f92076614e3ee218c34c5dee566bf273e5bfee77d831cfbf78aa2d29e235
+# Rows: entry name address fpu_args= sha256= (the hash of the entry's translated instructions and embedded data);
+# role address name; import slot name mode; global address length; const address length. Addresses, lengths,
+# names, roles and hashes only, no byte content (tools/export_public.py checks the format).
+entry	acos	00451530	fpu_args=1	sha256=e47a486a9f1065fa8f7fc1b48b41efdb76327666375c73e20e247359ea276d91
+entry	pow	00451310	fpu_args=2	sha256=775acb82e5fdf2ef99f0677b4182f493a9f14627d295a22d70395f3bab82a08f
+# the C runtime's user-replaceable _matherr hook (the runtime's default here); called only when the link-time
+# flag (the last const row) is zero
+role	00408a50	matherr
+# RaiseException: called only by the runtime's exception raiser, i.e. for an exception unmasked in the control word
+import	009cc354	RaiseException	panic
+# the C runtime's data: the fast-path flag (set at run time) and errno
+global	004b1e0c	4
+global	004b1e14	4
+# constants in .data that the program never writes: a double constant of acos, pow's double special-value
+# table, the flag raiser's extended constants, the extended special values, the link-time _matherr flag
+const	004ae630	8
+const	004b0cc0	40
+const	004b0dc0	48
+const	004b0e50	10
+const	004b10d0	4

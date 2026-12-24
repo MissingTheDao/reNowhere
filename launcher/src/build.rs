@@ -8,7 +8,6 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use crate::setup::{Paths, Shared};
 
@@ -22,7 +21,7 @@ pub fn build_root(paths: &Paths) -> PathBuf {
     #[cfg(unix)]
     { build_root_unix(&paths.root, cache_home().as_deref(), current_uid()) }
     #[cfg(not(unix))]
-    { build_root_for(&paths.root, cfg!(windows), &env::var("SystemDrive").unwrap_or_else(|_| "C:".into())) }
+    { build_root_for(&paths.root, cfg!(windows), &plain_user_base()) }
 }
 
 /// the example folder of the messages that ask for a plain data folder
@@ -76,7 +75,7 @@ pub fn tool_pin(tree: &Path, name: &str) -> Option<(String, String)> {
 }
 
 /// the Python that runs the driver: python3 on Linux (a listed prerequisite); on Windows the pinned embeddable package,
-/// downloaded once into the cache (curl.exe and tar.exe ship with Windows 10+)
+/// downloaded once into the cache (net.rs, unzip.rs: no curl.exe or tar.exe)
 pub fn python(paths: &Paths, tree: &Path, p: &Shared) -> Result<PathBuf, String> {
     if !cfg!(windows) { return Ok(PathBuf::from("python3")); }
     // the player's own Python (Own tools)
@@ -94,21 +93,15 @@ pub fn python(paths: &Paths, tree: &Path, p: &Shared) -> Result<PathBuf, String>
     let (zip, part) = (dl.join(&name), dl.join(format!("{name}.part")));
     if crate::sha256::file_hex(&zip).ok().as_deref() != Some(sha.as_str()) {
         let _ = fs::remove_file(&part);
-        let mut c = Command::new(sys_tool("curl.exe"))
-            .args(["--fail", "--location", "--proto", "=https", "--proto-redir", "=https", "--silent", "--show-error", "--output"]).arg(&part).arg(&url)
-            .stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("curl did not start ({e})"))?;
         if let Ok(mut g) = p.lock() { g.file = "Downloading Python".into(); g.total = 0; }
-        let st = loop {
-            if let Some(st) = c.try_wait().map_err(|e| e.to_string())? { break st; }
-            if let Ok(mut g) = p.lock() { g.done = fs::metadata(&part).map(|m| m.len()).unwrap_or(0); }
-            std::thread::sleep(Duration::from_millis(200));
-        };
+        // 0.4.0: in process (net.rs: WinHTTP on Windows), no System32\curl.exe
+        let dl_err = crate::net::download(&url, &part, &mut |done, _| { if let Ok(mut g) = p.lock() { g.done = done; } }).err();
         // offline: the same file put into the downloads folder by hand is used (sha256 checked above)
         let offline = |why: &str| {
             if let Ok(mut g) = p.lock() { g.missing = vec![name.clone()]; }
             format!("{why} Without a download: put {name} (sha256 {sha}, from {url}) into {}, or use your own Python (Own tools).", dl.display())
         };
-        if !st.success() { let _ = fs::remove_file(&part); return Err(offline("The Python download failed. Check the connection.")); }
+        if let Some(e) = dl_err { let _ = fs::remove_file(&part); return Err(offline(&format!("The Python download failed ({e}). Check the connection."))); }
         if crate::sha256::file_hex(&part).map_err(|e| e.to_string())? != sha {
             let _ = fs::remove_file(&part);
             return Err(offline("The Python download does not match its checksum."));
@@ -118,8 +111,13 @@ pub fn python(paths: &Paths, tree: &Path, p: &Shared) -> Result<PathBuf, String>
     let _ = fs::remove_dir_all(&tmp);
     let _ = fs::remove_dir_all(&dir);   // an older half-unpacked folder without python.exe
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let st = Command::new(sys_tool("tar.exe")).arg("-xf").arg(&zip).arg("-C").arg(&tmp).status().map_err(|e| format!("tar did not start ({e})"))?;
-    if !st.success() || !tmp.join("python.exe").is_file() { let _ = fs::remove_dir_all(&tmp); return Err("Unpacking Python failed.".into()); }
+    // 0.4.0: unpacked in process (unzip.rs), no System32\tar.exe (stock Wine and older Windows have none)
+    if let Ok(mut g) = p.lock() { g.file = "Unpacking Python".into(); g.total = 0; }
+    let r = crate::unzip::extract(&zip, &tmp);
+    if r.is_err() || !tmp.join("python.exe").is_file() {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(format!("Unpacking Python failed{}.", r.err().map(|e| format!(" ({e})")).unwrap_or_default()));
+    }
     fs::rename(&tmp, &dir).map_err(|e| e.to_string())?;
     Ok(dir.join("python.exe"))
 }
@@ -187,10 +185,13 @@ pub fn run_build(paths: &Paths, delete_cache: bool, p: Shared, child: Arc<Mutex<
         let _ = std::fs::create_dir_all(&logs);
         let err_log = std::fs::File::create(logs.join("driver-stderr.log")).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
         cmd.env("PYTHONUTF8", "1");
+        // Windows: the driver downloads its tools through this program (`--download`, net.rs), never through a curl.exe
+        #[cfg(windows)]
+        cmd.env("RENOWHERE_FETCH", env::current_exe().map_err(|e| format!("The launcher's own path is unknown ({e})."))?);
         // review B4: the driver gets its own process group, so cancelling can stop Ghidra and cargo with it (kill_tree)
         #[cfg(unix)]
         { use std::os::unix::process::CommandExt; cmd.process_group(0); }
-        let mut c = cmd.current_dir(&tree).stdout(Stdio::piped()).stderr(err_log).spawn()
+        let mut c = crate::console::no_window(&mut cmd).current_dir(&tree).stdout(Stdio::piped()).stderr(err_log).spawn()
             .map_err(|e| format!("The build did not start ({}: {e}).", py.display()))?;
         let out = c.stdout.take().ok_or("no build output")?;
         if let Ok(mut g) = child.lock() { *g = Some(c); }
@@ -238,8 +239,7 @@ pub fn run_build(paths: &Paths, delete_cache: bool, p: Shared, child: Arc<Mutex<
 /// helper (a lock held across its recursion, symlinks followed).
 /// the tree the build runs in: a shipped tree (it has tree.sha256: the AppImage, the Windows zip, the Linux tar) is
 /// synced into <build cache>/source, a developer tree is used in place. The fixed place and the sync keep unchanged files
-/// (and their times) and the generated sources, so an update recompiles only what changed (user 2026-12-01: "an update
-/// path that only rebuild changed files"); a first build or a damaged copy simply copies everything.
+/// (and their times) and the generated sources, so an update recompiles only what changed (2026-12-01); a first build or a damaged copy simply copies everything.
 pub fn writable_tree(paths: &Paths, tree: &Path, p: &Shared) -> Result<PathBuf, String> {
     if !tree.join("tree.sha256").is_file() { return Ok(tree.to_path_buf()); }
     let source_dir = tree.ancestors().find(|a| a.file_name().is_some_and(|n| n == "source"))
@@ -365,9 +365,9 @@ mod tests {
 mod sys_tool_test {
     #[test]
     fn system_programs_by_full_path() {
-        let p = super::sys_tool("tar.exe");
-        if cfg!(windows) { assert!(p.is_absolute() && p.ends_with("System32/tar.exe"), "{}", p.display()); }
-        else { assert_eq!(p, std::path::PathBuf::from("tar")); }
+        let p = super::sys_tool("taskkill.exe");
+        if cfg!(windows) { assert!(p.is_absolute() && p.ends_with("System32/taskkill.exe"), "{}", p.display()); }
+        else { assert_eq!(p, std::path::PathBuf::from("taskkill")); }
     }
 }
 
@@ -406,16 +406,28 @@ pub fn plain_build_path(path: &str) -> bool {
 }
 
 /// the folder the build files (cache, tools, the source copy, logs) go under: `root` itself unless on Windows its path is
-/// not plain (plain_build_path), then `<system_drive>\renowhere-build-<8 hex of the sha256 of the lower-cased path>`
+/// not plain (plain_build_path), then `<base>\reNowhere\build-<8 hex of the sha256 of the lower-cased path>`, base =
+/// plain_user_base (0.4.0: no longer the drive's root)
 /// (N150 S5-10 2026-12-02: 8.3 short names were turned back into long ones by the bat / Java, and Ghidra's log4j failed
 /// on "Bob’s"; DM: the whole build cache outside the data folder for such paths)
 #[cfg_attr(unix, allow(dead_code))]   // Windows only (unix: build_root_unix)
-pub fn build_root_for(root: &std::path::Path, windows: bool, system_drive: &str) -> std::path::PathBuf {
+pub fn build_root_for(root: &std::path::Path, windows: bool, base: &str) -> std::path::PathBuf {
     let text = root.to_string_lossy();
     if !windows || (root.to_str().is_some() && plain_build_path(&text)) { return root.to_path_buf(); }
     let mut h = crate::sha256::Sha256::new();
     h.update(text.to_lowercase().as_bytes());
-    std::path::PathBuf::from(format!("{system_drive}\\renowhere-build-{}", &crate::sha256::hex(&h.finish())[..8]))
+    // 0.4.0 (rule of 2026-12-06: nothing directly under C:\): under a plain per-user folder (plain_user_base)
+    std::path::PathBuf::from(format!("{base}\\reNowhere\\build-{}", &crate::sha256::hex(&h.finish())[..8]))
+}
+
+/// Windows: the plain folder the build fallbacks go under (0.4.0 goal "No folders directly under C:\", rule of
+/// 2026-12-06): %LOCALAPPDATA% when its path is plain (plain_build_path), else %ProgramData% (a user name with a space or
+/// non-ASCII letters; 8.3 short forms are no way out: the bat / Java / cargo turned them back into long ones, N150 S5-10
+/// and c-test 6); never a drive's root. Hand-written (perf04 2026-12-19, lane B; a few lines, the local model was away)
+#[cfg_attr(unix, allow(dead_code))]   // Windows only
+pub fn plain_user_base() -> String {
+    let plain = |k: &str| env::var(k).ok().filter(|p| plain_build_path(p) && p.trim_end_matches(['\\', '/']).len() > 3);
+    plain("LOCALAPPDATA").or_else(|| plain("ProgramData")).unwrap_or_else(|| "C:\\ProgramData".into())
 }
 
 /// the unix form of plain_build_path (2026-12-03, rc 0.3.0 check 1c: on Linux any non-ASCII character in the build
@@ -602,11 +614,12 @@ mod build_root_tests {
         assert_eq!(build_root_for(Path::new("/home/j\u{fc}rgen/data"), false, "C:"), Path::new("/home/j\u{fc}rgen/data"));
         let bob = build_root_for(Path::new("C:\\rn test\\Bob\u{2019}s stuff\\renowhere-data"), true, "C:");
         let t = bob.to_string_lossy().into_owned();
-        assert!(t.starts_with("C:\\renowhere-build-") && t.len() == "C:\\renowhere-build-".len() + 8, "{t}");
-        assert!(t["C:\\renowhere-build-".len()..].chars().all(|c| c.is_ascii_hexdigit()), "{t}");
+        assert!(t.starts_with("C:\\reNowhere\\build-") && t.len() == "C:\\reNowhere\\build-".len() + 8, "{t}");
+        assert!(t["C:\\reNowhere\\build-".len()..].chars().all(|c| c.is_ascii_hexdigit()), "{t}");
         // the same folder in another letter case: the same build folder; another folder: another one
         assert_eq!(build_root_for(Path::new("C:\\RN TEST\\BOB\u{2019}S STUFF\\RENOWHERE-DATA"), true, "C:"), bob);
         assert_ne!(build_root_for(Path::new("C:\\rn test\\J\u{fc}rgen\\renowhere-data"), true, "C:"), bob);
-        assert!(build_root_for(Path::new("C:\\J\u{fc}rgen"), true, "D:").to_string_lossy().starts_with("D:\\renowhere-build-"));
+        let j = build_root_for(Path::new("C:\\J\u{fc}rgen"), true, "C:\\Users\\bob\\AppData\\Local");
+        assert!(j.to_string_lossy().starts_with("C:\\Users\\bob\\AppData\\Local\\reNowhere\\build-"), "{j:?}");
     }
 }

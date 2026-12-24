@@ -131,7 +131,7 @@ pub fn seed(r: &Rec, exe: &[(u32, Vec<u8>)]) -> Mem {
     // renderer BSS 0x5f0000..0x7c7000 (camera floats, clip/portal buffers, vertex buffer): written by simulation
     // functions (0x40efb0 family, 0x411350, 0x411b10) before they read it within a frame; a recording without
     // RENOWHERE_CALLBSS has no such region, so the port's writes were dropped and reads returned 0 (hand-written fix)
-    if !mem.regions.iter().any(|(b, v)| *b <= 0x6ac220 && 0x6ac224 <= b + v.len() as u32) { mem.add(0x5f0000, vec![0; 0x1d7000]); }
+    if !mem.regions().iter().any(|(b, v)| *b <= 0x6ac220 && 0x6ac224 <= b + v.len() as u32) { mem.add(0x5f0000, vec![0; 0x1d7000]); }
     mem
 }
 

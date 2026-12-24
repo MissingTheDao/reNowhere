@@ -1,0 +1,8 @@
+[package]
+name = "retro-menu"
+version = "0.2.0"
+edition = "2021"
+description = "Game-agnostic replacement menus for retro game ports: screen model, navigation intents, executor-level menu events, layout/drawing through a canvas trait, end-state compare"
+license = "MIT OR Apache-2.0"
+
+[dependencies]

@@ -113,7 +113,10 @@ impl<'a> App<'a> {
             self.texpack_n = texpack_count(self.paths);
             self.pack_pc = crate::setup::texpack_colour(&self.paths.texpack) == Some("pc");
             self.upscaler = upscaler_binary().is_some() && texdump_binary().is_some();
-            self.partial = partial_state(Cfg::load(&self.paths.cfg).get("upscale") == Some("partial"), self.texpack_n);
+            // partial: stopped with Cancel (launcher.cfg), or ended any other way before the end (no completion marker and
+            // fewer textures than the disc has; P7: the launcher closed during the upscale)
+            let complete = crate::setup::texpack_complete(&self.paths.texpack, self.workload().map(|w| w.0));
+            self.partial = partial_state(Cfg::load(&self.paths.cfg).get("upscale") == Some("partial") || !complete, self.texpack_n);
             if self.upscaler && !self.bench_started {
                 self.bench_started = true;
                 let b = self.bench.clone();
@@ -131,7 +134,7 @@ impl<'a> App<'a> {
         let (a, t) = (&self.paths.art, &self.paths.texpack);
         // LOGO[0] holds the whole title logo; the second plaque texture is blank (all texels transparent)
         if let Some(l0) = art::load_texture(a, t, art::LOGO[0], 512, 128) { self.logo = self.tex(&l0); }
-        // the frame of the game's title and pause menus (user 2026-11-27: the launcher matches the game; main b28afcf): the
+        // the frame of the game's title and pause menus (2026-11-27: the launcher matches the game; main b28afcf): the
         // public-domain Cleland ornament, render/assets/frame (README.txt for provenance and the release caveat)
         let f = art::Image { w: CL_W, h: CL_H, px: CLELAND.to_vec() };
         self.frame = self.tex(&f);
@@ -330,10 +333,12 @@ impl<'a> App<'a> {
             let tex = paths.root.join(if replace { "texdump-ps1" } else { "texdump" });
             let dest = if replace { paths.root.join("texpack-ps1") } else { paths.texpack.clone() };
             let mut d = Command::new(dump);
+            crate::console::no_window(&mut d);
             // a new pack is made for the PS1 colours (Modern, where the pack is used; DM + advisor 2026-12-02): the dump
             // without the PC's colour grade, tagged ps1 (texdump writes colour.txt, the upscaler copies it to the pack)
             d.arg("--all").arg(&paths.game_bin).arg(&tex).arg("4").current_dir(&paths.work).env("RENOWHERE_TEXCOLOUR", "ps1");
             let mut u = Command::new(up);
+            crate::console::no_window(&mut u);
             u.arg(&tex).arg(&dest).arg(model_path(&paths));
             for (label, mut c) in [("Reading the textures", d), ("Upscaling", u)] {
                 let label: &str = label;
@@ -787,7 +792,7 @@ impl<'a> App<'a> {
         }
     }
 
-    /// the game strip under the panel: this game (gold) and the sequel as a disabled "Coming soon" tease (user 2026-11-30).
+    /// the game strip under the panel: this game (gold) and the sequel as a disabled "Coming soon" tease (2026-11-30).
     /// Not a button: never selectable by mouse, keys or pad.
     fn draw_games(&mut self) {
         const GAMES: [(&str, Option<&str>); 2] = [("Bugs Bunny: Lost in Time", None), ("Bugs Bunny & Taz: Time Busters", Some("Coming soon"))];
@@ -972,6 +977,13 @@ pub fn run(paths: &Paths) -> Outcome {
             if let Some(o) = app.event(&mut ev) { return o; }
             while unsafe { SDL_PollEvent(&mut ev) } { if let Some(o) = app.event(&mut ev) { return o; } }
         }
+        // test aid: LAUNCHER_CANCEL_AFTER=<s> presses Cancel after that long on the upscaling screen (before the
+        // LAUNCHER_SEQ branch, whose `continue` skipped it: N150 pass 3b, 2026-12-07)
+        if app.screen == Screen::Upscaling {
+            if let Some(lim) = std::env::var("LAUNCHER_CANCEL_AFTER").ok().and_then(|v| v.parse::<f32>().ok()) {
+                if app.screen_t.elapsed().as_secs_f32() > lim { eprintln!("[launcher] test: cancel after {lim} s"); if let Some(o) = app.activate(Act::Cancel) { return o; } }
+            }
+        }
         // test aid: LAUNCHER_AUTOPRESS=1 presses the first (or a LAUNCHER_PREFER) button of every screen after 40 frames on it
         if std::env::var("LAUNCHER_AUTOPRESS").is_ok() {
             app.auto += 1;
@@ -1014,12 +1026,6 @@ pub fn run(paths: &Paths) -> Outcome {
             let cs = app.controls();
             let pick = cs.iter().find(|(l, _, _)| pref.split(',').any(|p| !p.is_empty() && p.trim() == l)).or(cs.first()).map(|c| c.1);
             if app.auto == 40 && app.screen != Screen::Upscaling { if let Some(a) = pick { if let Some(o) = app.activate(a) { return o; } } }
-        }
-        // test aid: LAUNCHER_CANCEL_AFTER=<s> presses Cancel after that long on the upscaling screen
-        if app.screen == Screen::Upscaling {
-            if let Some(lim) = std::env::var("LAUNCHER_CANCEL_AFTER").ok().and_then(|v| v.parse::<f32>().ok()) {
-                if app.screen_t.elapsed().as_secs_f32() > lim { eprintln!("[launcher] test: cancel after {lim} s"); if let Some(o) = app.activate(Act::Cancel) { return o; } }
-            }
         }
         let picked = PICKED.lock().ok().and_then(|mut g| g.take());
         if let Some(p) = picked { app.picked(p); }

@@ -132,7 +132,7 @@ def main():
         recs = encode(src, out)
         if '\n'.join(decode(src, recs)) != ot:
             sys.exit(f'{a.patch}: encoder self-check failed')
-        open(a.patch, 'w', newline='\n').write(
+        open(a.patch, 'w', encoding='utf-8', newline='\n').write(
             f'refpatch 1\nsrc {sha(sb)}\nout {sha(ob)}\nlines {len(out)}\n' + ''.join(r + '\n' for r in recs))
         lits = sum(len(x) for r in recs if r.startswith(':') for x in parse_pieces(r[1:]) if isinstance(x, str))
         refs = sum(1 for r in recs if r.startswith(':') for x in parse_pieces(r[1:]) if isinstance(x, tuple))

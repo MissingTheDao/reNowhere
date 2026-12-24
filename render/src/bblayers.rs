@@ -1,4 +1,4 @@
-//! Floor layers (2026-12-02, always on; PCLAYERS=1 restores the PC's drawing): translucent world triangles lying on an
+//! Floor layers (part of "Glows on surfaces", Feature::TransLayers; off while the PS1 draw order is on): translucent world triangles lying on an
 //! earlier opaque surface ("layers", e.g. the hub floor's glow over its base) are found once per face (LayerCache, keyed
 //! by the face's vertex identities), and the draws are split so a base / layer run is its own draw; a layer is drawn over
 //! a base without the depth test, as the PS1 draws it (in order), where the PC's screen-linear depth made the two
@@ -12,12 +12,12 @@ const G: usize = 64;
 /// at most this many tested triangles: the direct scan instead of the grid
 const DIRECT_MAX: usize = 64;
 
-/// on in both renderers (BBGPU and the OpenGL path; user 2026-12-02: fixes like this are part of the port, not a preset);
-/// PCLAYERS=1 (parity harness only, no menu) restores the PC's z-tested drawing of layers; read once
-pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("PCLAYERS").is_none_or(|v| v != "1"))
-}
+/// on in both renderers (BBGPU and the OpenGL path) with "Glows on surfaces", unless the PS1 draw order is on: there the
+/// layers are drawn over their base by the order (render/src/perf/ot.rs). Checked per frame: both can change while playing
+pub fn enabled() -> bool { sim::features::on(sim::features::Feature::TransLayers) && !sim::otlog::enabled() }
+
+/// `enabled` for a picture made during the level load `load` (Snapshot::level_gen)
+pub fn enabled_in(load: u32) -> bool { sim::features::on(sim::features::Feature::TransLayers) && !sim::otlog::enabled_in(load) }
 
 /// one triangle in draw order: its three (x, y, view z) positions, whether it can take part, whether it is opaque, and
 /// its scene (a depth clear starts a new scene: a base must be in the layer's scene)
@@ -434,6 +434,17 @@ pub fn mark_layers_gl(v: &[Vertex], ops: &mut Vec<Op>, vkeys: &[u64]) {
 mod tests {
     use super::*;
     use crate::bbgpu::{GpuCmd, GpuVert, Upload};
+
+    /// follows the row alone, so a preset with another row changed keeps the drawing of its own "Glows on surfaces"
+    #[test]
+    fn on_with_glows_on_surfaces_and_without_the_order() {
+        use sim::features::{on, set, Feature};
+        let _one = crate::menumode::ONE_TEST.lock().unwrap_or_else(|e| e.into_inner());   // other tests set every switch
+        let was = (on(Feature::TransLayers), on(Feature::Ps1Order));
+        let got = [(false, false), (true, false), (true, true), (false, true)].map(|(t, o)| { set(Feature::TransLayers, t); set(Feature::Ps1Order, o); super::enabled() });
+        set(Feature::TransLayers, was.0); set(Feature::Ps1Order, was.1);
+        assert_eq!(got, [false, true, false, false]);
+    }
 
     fn up_with(tris: &[([[f32; 3]; 3], bool /*trans*/)]) -> Upload {
         let mut up = Upload::default();

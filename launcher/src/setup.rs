@@ -457,12 +457,18 @@ pub fn built_for_base(paths: &Paths) -> bool {
 
 /// the game languages a player may choose in the launcher: only with a disc whose install offered a choice (the
 /// Europe disc; the US disc's installer fixed the language) and, of those, the languages whose speech and loading
-/// screens are installed (crate::installrec::offered_languages). Empty: no choice.
+/// screens are installed (crate::installrec::offered_languages). Empty: no choice here, also when the game is the Europe
+/// edition, which asks for the language itself at every start.
 pub fn language_choices(paths: &Paths) -> Vec<u8> {
     let Some(rec) = InstallRecord::load(&paths.record()) else { return Vec::new() };
     if !rec.discs.iter().any(|r| DISCS.iter().any(|d| d.name == r.name && d.choose_language)) { return Vec::new(); }
+    if base_chooses(&rec) { return Vec::new(); }
     offered_languages(&rec, &paths.game_root())
 }
+
+/// the game folder's base disc is one whose game opens with the language screen (the Europe edition)
+fn base_chooses(rec: &InstallRecord) -> bool { rec.base_disc().and_then(|b| disc_of(&b.name)).is_some_and(|d| d.choose_language) }
+pub fn opens_with_languages(paths: &Paths) -> bool { InstallRecord::load(&paths.record()).is_some_and(|r| base_chooses(&r)) }
 
 /// the language the game will start in: config.pc byte 8 of the save folder's copy (the game reads it first), else of
 /// the installed one
@@ -503,6 +509,7 @@ pub fn game_command(paths: &Paths, cmdline: &str) -> Option<Command> {
     // no recording argument: the game builds its machine profile from this computer (render/src/profile.rs)
     command.arg(cmdline).current_dir(&paths.work)
         .env("GAMEDIR", &paths.game_bin).env("TEXPACK", &paths.texpack).env("RENOWHERE_SAVES", &paths.saves);
+    crate::renderer::apply(&mut command);   // under Wine: Vulkan or OpenGL, its DX12 shows a black window
     Some(command)
 }
 
@@ -530,7 +537,7 @@ pub fn capture_art(paths: &Paths, secs: u32) -> usize {
     if fs::create_dir_all(&dump).is_err() { return 0; }
     // headless first (renowhere-texdump level 0 = the title, the game's own code, no window); the game window otherwise
     if let Some(bin) = texdump_binary() {
-        let st = Command::new(bin).arg(&paths.game_bin).arg(&dump).arg("0").current_dir(&paths.work)
+        let st = crate::console::no_window(&mut Command::new(bin)).arg(&paths.game_bin).arg(&dump).arg("0").current_dir(&paths.work)
             .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         if st.map(|s| s.success()).unwrap_or(false) && crate::art::harvest(&dump, &paths.art) == 4 {
             let _ = fs::remove_dir_all(&dump);
@@ -600,7 +607,7 @@ pub fn model_ok(paths: &Paths) -> bool {
 /// then the sha256 check and the rename. Errors in Progress.error.
 pub fn download_model(paths: &Paths, p: Shared) {
     let dest = model_path(paths);
-    // curl.exe reads its arguments in the ANSI code page (N150 S5 "テスト": the data folder became "???"): it writes into
+    // (until 0.4.0 curl.exe read its arguments in the ANSI code page, N150 S5 "テスト": the data folder became "???"): written into
     // the build folder (crate::build::build_root, plain ASCII), and the checked file is moved into place from Rust
     let part = crate::build::cache_dir(paths).join("downloads").join("4x-UltraSharp.safetensors.part");
     let r = (|| -> Result<(), String> {
@@ -608,20 +615,10 @@ pub fn download_model(paths: &Paths, p: Shared) {
         fs::create_dir_all(part.parent().ok_or("bad path")?).map_err(|e| e.to_string())?;
         let _ = fs::remove_file(&part);
         if let Ok(mut g) = p.lock() { g.total = MODEL_SIZE; g.file = "huggingface.co/Kim2091/UltraSharp".into(); }
-        let mut child = Command::new(crate::build::sys_tool("curl.exe"))
-            .args(["--fail", "--location", "--proto", "=https", "--proto-redir", "=https", "--silent", "--show-error", "--output"]).arg(&part).arg(MODEL_URL)
-            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn()
-            .map_err(|e| format!("curl did not start ({e}). Download the file yourself and use \"Choose file\": {MODEL_URL}"))?;
-        let st = loop {
-            if let Some(st) = child.try_wait().map_err(|e| e.to_string())? { break st; }
-            if let Ok(mut g) = p.lock() { g.done = fs::metadata(&part).map(|m| m.len()).unwrap_or(0); }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        };
-        if !st.success() {
-            let mut msg = String::new();
-            if let Some(mut e) = child.stderr.take() { let _ = e.read_to_string(&mut msg); }
+        // 0.4.0: in process (net.rs: WinHTTP on Windows), no System32\curl.exe
+        if let Err(e) = crate::net::download(MODEL_URL, &part, &mut |done, _| { if let Ok(mut g) = p.lock() { g.done = done; } }) {
             let _ = fs::remove_file(&part);
-            return Err(format!("The download failed ({}). {}", msg.trim(), "Check the connection, or download the file yourself and use \"Choose file\"."));
+            return Err(format!("The download failed ({e}). Check the connection, or download the file yourself and use \"Choose file\"."));
         }
         let h = crate::sha256::file_hex(&part).map_err(|e| e.to_string())?;
         if h != MODEL_SHA256 { let _ = fs::remove_file(&part); return Err("The downloaded model does not match the expected file (sha256).".into()); }
@@ -645,7 +642,7 @@ pub fn import_model(paths: &Paths, src: &Path) -> Result<(), String> {
 /// Err = no usable GPU (exit 3) or the tool is missing
 pub fn bench_gpu() -> Result<(f64, f64), String> {
     let bin = upscaler_binary().ok_or("the upscaler is missing")?;
-    let out = Command::new(bin).arg("--bench").stderr(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
+    let out = crate::console::no_window(&mut Command::new(bin)).arg("--bench").stderr(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
     if out.status.code() == Some(3) { return Err("no usable graphics card".into()); }
     let t = String::from_utf8_lossy(&out.stdout);
     let v: Vec<&str> = t.split_whitespace().collect();
@@ -730,6 +727,16 @@ mod portable_test {
     }
 }
 
+/// the pack is complete: the upscaler's completion marker (complete.txt, written after its last texture), or for a pack made
+/// before the marker at least the disc's texture count (player report P7, 2026-12-05: a run ended by closing the launcher
+/// left 1059 of 4121 textures, and the Upscale screen took it for a finished pack)
+pub fn texpack_complete(dir: &std::path::Path, expected: Option<usize>) -> bool {
+    dir.join("complete.txt").is_file() || expected.is_some_and(|n| n > 0 && texpack_count_in(dir) >= n)
+}
+fn texpack_count_in(dir: &std::path::Path) -> usize {
+    fs::read_dir(dir).map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".rgba")).count()).unwrap_or(0)
+}
+
 /// the colour tag of a texture pack folder: None when it has no "*.rgba" file; Some("ps1") when <dir>/colour.txt (trimmed)
 /// is exactly "ps1"; otherwise Some("pc") (no tag file = a pack made before the tag, graded PC colours; 2026-12-02)
 pub fn texpack_colour(dir: &std::path::Path) -> Option<&'static str> {
@@ -756,5 +763,38 @@ mod texpack_colour_tests {
         assert_eq!(texpack_colour(&d), Some("pc"));
         fs::remove_dir_all(&d).unwrap();
         assert_eq!(texpack_colour(&d), None, "missing folder");
+    }
+    /// P7 (2026-12-05): a pack the launcher's close cut short is not complete; the marker or (packs from before it) the full
+    /// count is
+    #[test]
+    fn pack_complete_by_marker_or_count() {
+        let d = std::env::temp_dir().join(format!("rn-texpack-complete-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        for i in 0..3 { fs::write(d.join(format!("{i:016x}_4x4.rgba")), "").unwrap(); }
+        fs::write(d.join("colour.txt"), "ps1\n").unwrap();
+        fs::write(d.join("0000000000000009_4x4.rgba.part"), "").unwrap();
+        assert!(!super::texpack_complete(&d, Some(5)), "3 of 5, tagged, no marker: partial (the N150 case)");
+        assert!(!super::texpack_complete(&d, None), "unknown disc, no marker");
+        assert!(super::texpack_complete(&d, Some(3)), "an old pack with the full count");
+        fs::write(d.join("complete.txt"), "5\n").unwrap();
+        assert!(super::texpack_complete(&d, Some(5)) && super::texpack_complete(&d, None), "the marker");
+        fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+    /// only a game whose base disc is the Europe edition opens with the language screen (and starts without a level); with the
+    /// US disc as the base the launcher's own button stays
+    #[test]
+    fn the_base_disc_decides() {
+        let d = |id: &str| RecDisc::from_disc(DISCS.iter().find(|d| d.id == id).unwrap());
+        let rec = |discs: Vec<RecDisc>, base: Option<&str>| InstallRecord { base: base.map(|b| d(b).name), discs };
+        assert!(!base_chooses(&rec(vec![], None)), "nothing installed");
+        assert!(!base_chooses(&rec(vec![d("us16")], None)) && base_chooses(&rec(vec![d("eu10")], None)));
+        assert!(base_chooses(&rec(vec![d("us16"), d("eu10")], Some("eu10"))));
+        assert!(!base_chooses(&rec(vec![d("us16"), d("eu10")], Some("us16"))));
     }
 }

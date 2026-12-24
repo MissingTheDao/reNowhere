@@ -18,9 +18,9 @@ impl OutsideB for RenderHost {
     fn music_stop(&mut self, mem: &mut Mem) { self.inner.music_stop(mem) }
     fn stream_stop(&mut self, mem: &mut Mem) { self.inner.stream_stop(mem) }
     fn music_update(&mut self, mem: &mut Mem) { self.r_music_update(mem) }
-    fn joy_poll(&mut self, mem: &mut Mem, x: u32, y: u32, buttons: u32) -> u32 { self.inner.joy_poll(mem, x, y, buttons) }
+    fn joy_poll(&mut self, mem: &mut Mem, x: u32, y: u32, buttons: u32) -> u32 { let r = crate::menuhost::joy_poll(mem, buttons); if r != 0 { r } else { self.inner.joy_poll(mem, x, y, buttons) } }
     fn input_poll(&mut self, mem: &mut Mem) { self.r_input_poll(mem) }
-    fn pad_status(&mut self, mem: &mut Mem) { self.inner.pad_status(mem) }
+    fn pad_status(&mut self, mem: &mut Mem) { self.r_pad_status(mem) }   // the generated 0x449080 (2026-12-05)
     fn render_parts(&mut self, mem: &mut Mem, list: u32) { self.r_render_parts(mem, list) }
     fn render_44b370(&mut self, mem: &mut Mem, a: u32) { self.r_render_44b370(mem, a) }
     fn render_44c4b0(&mut self, mem: &mut Mem, a: u32) { self.r_render_44c4b0(mem, a) }
@@ -100,7 +100,7 @@ impl OutsideB for RenderHost {
     fn draw_dist(&mut self, mem: &mut Mem, d: i32) -> i32 { self.r_draw_dist(mem, d) }
     fn screen_x(&mut self, mem: &mut Mem) -> i32 { self.r_screen_x(mem) }
     /// HOST_PC_GRADE: the OpenGL path's colour grading of texture uploads (0x420960): off for the "PS1 texture colours" fix
-    /// (Modern; the PS1 has no such step, user hub item 2026-12-02) and in the PS1 base (ps1-extras); 1 = the original
+    /// (Modern; the PS1 has no such step, hub item 2026-12-02) and in the PS1 base (ps1-extras); 1 = the original
     fn pc_grade(&mut self, _mem: &mut Mem) -> i32 {
         let ps1 = crate::settings::PS1_EXTRAS && crate::glhost::PS1.load(std::sync::atomic::Ordering::Relaxed);
         if ps1 || sim::features::on(sim::features::Feature::Ps1TexColours) { 0 } else { 1 }

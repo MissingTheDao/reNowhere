@@ -1,0 +1,8 @@
+# vendored copy of the a2m-engine crate a2m-x87 (crates/a2m-x87), commit 8880ad4, unmodified: fixes go to a2m first, then re-vendor
+# licence: MIT OR Apache-2.0 (as Cargo.toml); files and sha256 (sha256sum -c VENDORED, comment lines ignored):
+fff510438c2b5efaa3b82434611fa7d8767ea4c0d5cc6258095f99f63e918bb5  Cargo.toml
+0ea9f015c26cd461d92ddf6c17fdfab4cfdb06081f94b00811556e1ff4f9479d  src/hw.rs
+935214cdb3133918f78c3c00965de8b6bc3d0166caeb5a5ee4418023de2b0c3f  src/lib.rs
+1d7621d8604a04125ede0146c3f1ce4d19a8b7046ff4beda6e5c0f625a21733f  src/machine.rs
+60566d0b237a695b94a1e6d2f56e6d44b6927ba31d0b9fa04fbc9d6e86e57b7a  src/soft.rs
+980993a436130189e917488b6153e4aaa5df3837fc9a002043d07b3b17dcfc77  src/tests.rs

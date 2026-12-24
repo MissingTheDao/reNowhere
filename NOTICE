@@ -2,10 +2,10 @@ reNowhere
 Copyright (c) 2026 the reNowhere contributors
 Licensed under the MIT licence (LICENSE-MIT) or the Apache License 2.0 (LICENSE-APACHE), at your option.
 
-reNowhere contains no code or data of Bugs Bunny: Lost in Time. The game's logic is translated on the player's own
-computer from the player's own copy of the game (tools/build_game.py) and is never part of this repository or of the
-release packages. Bugs Bunny, Looney Tunes and all related characters and names are trademarks of Warner Bros.;
-reNowhere is not affiliated with or endorsed by Warner Bros., Behaviour Interactive or Infogrames.
+reNowhere contains no original code or data of Bugs Bunny: Lost in Time. Some of the game's functions have been
+rewritten by hand and are part of this repository; the rest of the game's logic is translated on the player's own
+computer. Bugs Bunny, Looney Tunes and all related characters and names are trademarks of Warner Bros.; reNowhere is not
+affiliated with or endorsed by Warner Bros., Behaviour Interactive or Infogrames.
 
 Third-party material
 --------------------
@@ -35,10 +35,7 @@ ported from it are used under its MIT licence:
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
-Kenney Input Prompts (https://kenney.nl), button icons in render/assets/glyphs and render/assets/padglyphs: CC0 1.0
-(render/assets/padglyphs/License-kenney.txt).
-
-Noto Sans and Bowlby One SC, fonts in render/assets/fonts: SIL Open Font License 1.1 (render/assets/fonts/OFL*.txt).
+Noto Sans, Liberation Sans and Bowlby One SC, fonts in render/assets/fonts: SIL Open Font License 1.1 (render/assets/fonts/OFL*.txt).
 
 Menu frame in render/assets/frame: see render/assets/frame/README.txt for its source and licence.
 

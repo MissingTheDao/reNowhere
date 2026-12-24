@@ -2,8 +2,8 @@
 //! report each draw-list node's PS1 blend mode (make_ps1blend.py: HOST_PRIM_VARIANT), the flush reports each node it is
 //! about to draw (HOST_NODE_BLEND), and the GL host gets that node's mode as a blend override. Mode 0 (B/2 + F/2) keeps
 //! the engine's own blend; 1 additive, 2 subtractive, 3 quarter-additive. On in the PS1 style and, by default, in the
-//! playable build (settings ps1_blend, env PS1BLEND; BBLIT-Remaster draws PS1 transparency by default, user 2026-11-26:
-//! "if our game looks worse we cannot achieve parity"); otherwise every hook is a no-op.
+//! playable build (settings ps1_blend, env PS1BLEND; BBLIT-Remaster draws PS1 transparency by default, 2026-11-26);
+//! otherwise every hook is a no-op.
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -43,7 +43,7 @@ pub fn frame_start(gl: &mut crate::glhost::GlHost) {
 }
 
 /// a semi-transparent TMD primitive: its node(s) get the mode when the PC draws it semi-transparent (it has a variant
-/// texture); without one it stays opaque as on the PC (review fix 2026-11-25, user: rerouting those made the hub's hole
+/// texture); without one it stays opaque as on the PC (review fix 2026-11-25: rerouting those made the hub's hole
 /// fill see-through, "left is correct right is wrong")
 pub fn prim_variant(variant: i32, _tex: i32, node: i32, node2: i32, mode: i32) -> i32 {
     if !on() || variant == 0 { return variant; }

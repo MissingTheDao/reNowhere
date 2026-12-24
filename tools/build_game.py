@@ -27,6 +27,25 @@ import own_tools
 
 PORT4 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIN = os.name == 'nt'
+
+
+def remap_rustflags(env, prefixes):
+    """CARGO_ENCODED_RUSTFLAGS (0x1f between flags: paths may hold spaces): the caller's flags (CARGO_ENCODED_RUSTFLAGS,
+    else RUSTFLAGS split at white space, as cargo does) followed by one --remap-path-prefix=<path>=<name> per prefix"""
+    enc = env.get('CARGO_ENCODED_RUSTFLAGS')
+    flags = [f for f in enc.split('\x1f') if f] if enc else env.get('RUSTFLAGS', '').split()
+    return '\x1f'.join(flags + ['--remap-path-prefix=%s=%s' % (os.path.abspath(p), n) for p, n in prefixes if p])
+
+
+def plain_user_base(env=None):
+    """Windows: the folder the target fallback goes under: %LOCALAPPDATA% when plain (ASCII, no space, not a drive's
+    root), else %ProgramData%, else C:\\ProgramData; never a drive's root (rule of 2026-12-06)"""
+    env = os.environ if env is None else env
+    for k in ('LOCALAPPDATA', 'ProgramData'):
+        p = env.get(k, '')
+        if p and p.isascii() and ' ' not in p and len(p.rstrip('\\/')) > 3:
+            return p
+    return 'C:\\ProgramData'
 OS = 'windows' if WIN else 'linux'
 EXT = '.exe' if WIN else ''
 HOST = 'x86_64-pc-windows-gnullvm' if WIN else 'x86_64-unknown-linux-gnu'
@@ -104,6 +123,9 @@ def rmtree_rw(path, ignore_errors=False):
     else:
         shutil.rmtree(path, onerror=fix)
 
+
+# seconds per function the decompiler gets: the first run, the second run of the same build, a later Retry (slowest seen: under 40)
+DECOMPILE_SECONDS = (120, 600, 1800)
 
 class DecompileDiffers(Fail):
     """the generation failed because of the decompile (its sources differ from the release's or a reference patch does
@@ -197,7 +219,7 @@ class Build:
 
     # helpers
     def save(self):
-        json.dump(self.state, open(self.state_path + '.new', 'w'))
+        json.dump(self.state, open(self.state_path + '.new', 'w', newline='\n', encoding='utf-8'))
         os.replace(self.state_path + '.new', self.state_path)
 
     def root(self, name):
@@ -226,13 +248,14 @@ class Build:
     def target_dir(self):
         """cargo's target dir. The sdl3 build script's link path breaks at a space (N150 c-test 6: "C:\\cold cache"), and
         an 8.3 short form did not survive cargo; so on Windows a cache path with a space (or, before its short form is taken,
-        a non-ASCII character) uses %SystemDrive%\\renowhere-target-<hash of the cache path>."""
+        a non-ASCII character) uses <base>\\reNowhere\\target-<hash of the cache path>, base = %LOCALAPPDATA% when plain,
+        else %ProgramData% (0.4.0, rule of 2026-12-06: no folders directly under a drive's root; the launcher's plain_user_base)."""
         t = os.path.join(self.cache, 'target')
         if not WIN or (' ' not in self.cache_long and self.cache_long.isascii()):
             return t
         # review B5: one folder per cache (a hash of its path), so one install's cleanup never deletes another's target
         tag = hashlib.sha256(self.cache_long.lower().encode('utf-8')).hexdigest()[:8]
-        return os.path.join(os.environ.get('SystemDrive', 'C:') + os.sep, 'renowhere-target-' + tag)
+        return os.path.join(plain_user_base(), 'reNowhere', 'target-' + tag)
 
     def env(self):
         e = dict(os.environ)
@@ -253,6 +276,16 @@ class Build:
                 if self.has(n):
                     paths.append(os.path.join(self.root(n), 'bin'))
         e['PATH'] = os.pathsep.join(paths + [e.get('PATH', '')])
+        # A9 (0.4.0): no player paths in the built programs (the game exe held 418 absolute data-folder paths, which can
+        # carry the Windows user name and made every build's hash differ); the paths' order: later remaps win
+        prefixes = [(os.path.expanduser('~'), 'home'), (self.cache, 'cache'), (e['CARGO_HOME'], 'cargo')]
+        if e.get('RUSTUP_HOME'):
+            prefixes.append((e['RUSTUP_HOME'], 'rustup'))
+        if rust:
+            prefixes.append((rust, 'rust'))
+        prefixes += [(e['CARGO_TARGET_DIR'], 'target'), (PORT4, 'renowhere')]
+        e['CARGO_ENCODED_RUSTFLAGS'] = remap_rustflags(e, prefixes)
+        e.pop('RUSTFLAGS', None)
         jdk = 'jdk-windows' if WIN else 'jdk-linux'
         if self.has(jdk):
             e['JAVA_HOME'] = self.root(jdk)
@@ -260,7 +293,7 @@ class Build:
 
     def run(self, cmd, stage, cwd=None, ok=()):
         log = os.path.join(self.logs, stage + '.log')
-        with open(log, 'a', encoding='utf-8', errors='replace') as f:
+        with open(log, 'a', newline='\n', encoding='utf-8', errors='replace') as f:
             f.write('\n$ %s\n' % ' '.join(cmd))
             f.flush()
             r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=self.env(), cwd=cwd)
@@ -278,7 +311,7 @@ class Build:
         if name in self.state:   # a stage that reruns is not done until it finishes (review B2: a killed run is redone)
             del self.state[name]
             self.save()
-        open(os.path.join(self.logs, name + '.log'), 'w').close()
+        open(os.path.join(self.logs, name + '.log'), 'w', newline='\n', encoding='utf-8').close()
         t0 = time.time()
         fn()
         if key is not None:
@@ -302,7 +335,7 @@ class Build:
     def check_own(self):
         """the player's own tools: checked and reported (TOOL lines, logs/tools.log); an unusable one stops the build,
         a version other than the pin is used with a warning"""
-        with open(os.path.join(self.logs, 'tools.log'), 'w', encoding='utf-8') as f:
+        with open(os.path.join(self.logs, 'tools.log'), 'w', newline='\n', encoding='utf-8') as f:
             for r in own_tools.check_all(self.own_paths, self.pins, OS):
                 say(r.line())
                 f.write('%s: %s (%s) %s version %s %s\n' % (r.name, r.path, r.root, r.status, r.version, r.text))
@@ -350,16 +383,26 @@ class Build:
             target = os.path.join(dl, os.path.basename(t['url']))
             if os.path.exists(target) and sha_file(target) == t['sha256']:
                 continue
-            if not shutil.which('curl'):
-                self.offline(dl, '%s: no curl to download it' % name)
             part = target + '.part'
-            p = subprocess.Popen(['curl', '-L', *CURL_HTTPS, '--fail', '--retry', '3', '-C', '-', '-s', '-S', '-o', part, t['url']],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            while p.poll() is None:
-                say('PROGRESS fetch %d %d %s' % (os.path.getsize(part) if os.path.exists(part) else 0, t.get('size', 0), name))
-                time.sleep(1)
+            # Windows: always the launcher's own downloader (WinHTTP; launcher/src/net.rs), also where curl.exe exists, so every
+            # Windows runs the same path (stock Wine and Windows before 10 have no curl.exe; RC step 9, 2026-12-22). curl: Linux,
+            # and this script started by hand
+            own = os.environ.get('RENOWHERE_FETCH') if WIN else None
+            if not own and not shutil.which('curl'):
+                self.offline(dl, '%s: no curl to download it' % name)
+            cmd = [own, '--download', t['url'], part] if own else \
+                ['curl', '-L', *CURL_HTTPS, '--fail', '--retry', '3', '-C', '-', '-s', '-S', '-o', part, t['url']]
+            for attempt in range(3 if own else 1):   # curl retries by itself
+                p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                while p.poll() is None:
+                    say('PROGRESS fetch %d %d %s' % (os.path.getsize(part) if os.path.exists(part) else 0, t.get('size', 0), name))
+                    time.sleep(1)
+                with p.stderr:
+                    err = p.stderr.read().decode(errors='replace').strip()[:200]
+                if not p.returncode:
+                    break
             if p.returncode:
-                self.offline(dl, '%s: download failed (curl exit %d: %s)' % (name, p.returncode, p.stderr.read().decode(errors='replace').strip()[:200]))
+                self.offline(dl, '%s: download failed (exit %d: %s)' % (name, p.returncode, err))
             if sha_file(part) != t['sha256']:
                 os.remove(part)
                 self.offline(dl, '%s: the download does not match its checksum' % name)
@@ -373,7 +416,7 @@ class Build:
             f = os.path.join(dl, os.path.basename(t['url']))
             if not (os.path.isfile(f) and sha_file(f) == t['sha256']):
                 rows.append((os.path.basename(t['url']), t['sha256'], t['url']))
-        with open(os.path.join(dl, 'MISSING.txt'), 'w', encoding='utf-8') as f:
+        with open(os.path.join(dl, 'MISSING.txt'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('Put these files into this folder (%s), then build again. Each must match its sha256.\n\n' % dl)
             for r in rows:
                 f.write('%s\n  sha256 %s\n  from   %s\n\n' % r)
@@ -435,9 +478,20 @@ class Build:
     def decompile(self):
         """one fresh decompile. Its manifest result (tools/ghidra/decomp.sha256, a diagnostic) is kept for the error
         report; whether the decompile is usable is decided by the generated sources (gen, hotfix 0.2.4)"""
-        rmtree_rw(self.decomp(), ignore_errors=True)
-        self.run([sys.executable, 'tools/decompile_game.py', '--ghidra', self.root('ghidra'), '--exe', self.exe,
-                  '--work', self.decomp()], 'decompile', PORT4)
+        # a slow PC can need longer for a function than the first limit: again with more time, and a Retry starts with the longest.
+        # Until every function is decompiled the stage is not recorded as done
+        limits = DECOMPILE_SECONDS[-1:] if self.state.get('decompile_slow') else DECOMPILE_SECONDS[:-1]
+        for i, limit in enumerate(limits):
+            rmtree_rw(self.decomp(), ignore_errors=True)
+            if self.run([sys.executable, 'tools/decompile_game.py', '--ghidra', self.root('ghidra'), '--exe', self.exe,
+                         '--work', self.decomp(), '--limit', str(limit)], 'decompile', PORT4, ok=(6,)) != 6:
+                break
+            self.state['decompile_slow'] = True
+            self.save()
+            if i + 1 == len(limits):
+                raise Fail('the decompiler could not finish every function within %d minutes each. Close other programs and try again: '
+                           '%s %d minutes (log: %s)' % (limit // 60, 'this was the longest limit,' if limit == DECOMPILE_SECONDS[-1] else 'the next try allows', DECOMPILE_SECONDS[-1] // 60, os.path.join(self.logs, 'decompile.log')))
+            say('PROGRESS decompile %d %d this PC needs more time for some functions, trying again' % (i + 1, len(limits)))
         notes = [l.strip() for l in open(os.path.join(self.logs, 'decompile.log'), encoding='utf-8', errors='replace')
                  if l.startswith(('decompile differs from the reference', 'decompile matches the reference'))]
         self.state['decompile_note'] = notes[-1] if notes else 'no manifest result in the log'
@@ -481,8 +535,8 @@ class Build:
             os.replace(dst + '.new', dst)
         # the source this game was built from (the package's tree manifest): the launcher rebuilds when its source differs
         tree = os.path.join(PORT4, 'tree.sha256')
-        open(os.path.join(self.out, 'source-id.txt'), 'w').write((sha_file(tree) if os.path.isfile(tree) else '') + '\n')
-        open(os.path.join(self.out, 'build-id.txt'), 'w').write(self.build_id + '\n')   # last: the install is complete
+        open(os.path.join(self.out, 'source-id.txt'), 'w', newline='\n', encoding='utf-8').write((sha_file(tree) if os.path.isfile(tree) else '') + '\n')
+        open(os.path.join(self.out, 'build-id.txt'), 'w', newline='\n', encoding='utf-8').write(self.build_id + '\n')   # last: the install is complete
 
     def cleanup(self):
         if self.a.delete_cache:   # cache folders only: the player's own tools are never touched
@@ -516,8 +570,8 @@ class Build:
         scripts = sorted((f, sha_file(os.path.join(gh, f))) for f in os.listdir(gh) if f.endswith(('.java', '.txt', '.tsv')))
         manifest = self.manifest()
         if on('decompile') and on('gen') and gen_matches(manifest):
-            # the generated sources on disk already are this version's (an update that does not change them, user
-            # 2026-12-01 "only rebuild changed files"): no decompile, no generation
+            # the generated sources on disk already are this version's (an update that does not change them, decided
+            # 2026-12-01): no decompile, no generation
             say('STAGE', 'decompile', 'skip')
             say('STAGE', 'gen', 'skip')
             self.build_id = hashlib.sha256(open(manifest, 'rb').read()).hexdigest()[:16]
@@ -553,6 +607,8 @@ class Build:
         rplay = os.path.join(self.target_dir(), 'release', 'examples', 'rplay' + EXT)
         if on('cargo'): self.staged('cargo', k_cargo, self.cargo, lambda: os.path.isfile(rplay))
         if on('install'): self.staged('install', None, self.install)
+        if self.state.pop('decompile_slow', None):   # done: a later build starts with the short limit again
+            self.save()
         self.staged('cleanup', None, self.cleanup)
         say('BUILD', self.build_id)
 
@@ -595,7 +651,7 @@ def main():
         log = os.path.join(a.cache, 'logs', 'driver-error.log')
         try:
             os.makedirs(os.path.dirname(log), exist_ok=True)
-            with open(log, 'w', encoding='utf-8') as f:
+            with open(log, 'w', newline='\n', encoding='utf-8') as f:
                 traceback.print_exc(file=f)
         except OSError:
             log = '(could not be written)'

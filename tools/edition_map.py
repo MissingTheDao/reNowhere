@@ -212,7 +212,7 @@ def main():
     iat, extra = {}, sorted(set(eu['iat'].values()) - set(names))
     for slot, n in sorted(eu['iat'].items()):
         iat[slot] = names[n] if n in names else SYNTH_IAT + 4 * extra.index(n)
-    with open(a[2], 'w', newline='\n') as f:
+    with open(a[2], 'w', encoding='utf-8', newline='\n') as f:
         f.write('# code-address map US v1.6 %s -> edition %s (tools/edition_map.py). Rows: blk us ed length (identical code,\n'
                 '# for the decompile rename); ptr us ed (every relocated code pointer of the edition, exact); iat us ed name\n'
                 '# (import slots; slots from %08x on have no US import). Addresses only.\n' % (us['sha'][:16], eu['sha'], SYNTH_IAT))

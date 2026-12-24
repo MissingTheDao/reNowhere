@@ -12,7 +12,8 @@ path = "src/main.rs"
 formats = { path = "../formats" }   # the PS1 disc import (formats::ps1transplant)
 sdl3-sys = "0.7"   # window, 2D renderer, file dialog, gamepad (already a dependency of render)
 fontdue = "0.9"    # text (already a dependency of render; the menu font asset of render)
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }   # unzip.rs (already in the lock through png; 0.4.0: no System32 tar)
 
 [features]
-# the PS1 disc import for the PS1 extras: off until tested (user 2026-12-01)
+# the PS1 disc import for the PS1 extras: off until tested (2026-12-01)
 ps1-extras = []

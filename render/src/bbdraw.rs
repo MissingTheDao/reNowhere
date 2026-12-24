@@ -225,8 +225,12 @@ impl BbDraw {
             for p in &fi.b.prims { let v0 = fi.b.verts[p.first as usize]; if v0.fl & crate::bbsnap::VF_SKY == 0 || v0.obj & 0xfff != 0x5b9 { continue; }
                 eprintln!("[bbgpu] 5b8 n{}{}", p.nverts, (0..p.nverts as usize).map(|k| { let v = fi.b.verts[p.first as usize + k]; format!(" {:.0},{:.0},{:.0}", v.x, v.y, v.z) }).collect::<String>()); }
         } }
+        // stream order: the ghost faces (they only fill gaps behind B's faces) first, without the depth test; the stream
+        // covers them. After it they would test against the last-drawn depth, not the nearest, and show through.
+        let stream = crate::bbgpu::stream_order(fi.b.level_gen);
+        if stream { self.pass(gpu, r, prog, vb, ib, fi, 5, &blk, vp43, vpwide, world_vp, false); }
         self.pass(gpu, r, prog, vb, ib, fi, 3, &blk, vp43, vpwide, world_vp, false);
-        self.pass(gpu, r, prog, vb, ib, fi, 5, &blk, vp43, vpwide, world_vp, false);
+        if !stream { self.pass(gpu, r, prog, vb, ib, fi, 5, &blk, vp43, vpwide, world_vp, false); }
         self.pass(gpu, r, prog, vb, ib, fi, 4, &blk, vp43, vpwide, world_vp, false);
         // shadows on actors: list 1's opaque pixels mark the stencil, list 4 again there with a small pull and depth test
         let late = stencil_ok && !fi.up.cmds[4].is_empty() && fi.cfg.shadow_act > 0;
@@ -257,7 +261,7 @@ impl BbDraw {
         let ch = fi.size.1 as i32;
         if world { r.set_viewport(Some(viewport(world_vp, ch))); }
         let mut wide_now = -1;
-        let layers = (list == 3 || list == 1) && crate::bblayers::enabled();
+        let layers = (list == 3 || list == 1) && crate::bblayers::enabled_in(fi.b.level_gen);
         for c in &fi.up.cmds[list] {
             let st = &s.states[c.state as usize];
             let abr = c.abr as i32;   // ps1_blend 1
@@ -268,17 +272,24 @@ impl BbDraw {
             let tex = if st.caps & CAP_TEXTURE != 0 && st.tex != 0 {
                 (fi.tex)(crate::glhost::RAW_TEX | st.tex).or_else(|| (fi.tex)(st.tex))
             } else { None };
-            // the title's menu panel (2026-11-27, the user's screenshots): hidden under the port menu (two frames otherwise),
+            // the title's menu panel (2026-11-27): hidden under the port menu (two frames otherwise),
             // and drawn over the scene as glhost's path does since 2026-11-25 (the attic's geometry cut its left side)
             let panel = crate::glhost::is_panel_tex(st.tex);
             if panel && crate::menuhost::OPEN_FLAG.load(std::sync::atomic::Ordering::Relaxed) { continue; }
             let panel_over = panel && sim::features::on(sim::features::Feature::TitleLogoDepth) && sim::env_var!("PLAQUEDEPTH").as_deref() != Ok("0");
             // the title's menu on the pause panel (menudraw::title_panel_on): the panel writes its (near) depth; the logo stays
-            // (user 2026-11-27: "you removed the title"), the panel sits below it (menudraw::panel_dy)
+            // (2026-11-27), the panel sits below it (menudraw::panel_dy)
             let title_panel = crate::menudraw::title_panel_on();
             let mut rs = self.stages(fi, tex);
+            // 9.7 part 2: the title menu's art nearest under Modern's title (glhost::title_art_nearest: title-only textures)
+            if tex.is_some() && crate::glhost::title_art_nearest(st.tex) { rs.stages[0].sampler = rw::Sampler { min: rw::Filter::Nearest, mag: rw::Filter::Nearest, ..rw::Sampler::BILINEAR_WRAP }; }
             let mut b = *blk;
             b.tex = tex.is_some() as i32;
+            // LIST0LOG (DIAG, 9.7 nearest-sampling design): the textures the screen list (0: HUD, icons, screen quads) draws, once each
+            if tex.is_some() && sim::env_var!("LIST0LOG").is_ok() && (list == 0 || sim::env_var!("LIST0LOG").as_deref() == Ok("all")) {
+                thread_local! { static SEEN: std::cell::RefCell<std::collections::BTreeSet<u32>> = Default::default(); }
+                if SEEN.with(|s| s.borrow_mut().insert(st.tex * 8 + list as u32)) { eprintln!("[list0] list {list} tex {} at step {}", st.tex, crate::sdlwin::STEP.load(std::sync::atomic::Ordering::Relaxed)); }
+            }
             b.afunc = if st.caps & CAP_ALPHA != 0 { st.afunc as i32 } else { -1 };
             b.aref = st.aref;
             b.flat_ = (st.shade == 0x1d00) as i32;
@@ -289,6 +300,13 @@ impl BbDraw {
             if c.trans != 0 { rs.depth_bias = rw::DepthBias { constant: -4, slope: -1.0, clamp: 0.0 }; }
             else if list == 5 { rs.depth_bias = rw::DepthBias { constant: 16, slope: 2.0, clamp: 0.0 }; }
             if panel_over { rs.depth = rw::DepthState { compare: rw::CompareFunction::Always, write: title_panel }; }
+            // stream order (bbgpu::stream_order): the world list in its recorded order, no depth test; opaque commands still
+            // write the depth for the Modern-only passes after it (the ghost faces)
+            if list == 3 && crate::bbgpu::stream_order(fi.b.level_gen) { rs.depth = rw::DepthState { compare: rw::CompareFunction::Always, write: c.trans == 0 }; }
+            // room depth (sim::otlog::room_depth): render::perf::ot records the opaque room polygons with the depth function
+            // LEQUAL and everything else with ALWAYS; only the room polygons test and leave depth (the sky before them none)
+            if (list == 3 || list == 2) && sim::otlog::room_depth_in(fi.b.level_gen) { rs.depth = room_depth_state(list, st.dfunc, c.trans != 0); }
+            if list == 5 && crate::bbgpu::stream_order(fi.b.level_gen) { rs.depth = rw::DepthState { compare: rw::CompareFunction::Always, write: false }; }
             // BBNODEPTH=1 (diagnostics, 2026-11-30 "sinking" check): list 1 (actors) drawn without the depth test
             if list == 1 && sim::env_var!("BBNODEPTH").is_ok() { rs.depth.compare = rw::CompareFunction::Always; }
             // blend: PS1 commands premultiplied ONE / ONE_MINUS_SRC_ALPHA (reverse-subtract for mode 2), others the engine's
@@ -299,8 +317,8 @@ impl BbDraw {
             b.fadd = (abr < 0 && st.caps & CAP_BLEND != 0 && st.bdst == 1) as i32;
             b.abr = abr;
             b.clampuv = (fi.cfg.uv_clamp != 0 && c.uvin != 0 && st.caps & CAP_TEXTURE != 0 && st.caps & CAP_BLEND != 0) as i32;
-            // list 1's stencil mark: opaque commands write 1 (translucent ones not); the player's opaque parts write 0 (user-
-            // decided deviation 2026-11-27: also clears a mark under his feet, e.g. a barrel he stands on)
+            // list 1's stencil mark: opaque commands write 1 (translucent ones not); the player's opaque parts write 0
+            // (decided deviation 2026-11-27: also clears a mark under his feet, e.g. a barrel he stands on)
             if mark { rs.stencil = rw::StencilState::both(rw::StencilFace { compare: rw::CompareFunction::Always, fail: rw::StencilOperation::Keep, depth_fail: rw::StencilOperation::Keep, pass: rw::StencilOperation::Replace }, 0xff, if c.trans != 0 { 0 } else { 0xff }); rs.stencil_reference = if c.player != 0 { 0 } else { 1 }; }
             // floor layers (crate::bblayers): the world lists' opaque commands write the stencil where they pass the depth
             // test (a layer base 0x80 | its group, any other 0, or list 1's mark above); a layer is drawn without the depth
@@ -541,4 +559,24 @@ fn a2c_count(branch: usize, afunc: u32, aref: f32) {
     thread_local! { static C: std::cell::RefCell<([u64; 2], std::collections::BTreeSet<(u32, u32)>, u64)> = Default::default(); }
     C.with(|c| { let mut c = c.borrow_mut(); c.0[branch] += 1; c.1.insert((afunc, aref.to_bits())); c.2 += 1;
         if c.2 % 300 == 1 { eprintln!("[a2c] tested-unblended {} split {} tests {:?}", c.0[0], c.0[1], c.1.iter().map(|(f, r)| format!("{f:#x}/{}", f32::from_bits(*r))).collect::<Vec<_>>()); } });
+}
+/// the depth state of a world command under room depth: list 3 (the ordered stream) by its recorded depth function, the sky never
+fn room_depth_state(list: usize, dfunc: u32, trans: bool) -> rw::DepthState {
+    if list == 3 && dfunc == 0x203 && !trans { rw::DepthState { compare: rw::CompareFunction::LessEqual, write: true } }
+    else { rw::DepthState { compare: rw::CompareFunction::Always, write: false } }
+}
+
+
+#[cfg(test)]
+mod room_depth_tests {
+    use super::*;
+    #[test]
+    fn only_opaque_rooms_test_and_leave_depth() {
+        let on = rw::DepthState { compare: rw::CompareFunction::LessEqual, write: true };
+        let off = rw::DepthState { compare: rw::CompareFunction::Always, write: false };
+        assert_eq!(room_depth_state(3, 0x203, false), on, "a room polygon");
+        for (l, f, t) in [(3, 0x207, false), (3, 0x207, true), (3, 0x203, true), (2, 0x203, false), (2, 0x207, false)] {
+            assert_eq!(room_depth_state(l, f, t), off, "list {l} func {f:#x} translucent {t}");
+        }
+    }
 }

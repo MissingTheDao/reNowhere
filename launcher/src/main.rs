@@ -1,7 +1,10 @@
+// release builds on Windows are GUI programs: no console window on a double-click (console.rs; Coordinator 2026-12-19)
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! reNowhere launcher. First launch: setup window (disc image -> verified extraction -> art -> optional
 //! upscaling); later launches: start the game directly. `--setup` reopens the setup.
 mod art;
 mod build;
+mod console;
 mod desktop;
 mod discstore;
 mod gfx;
@@ -13,6 +16,9 @@ mod ps1import;
 mod setup;
 mod sha256;
 mod ui;
+mod unzip;
+mod net;
+mod renderer;
 
 fn make_manifest(iso_path: &str, name: &str) -> std::io::Result<()> {
     let mut iso = iso::Iso::open(std::path::Path::new(iso_path))?;
@@ -37,10 +43,13 @@ fn make_manifest(iso_path: &str, name: &str) -> std::io::Result<()> {
 /// the title). Without a level the game loads level 2, ..\BZE\LANGUAGE.BZE (language selection), which this disc does
 /// not have, and quits at once (N150 run B, 2026-11-27; the original and BBLIT do the same).
 const CMDLINE: &str = "bugs.exe /OPENGL /B00";
+/// the Europe edition's: no level, so that the game opens with its language screen (drawn by the port, render::langscreen)
+const CMDLINE_LANGUAGE: &str = "bugs.exe /OPENGL";
+fn cmdline(paths: &setup::Paths) -> &'static str { if setup::opens_with_languages(paths) { CMDLINE_LANGUAGE } else { CMDLINE } }
 
 fn start_game(paths: &setup::Paths) -> ! {
     desktop::install();   // the app menu entry, refreshed at every start
-    let Some(mut c) = setup::game_command(paths, CMDLINE) else {
+    let Some(mut c) = setup::game_command(paths, cmdline(paths)) else {
         eprintln!("[launcher] the game program was not found next to the launcher (renowhere-game)");
         std::process::exit(2);
     };
@@ -65,8 +74,16 @@ fn main() {
         if let Err(e) = make_manifest(&a[2], a.get(3).map(|s| s.as_str()).unwrap_or("PC CD 1999")) { eprintln!("{e}"); std::process::exit(1); }
         return;
     }
+    // --download <https url> <file>: one download for the build driver (tools/build_game.py fetch, Windows), which checks the
+    // file's sha256; no window, no log, no instance lock (the launcher that runs the build holds it)
+    if a.get(1).map(|s| s.as_str()) == Some("--download") {
+        let (Some(url), Some(dest)) = (a.get(2), a.get(3)) else { eprintln!("--download <https url> <file>"); std::process::exit(2) };
+        if let Err(e) = net::download(url, std::path::Path::new(dest), &mut |_, _| {}) { eprintln!("{e}"); std::process::exit(1); }
+        return;
+    }
     let force_setup = a.iter().any(|s| s == "--setup");
     let paths = setup::Paths::new();
+    console::attach_or_log(&paths.root);   // Windows release: the parent's console, else <data>/launcher.log
     if let Some(m) = setup::root_problem(&paths.root) {
         eprintln!("[launcher] {m}");
         if let Ok(c) = std::ffi::CString::new(m) {
@@ -99,6 +116,10 @@ fn main() {
 
 #[cfg(test)]
 mod t { #[test] fn list() { let i = crate::iso::Iso::open(std::path::Path::new(&std::env::var("RENOWHERE_TEST_ISO").expect("RENOWHERE_TEST_ISO: the disc image for this test"))).unwrap(); println!("{} {}", i.volume_id, i.entries.len()); for e in i.entries.iter().take(12) { println!("{:?}", e); } } }
+/// one test at a time from setting RENOWHERE_HOME to reading it: the variable belongs to the whole process, and two tests now and
+/// then got the same folder (2026-12-23)
+#[cfg(test)]
+static HOME_VAR: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod extract_test {
     const US_ISO: &str = concat!(env!("HOME"), "/Projects/renowhere/bugsbunny/Bugs Bunny Lost in Time.iso");
@@ -121,6 +142,7 @@ mod extract_test {
     fn home(name: &str) -> crate::setup::Paths {
         let h = std::path::PathBuf::from(std::env::var("RENOWHERE_TEST_HOME").expect("RENOWHERE_TEST_HOME")).join(name);
         if h.exists() { crate::discstore::remove_tree(&h).unwrap(); }
+        let _one = crate::HOME_VAR.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("RENOWHERE_HOME", &h);
         crate::setup::Paths::new()
     }
@@ -254,8 +276,8 @@ mod extract_test {
     /// copies the user's ISO into a scratch home and checks the installed check (LOCAL: needs the ISO)
     #[test] fn extract_iso() {
         let home = std::env::var("RENOWHERE_TEST_HOME").expect("RENOWHERE_TEST_HOME: a scratch home for this test");
-        std::env::set_var("RENOWHERE_HOME", home);
-        let paths = crate::setup::Paths::new();
+        let paths = { let _one = crate::HOME_VAR.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("RENOWHERE_HOME", home); crate::setup::Paths::new() };
         // RENOWHERE_TEST_SRC: another disc image (e.g. the European one), else the US ISO
         let iso = std::env::var("RENOWHERE_TEST_SRC").unwrap_or_else(|_| concat!(env!("HOME"), "/Projects/renowhere/bugsbunny/Bugs Bunny Lost in Time.iso").into());
         let src = crate::setup::Source::from_path(std::path::Path::new(&iso));
@@ -287,6 +309,8 @@ mod extract_test {
         assert_eq!(rec.discs, vec![crate::installrec::RecDisc::from_disc(disc)]);
         let choices = crate::setup::language_choices(&paths);
         println!("disc {:?}: language choices {:?}", disc.name, choices);
-        assert_eq!(choices, if disc.choose_language { vec![0, 1, 2, 3, 4, 5] } else { vec![] });
+        assert!(choices.is_empty(), "one disc: the Europe edition asks in the game, the US one has no choice");
+        assert_eq!(crate::setup::opens_with_languages(&paths), disc.choose_language);
+        assert_eq!(crate::installrec::offered_languages(&rec, &root), if disc.choose_language { vec![0, 1, 2, 3, 4, 5] } else { vec![0, 1, 3] });
     }
 }

@@ -51,7 +51,7 @@ impl HazeHost {
         let e: [f64; 3] = std::array::from_fn(|i| ka.2[i] + (kb.2[i] - ka.2[i]) * t);
         let Some(ci) = inverse(&c) else { return };
         let now = std::time::Instant::now();
-        let dt = self.t.map_or(1.0, |p| now.duration_since(p).as_secs_f64());
+        let dt = tick_dt(self.t, now);
         self.t = Some(now);
         // top of the layer: Bugs' feet (up = -y) - haze_depth, smoothed; set at once on a new level
         // load (BBLIT hz_level = level_gen: the level-load counter, also on a reload of the same level; audit M11)
@@ -77,6 +77,14 @@ impl HazeHost {
     }
 }
 
+/// Step-locked test mode (BBSTEPLOCK, the A/B still set's BBLIT path, perf04 2026-12-17): the smoothings advance one tick
+/// (1/30 s) per call instead of the wall-clock time since the last call, so a frame sequence is reproducible. Off: as before.
+pub static FIXED_DT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn tick_dt(last: Option<std::time::Instant>, now: std::time::Instant) -> f64 {
+    if FIXED_DT.load(std::sync::atomic::Ordering::Relaxed) { return if last.is_some() { 1.0 / 30.0 } else { 1.0 }; }
+    last.map_or(1.0, |p| now.duration_since(p).as_secs_f64())
+}
+
 /// BBLIT haze_setup's smoothed state for the GPU path (BBGPU=1): the layer top (tau 1.5 s, set at once on a new level_gen)
 /// and the colour (tau 0.7 s, per frame)
 #[derive(Default)]
@@ -84,7 +92,7 @@ pub struct HazeTop { top: f64, level: Option<u32>, t: Option<std::time::Instant>
 impl HazeTop {
     pub fn top(&mut self, level_gen: u32, target: f64) -> f64 {
         let now = std::time::Instant::now();
-        let dt = self.t.map_or(1.0, |p| now.duration_since(p).as_secs_f64());
+        let dt = tick_dt(self.t, now);
         self.t = Some(now);
         if self.level != Some(level_gen) { self.level = Some(level_gen); self.top = target; } else { self.top += (target - self.top) * (dt / 1.5).min(1.0); }
         self.top
@@ -92,7 +100,7 @@ impl HazeTop {
     /// the frame's sample (the horizon row's mean, None = no sample) smoothed; the colour so far
     pub fn colour(&mut self, sample: Option<[f32; 3]>) -> [f32; 3] {
         let now = std::time::Instant::now();
-        let dt = self.tc.map_or(1.0, |p| now.duration_since(p).as_secs_f64());
+        let dt = tick_dt(self.tc, now);
         self.tc = Some(now);
         if let Some(cc) = sample {
             let k = if self.col.is_none() { 1.0 } else { (dt / 0.7).min(1.0) };

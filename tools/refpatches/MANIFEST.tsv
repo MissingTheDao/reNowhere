@@ -60,3 +60,11 @@ c2rs_in/00414b40	dec2/00414b40.c
 c2rs_in/0044cfa0	dec3/0044cfa0.c
 c2rs_in/00420d10	dec3/00420d10.c
 c2rs_in/00421770	dec3/00421770.c
+c2rs_in/0040f8f0	dec2/0040f8f0.c
+c2rs_in/0040fa90	dec2/0040fa90.c
+c2rs_in/0040f150	dec2/0040f150.c
+c2rs_in/0040f510	dec2/0040f510.c
+# parity findings 20 (a constant kept on the x87 stack across __ftol) and 21 (the restart flag of the two recursive wrap calls
+# of the music-stream refill, unwritten there, nonzero in the original): inputs of the x87 generation (tools/gen_game.py)
+dec5/fixed/00425590	dec5/00425590.c
+dec5/fixed/004014f0	dec5/004014f0.c

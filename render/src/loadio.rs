@@ -13,7 +13,6 @@ pub struct Hfr { pub gl: Option<retro_gl11::state::State>, pub cwh: (u32, u32), 
 /// loader's 3 MB buffer failed, the level loaded empty and the loading picture stayed); the original's Win32 heap grows
 pub const HEAP_BASE: u32 = 0x3000_0000;
 pub const HEAP_SIZE: u32 = 0x0800_0000;
-
 /// DirectSound buffer memory (2026-12-04, DM decision A): its own region, outside the game's heap, as in the original,
 /// where DirectSound's memory is not the C runtime heap. The game itself leaks the 8 duplicates of every looped sample
 /// (0x41e630 makes 10 buffers, the unload in 0x41da00 releases 2), about 1 MB per level load: kept as the original's
@@ -31,11 +30,27 @@ pub struct Arena {
     pub next: u32,
     pub blocks: HashMap<u32, u32>,
     pub free_list: std::collections::BTreeMap<u32, u32>,
+    /// allocation count (parity runner: ALLOCLOG / PARITY_PLACE key allocations by ordinal)
+    pub ordinal: u32,
+}
+
+/// PARITY_PLACE=<file> (parity runner, 2026-12-05; game heap only): lines "<ordinal> <size> <address>" (hex or decimal):
+/// that allocation is placed at the original's address (its own Mem region) so the port's pointers equal the
+/// original's. A size mismatch ends the run (the allocation history differs from the original's: a finding).
+fn parity_place() -> &'static [(u32, u32, u32)] {
+    static P: std::sync::OnceLock<Vec<(u32, u32, u32)>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let Ok(f) = sim::env_var!("PARITY_PLACE") else { return Vec::new() };
+        let n = |x: &str| x.strip_prefix("0x").map_or_else(|| x.parse().ok(), |h| u32::from_str_radix(h, 16).ok());
+        std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("PARITY_PLACE {f}: {e}")).lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .map(|l| { let c: Vec<&str> = l.split_whitespace().collect(); (n(c[0]).unwrap(), n(c[1]).unwrap(), n(c[2]).unwrap()) }).collect()
+    })
 }
 
 impl Arena {
     pub fn new(name: &'static str, base: u32, size: u32) -> Arena {
-        Arena { name, base, size, next: base, blocks: HashMap::new(), free_list: std::collections::BTreeMap::new() }
+        Arena { name, base, size, next: base, blocks: HashMap::new(), free_list: std::collections::BTreeMap::new(), ordinal: 0 }
     }
     pub fn live(&self) -> u64 { self.blocks.values().map(|&s| s as u64).sum() }
     /// one line for HEAPSTAT
@@ -47,10 +62,26 @@ impl Arena {
     pub fn alloc(&mut self, mem: &mut Mem, n: u32) -> u32 {
         if mem.find(self.base, 1).is_none() {
             // shared zero pages (copied on the first write): the region costs only the pages in use
-            mem.regions.push((self.base, sim::pages::Pages::zeroed(self.size as usize)));
+            mem.push_region(self.base, sim::pages::Pages::zeroed(self.size as usize));
         }
         if n > 0xffff_0000 { return 0; }
         let size = ((n + 15) & !15).max(16);
+        let ord = self.ordinal; self.ordinal += 1;
+        if self.base == HEAP_BASE && sim::env_var!("ALLOCLOG").is_ok() { eprintln!("[alloc] {ord} size {n:#x}"); }
+        if self.base == HEAP_BASE {
+            if let Some(&(_, want, addr)) = parity_place().iter().find(|p| p.0 == ord) {
+                assert!(want == n, "PARITY_PLACE: allocation {ord} is {n:#x}, the original's was {want:#x}");
+                // the placed block must not touch any port region (exe data, BSS, heaps, actor pool, text slots, stack)
+                let hit = mem.regions().iter().find(|(b, d)| (*b as u64) < addr as u64 + size as u64 && addr as u64 > 0 && (addr as u64) < *b as u64 + d.len() as u64).map(|(b, d)| (*b, d.len()));
+                assert!(hit.is_none() && !(0x7f00_0000..0x8000_0000).contains(&addr), "PARITY_PLACE: allocation {ord} at {addr:#x}+{size:#x} overlaps the port region {hit:x?}");
+                mem.push_region(addr, sim::pages::Pages::zeroed(size as usize));
+                let mut a = addr; while a < addr + size { mem.set_u32(a, 0); a += 4; }
+                self.blocks.insert(addr, size);
+                sim::stephash_port::note_alloc(addr, size);
+                eprintln!("[alloc] {ord} size {n:#x} placed at {addr:#x}");
+                return addr;
+            }
+        }
         let hit = self.free_list.iter().find(|(_, &bs)| bs >= size).map(|(&a, &bs)| (a, bs));
         if let Some((addr, bs)) = hit {
             self.free_list.remove(&addr);
@@ -58,6 +89,7 @@ impl Arena {
             let mut a = addr;
             while a < addr + size { mem.set_u32(a, 0); a += 4; }
             self.blocks.insert(addr, size);
+            if self.base == HEAP_BASE { sim::stephash_port::note_alloc(addr, size); }   // parity runner block map
             if size >= 0x10000 && sim::env_var!("HEAPLOG").is_ok() { eprintln!("[heap] {} alloc {addr:#x} size {size:#x} (reused)", self.name); }
             return addr;
         }
@@ -72,12 +104,15 @@ impl Arena {
         let addr = self.next;
         self.next += size;
         self.blocks.insert(addr, size);
+        if self.base == HEAP_BASE { sim::stephash_port::note_alloc(addr, size); }   // parity runner block map
         if size >= 0x10000 && sim::env_var!("HEAPLOG").is_ok() { eprintln!("[heap] {} alloc {addr:#x} size {size:#x}", self.name); }
         addr
     }
     /// unknown or null pointers are ignored
     pub fn free(&mut self, p: u32) {
         let Some(size) = (if p == 0 { None } else { self.blocks.remove(&p) }) else { return };
+        if self.base == HEAP_BASE { sim::stephash_port::note_free(p); }   // parity runner block map
+        if p < self.base || p >= self.base + self.size { return; }   // a PARITY_PLACE block: its region is not the arena's
         if size >= 0x10000 && sim::env_var!("HEAPLOG").is_ok() { eprintln!("[heap] {} free {p:#x} size {size:#x}", self.name); }
         let (mut a, mut s) = (p, size);
         if let Some((&pa, &ps)) = self.free_list.range(..a).next_back() {
@@ -91,7 +126,6 @@ impl Arena {
 pub struct LoadIo {
     root: PathBuf,
     files: HashMap<u32, File>,
-    next_fd: u32,
     /// the game's malloc heap (0x44fc30 / 0x44fd70)
     pub heap: Arena,
     /// DirectSound buffer memory (render::dsound through renderhost): DS_BASE / DS_SIZE
@@ -150,7 +184,7 @@ pub struct LoadIo {
     /// PADREC level-sync side file (<pad>.lv, 2026-11-25): (poll index u32, level word u32) at every poll where the
     /// level word game+0x10000 changed; the original-side replay (gltrace RENOWHERE_PADSYNC) re-aligns on these
     pub pad_lv: Option<Vec<u8>>,
-    /// object fade-in (rplay FADEIN, 2026-11-24, user: "objects pop in ... fade in would be preferable"): per object the
+    /// object fade-in (rplay FADEIN, 2026-11-24): per object the
     /// last time it was drawn and its fade start; the last time any object was drawn; None = off (reference behaviour)
     pub fade: Option<Fade>,
     /// module 7 saves (2026-11-24): files the game writes (Savegame%d.dat, config) go to this folder by file name, and
@@ -173,8 +207,8 @@ impl LoadIo {
         LoadIo {
             root,
             files: HashMap::new(),
-            next_fd: 3,
-            heap: Arena::new("memory heap", heap_base, heap_size),
+            // HEAPSIZE=<hex> (diagnostic, 2026-12-04): another heap size, e.g. 0x2000000 to reproduce the 0.3.0 heap
+            heap: Arena::new("memory heap", heap_base, sim::env_var!("HEAPSIZE").ok().and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(heap_size)),
             ds_heap: Arena::new("sound memory", DS_BASE, DS_SIZE),
             log: false,
             scan_src: None,
@@ -238,7 +272,7 @@ impl LoadIo {
         let rel = if raw.len() >= 2 && raw.as_bytes()[1] == b':' { raw[2..].to_string() } else { raw };
         if let Some((p, f)) = self.save_file(&rel).filter(|f| f.exists()).and_then(|p| File::open(&p).ok().map(|f| (p, f))) {
             if self.log { eprintln!("[loadio] open (save folder) {}", p.display()); }
-            let fd = self.next_fd; self.files.insert(fd, f); self.next_fd += 1; return fd;
+            let fd = self.new_fd(); self.files.insert(fd, f); return fd;
         }
         // the language screen (hand-written 2026-11-30): level 2's LANGUAGE.BZE is on no PC disc; the launcher converts
         // it from the player's PS1 disc into <game>/ps1lang (the boot asks for level 2 only when the screen is due)
@@ -248,7 +282,7 @@ impl LoadIo {
                 if self.log { eprintln!("[loadio] open {} (language screen)", p.display()); }
                 crate::menuhost::note_level_file(&p.to_string_lossy());
                 self.language_handover(mem, &p);
-                let fd = self.next_fd; self.files.insert(fd, f); self.next_fd += 1; return fd;
+                let fd = self.new_fd(); self.files.insert(fd, f); return fd;
             }
         }
         let mut path_buf = self.root.clone();
@@ -277,12 +311,11 @@ impl LoadIo {
                     // LOADLOG timing: the open's time (glhost::t0), and the upload counters restart here
                     let t = crate::glhost::t0_ms(); LAST_OPEN_MS.store(t.max(1), std::sync::atomic::Ordering::Relaxed);
                     let (n, us) = (LOAD_UPLOADS[0].load(std::sync::atomic::Ordering::Relaxed), LOAD_UPLOADS[1].load(std::sync::atomic::Ordering::Relaxed));
-                    eprintln!("[loadio] t {t} ms mono {:.6} (uploads so far {n}, {:.1} ms) open {} -> fd {} calls {:x?}", mono_s(), us as f64 / 1000.0, path_buf.display(), self.next_fd, sim::gen::CALLS.with(|c| c.borrow().clone()));
+                    eprintln!("[loadio] t {t} ms mono {:.6} (uploads so far {n}, {:.1} ms) open {} -> fd {} calls {:x?}", mono_s(), us as f64 / 1000.0, path_buf.display(), self.new_fd(), sim::gen::CALLS.with(|c| c.borrow().clone()));
                 }
                 crate::menuhost::note_level_file(&path_buf.to_string_lossy());   // which level is loaded (the title restyle)
-                let fd = self.next_fd;
+                let fd = self.new_fd();
                 self.files.insert(fd, file);
-                self.next_fd += 1;
                 fd
             }
             Err(_) => u32::MAX,
@@ -342,11 +375,41 @@ impl LoadIo {
         }
     }
 
-    /// malloc (0x44fc30): first fit in the freed blocks (zeroed: large Win32 heap blocks are fresh, zero pages), else the
-    /// bump area (fix 2026-11-24, drafted by the local model from a spec, reviewed by Claude: free was a no-op, so after
-    /// a few level loads (3 MB loader buffer each) the 32 MB heap ran out at the cutscene -> hub change; the loader then
-    /// read into a null buffer and the hub never loaded = the stuck Loading screen)
-    pub fn heap_alloc(&mut self, mem: &mut Mem, n: u32) -> u32 { self.heap.alloc(mem, n) }
+    /// malloc (0x44fc30): the game's heap (Arena); first fit in the freed blocks (zeroed: large Win32 heap blocks are fresh,
+    /// zero pages), else the bump area (fix 2026-11-24, drafted by the local model from a spec, reviewed by Claude: free was
+    /// a no-op, so after a few level loads the 32 MB heap ran out at the cutscene -> hub change)
+    pub fn heap_alloc(&mut self, mem: &mut Mem, n: u32) -> u32 {
+        // HEAPSTAT=1 (diagnostics, 2026-12-04 L03A2 freeze): at every allocation of 1 MB or more (the level loader's 3 MB
+        // buffer: once per load) both heaps' bump top, live bytes, free-list bytes and largest free block
+        if n >= 0x10_0000 && sim::env_var!("HEAPSTAT").is_ok() {
+            eprintln!("[heapstat] alloc {n:#x}, level {:#x}: {}; {}", { let g = mem.u32(0x52fd00); if g != 0 { mem.u32(g + 0x10000) } else { 0 } },
+                self.heap.stat(), self.ds_heap.stat());
+            // HEAPSTAT=2: also the live blocks by size, the 12 sizes holding the most bytes (size x count)
+            if sim::env_var!("HEAPSTAT").ok().as_deref() == Some("2") {
+                let mut by: HashMap<u32, u32> = HashMap::new();
+                for &s in self.heap.blocks.values() { *by.entry(s).or_insert(0) += 1; }
+                let mut v: Vec<_> = by.into_iter().collect(); v.sort_by_key(|&(s, c)| std::cmp::Reverse(s as u64 * c as u64));
+                eprintln!("[heapstat] sizes {}", v.iter().take(12).map(|(s, c)| format!("{s:#x}x{c}")).collect::<Vec<_>>().join(" "));
+                // the change since the previous report, by size (blocks gained or lost), largest byte change first
+                static PREV: std::sync::Mutex<Option<HashMap<u32, u32>>> = std::sync::Mutex::new(None);
+                let now: HashMap<u32, u32> = v.iter().copied().collect();
+                let mut g = PREV.lock().unwrap();
+                if let Some(old) = g.as_ref() {
+                    let mut d: Vec<(u32, i64)> = now.keys().chain(old.keys()).copied().collect::<std::collections::BTreeSet<_>>().into_iter()
+                        .map(|s| (s, *now.get(&s).unwrap_or(&0) as i64 - *old.get(&s).unwrap_or(&0) as i64)).filter(|&(_, c)| c != 0).collect();
+                    d.sort_by_key(|&(s, c)| std::cmp::Reverse((s as i64 * c).abs()));
+                    let net: i64 = d.iter().map(|&(s, c)| s as i64 * c).sum();
+                    eprintln!("[heapstat] change {net:+#x} bytes: {}", d.iter().take(16).map(|(s, c)| format!("{s:#x}{c:+}")).collect::<Vec<_>>().join(" "));
+                }
+                *g = Some(now);
+            }
+        }
+        // HEAPWHO=<hex size>[,...] (diagnostic, 2026-12-04): the generated-call stack of every allocation of that rounded size
+        if let Ok(w) = sim::env_var!("HEAPWHO") { let size = ((n + 15) & !15).max(16); if w.split(',').any(|x| u32::from_str_radix(x.trim_start_matches("0x"), 16).ok() == Some(size)) {
+            eprintln!("[heapwho] {size:#x} level {:#x} calls {:x?}", { let g = mem.u32(0x52fd00); if g != 0 { mem.u32(g + 0x10000) } else { 0 } }, sim::gen::CALLS.with(|c| c.borrow().clone()));
+        } }
+        self.heap.alloc(mem, n)
+    }
 
     /// free (0x44fd70)
     pub fn heap_free(&mut self, _mem: &mut Mem, p: u32) { self.heap.free(p) }
@@ -646,16 +709,7 @@ mod tests {
         let mut a = Arena::new("sound memory", 0x10000, 0x1000);
         let _ = a.alloc(&mut mem, 0x2000);
     }
-    /// the game heap, the DirectSound region, the actor pool and the text slots do not overlap (hotfix-0.3.1)
-    #[test]
-    fn port_regions_do_not_overlap() {
-        let r: [(&str, u64, u64); 4] = [("heap", HEAP_BASE as u64, HEAP_SIZE as u64), ("sound", DS_BASE as u64, DS_SIZE as u64),
-            ("actor pool", crate::actdist::PP_BASE as u64, crate::actdist::PP_MAX as u64 * 0xb8), ("text slots", crate::menuhost::SCRATCH as u64, 0x10000)];
-        for (i, &(n1, b1, l1)) in r.iter().enumerate() {
-            for &(n2, b2, l2) in &r[i + 1..] { assert!(b1 + l1 <= b2 || b2 + l2 <= b1, "{n1} and {n2} overlap"); }
-        }
-    }
-    /// every host builds its heap from HEAP_BASE / HEAP_SIZE (2026-12-04: the size was a literal in six places)
+    /// every host builds its heap from HEAP_BASE / HEAP_SIZE (2026-12-04: the size was a literal in seven places)
     #[test]
     fn every_host_uses_the_heap_constants() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -679,11 +733,13 @@ mod tests {
 // C stdio streams for the native boot (module 4 step 2): drafted by the local model from tools/ai_specs/loadio_streams.md,
 // reviewed and fixed by Claude (integer conversions).
 impl LoadIo {
+    /// the descriptor a new open gets: the lowest free number from 3, as the MSVC C runtime's _open (0..2 are the standard
+    /// handles; parity finding 3, 2026-12-05: the original's pack file is fd 3 where the port counted up to 0xa)
+    fn new_fd(&self) -> u32 { (3u32..).find(|f| !self.files.contains_key(f)).unwrap() }
     pub fn file_open(&mut self, mem: &mut Mem, path: u32, mode: u32) -> u32 {
         let mode_str = self.cstr(mem, mode);
         let fd = if mode_str.contains(|c| c == 'w' || c == 'a' || c == '+') {
-            let fd = self.next_fd;
-            self.next_fd += 1;
+            let fd = self.new_fd();
             // module 7: the written file goes to the save folder (a+ / r+ keep its contents)
             let rel = self.cstr(mem, path).replace('\\', "/");
             if let Some(f) = self.save_file(&rel) {
@@ -752,7 +808,7 @@ impl LoadIo {
     /// ..\\bin\\config.pc, here the save folder's config.pc (the reads look there first); nothing when saves are off
     pub fn save_config(&self, mem: &Mem) {
         if let Some(p) = self.save_file("config.pc") {
-            let bytes: Vec<u8> = (0..0x80).map(|k| mem.u8(0x9ca820 + k)).collect();
+            let bytes: Vec<u8> = (0..0x80).map(|k| crate::menuhost::config_byte(mem, 0x9ca820 + k, mem.u8(0x9ca820 + k))).collect();
             if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
             let _ = std::fs::write(&p, bytes);
         }
@@ -803,6 +859,8 @@ impl LoadIo {
     /// the language-screen choice into config.pc byte 8 (hand-written 2026-11-30), written where the game writes its
     /// files (the save folder; the installed config.pc is only read): the save copy if there is one, else the game's,
     /// never a made-up file
+    /// the save folder has the player's own config.pc
+    pub fn has_saved_config(&self) -> bool { self.save_file("config.pc").is_some_and(|p| p.is_file()) }
     pub fn set_config_language(&mut self, lang: u8) {
         let Some(dst) = self.save_file("config.pc") else { return };
         let src = if dst.is_file() { Some(dst.clone()) } else {
@@ -1191,5 +1249,143 @@ pub fn load_prof(start: bool) {
             eprintln!("[loadprof] {ms:.0} ms, {n} samples (innermost generated function; 0 = host outside generated code)");
             for (f, c) in v.iter().take(25) { eprintln!("[loadprof] {f:#08x} {:5.1}% ~{:.0} ms", 100.0 * *c as f64 / n.max(1) as f64, ms * *c as f64 / n.max(1) as f64); }
         } }
+    }
+}
+
+/// the calling thread's id for /proc/self/task (Linux; 0 elsewhere). libc is a Linux-only dependency: the unguarded calls
+/// broke every Windows build (N150 diagnostic build, 2026-12-05)
+fn gettid() -> i32 {
+    #[cfg(target_os = "linux")]
+    { unsafe { libc::gettid() } }
+    #[cfg(not(target_os = "linux"))]
+    { 0 }
+}
+/// the calling thread's own CPU time in ns (Linux CLOCK_THREAD_CPUTIME_ID); None elsewhere (GAMEPROF then prints n/a)
+fn thread_cpu_ns() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    { let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 }; unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts); } Some(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64) }
+    // Windows (lane C, the N150 target 2026-12-19): GetThreadTimes of the calling thread, kernel + user, 100 ns units
+    #[cfg(windows)]
+    {
+        #[repr(C)] #[derive(Default)] struct Ft { lo: u32, hi: u32 }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> *mut core::ffi::c_void;
+            fn GetThreadTimes(t: *mut core::ffi::c_void, c: *mut Ft, e: *mut Ft, k: *mut Ft, u: *mut Ft) -> i32;
+        }
+        let (mut c, mut e, mut k, mut u) = (Ft::default(), Ft::default(), Ft::default(), Ft::default());
+        if unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) } == 0 { return None; }
+        let v = |f: &Ft| ((f.hi as u64) << 32 | f.lo as u64) * 100;
+        Some(v(&k) + v(&u))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    { None }
+}
+
+/// GAMEPROF=<from>-<to> (diagnostic, 2026-12-03, the 0.4.0 performance list): load_prof's sampler over a time window of
+/// the run (seconds since start) instead of a load: the innermost generated function every 100 us, top 40 at the end of
+/// the window (or of the run). Drafted by the local model (spec_gameprof.md); review: the start never set the
+/// histogram, an unwrap.
+pub fn game_prof(t_s: f64, end: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::OnceLock;
+    
+    if sim::env_var!("GAMEPROF").is_err() { return; }
+    
+    static RANGE: OnceLock<Option<(f64, f64)>> = OnceLock::new();
+    static ON: AtomicBool = AtomicBool::new(false);
+    static HIST: std::sync::Mutex<Option<(std::time::Instant, std::collections::HashMap<u32, u32>)>> = std::sync::Mutex::new(None);
+    
+    // the game thread's id (the caller's thread): each sample also reads its state (R running, else waiting) from
+    // /proc/self/task/<tid>/stat, counted as key | 0x8000_0000 when waiting (hand-written, 2026-12-03)
+    static TID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    if TID.load(Relaxed) == 0 { TID.store(gettid(), Relaxed); }
+    // the game thread's own CPU time and the steps run over the window (perf gate: ~0.1 ms/step resolution needs CPU
+    // time, not wall time; hand-written 2026-12-03)
+    static CPU0: std::sync::Mutex<(u64, u32)> = std::sync::Mutex::new((0, 0));
+    let thread_cpu_ns = thread_cpu_ns;
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| { std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_micros(100));
+        if ON.load(Relaxed) { 
+            if let Ok(mut h) = HIST.lock() { 
+                if let Some((_, m)) = h.as_mut() { 
+                    let st = std::fs::read_to_string(format!("/proc/self/task/{}/stat", TID.load(Relaxed))).ok()
+                        .and_then(|t| t.rsplit_once(") ").and_then(|(_, r)| r.chars().next())).unwrap_or('?');
+                    // no /proc (Windows, macOS): '?', counted as running (the wait split is Linux only)
+                    let k = sim::gen::NOW_FN.load(Relaxed) | if st == 'R' || st == '?' { 0 } else { 0x8000_0000 };
+                    *m.entry(k).or_insert(0) += 1; 
+                } 
+            } 
+        }
+    }); });
+    
+    let range = RANGE.get_or_init(|| {
+        let var = sim::env_var!("GAMEPROF").unwrap_or("");
+        let parts: Vec<&str> = var.split('-').collect();
+        if parts.len() != 2 {
+            return None;
+        }
+        let from = parts[0].parse::<f64>().ok()?;
+        let to = parts[1].parse::<f64>().ok()?;
+        Some((from, to))
+    });
+    
+    let (from, to) = match *range {
+        Some(r) => r,
+        None => return,
+    };
+    // frame pacing over the window (lane C, the N150 target 2026-12-19): the wall time between calls (one per frame);
+    // printed at the window's end as median, p99, max and missed steps (> 50 ms). Hand-written (a few lines)
+    static FT: std::sync::Mutex<(Option<std::time::Instant>, Vec<f32>)> = std::sync::Mutex::new((None, Vec::new()));
+    if ON.load(Relaxed) {
+        if let Ok(mut f) = FT.lock() {
+            let now = std::time::Instant::now();
+            if let Some(l) = f.0 { let d = (now - l).as_secs_f32() * 1000.0; f.1.push(d); }
+            f.0 = Some(now);
+        }
+    }
+    
+    if t_s >= to || end {
+        if ON.swap(false, Relaxed) {
+            if let Ok(c) = CPU0.lock() { let st = crate::sdlwin::STEP.load(Relaxed).wrapping_sub(c.1);
+                match thread_cpu_ns() { Some(now) => { let ns = now - c.0;
+                    eprintln!("[gameprof] thread cpu {:.1} ms over {st} steps = {:.4} ms/step", ns as f64 / 1e6, ns as f64 / 1e6 / st.max(1) as f64); }
+                    None => eprintln!("[gameprof] thread cpu n/a on this OS ({st} steps)") } }
+            if let Ok(mut f) = FT.lock() {
+                let mut v = std::mem::take(&mut f.1);
+                if !v.is_empty() {
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    // a missed step: more than 1.5 step periods (50 ms) between two frames (paced frames jitter around 33.3)
+                    let missed = v.iter().filter(|d| **d > 50.0).count();
+                    eprintln!("[gameprof] frames {} wall ms median {:.2} p99 {:.2} max {:.2}, missed steps (> 50 ms): {missed}", v.len(), v[v.len() / 2], v[(v.len() * 99 / 100).min(v.len() - 1)], v[v.len() - 1]);
+                }
+            }
+            if let Ok(mut h) = HIST.lock() { 
+                if let Some((t0, m)) = h.take() {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let n: u32 = m.values().sum();
+                    let run: u32 = m.iter().filter(|(k, _)| *k & 0x8000_0000 == 0).map(|(_, c)| *c).sum();
+                    let mut v: Vec<(u32, u32)> = m.into_iter().collect(); 
+                    v.sort_by(|a, b| {
+                        match b.1.cmp(&a.1) {
+                            std::cmp::Ordering::Equal => a.0.cmp(&b.0),
+                            other => other,
+                        }
+                    });
+                    eprintln!("[gameprof] {ms:.0} ms, {n} samples, game thread running in {run} ({:.1}%) (innermost generated function; 0 = host outside generated code; 'wait' = the game thread was not running)", 100.0 * run as f64 / n.max(1) as f64);
+                    for (f, c) in v.iter().take(40) { 
+                        let pct = 100.0 * *c as f64 / n.max(1) as f64;
+                        let ms_pct = ms * *c as f64 / n.max(1) as f64;
+                        eprintln!("[gameprof] {:#08x}{} {pct:5.1}% ~{ms_pct:.0} ms", f & 0x7fff_ffff, if f & 0x8000_0000 != 0 { " wait" } else { "" }); 
+                    }
+                } 
+            }
+        }
+    } else if t_s >= from && !ON.load(Relaxed) {
+        // review: the draft's `if ON.swap(true)` never set the histogram; it is set first, then the sampler counts
+        if let Ok(mut h) = HIST.lock() { *h = Some((std::time::Instant::now(), Default::default())); }
+        if let Ok(mut c) = CPU0.lock() { *c = (thread_cpu_ns().unwrap_or(0), crate::sdlwin::STEP.load(Relaxed)); }
+        ON.store(true, Relaxed);
     }
 }

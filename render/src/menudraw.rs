@@ -1,5 +1,5 @@
-//! The port settings menu drawn as an overlay (PLAN 7d, user 2026-11-25: "overlay the new one in the style of the title
-//! menu fitted to the screen height with the game paused in the back", crisp look-alike font Bowlby One SC, SIL OFL 1.1):
+//! The port settings menu drawn as an overlay (PLAN 7d, 2026-11-25,
+//! crisp look-alike font Bowlby One SC, SIL OFL 1.1):
 //! the menu's lines (markup of the game's text engine, positions on its 512x240 screen) laid out at the output size.
 //! Structure from a local-model draft; rewritten by Claude in review (the draft's quads, colour runs and atlas lifetime
 //! were wrong).
@@ -14,7 +14,133 @@ const FONT: &[u8] = include_bytes!("../assets/fonts/BowlbyOneSC-Regular.ttf");
 /// the title screen's own strings this step (text only: the game draws its own panel there)
 static TITLE: Mutex<Option<Vec<String>>> = Mutex::new(None);
 pub fn set_title_lines(v: Option<Vec<String>>) { *TITLE.lock().unwrap() = v; }
-/// the title's menu in the pause menu's panel (user 2026-11-27, "Full Settings panel"): Some(description of the selected
+/// phase A's title words in the game's own letters (Coordinator 2026-12-18: the original menus, nearest-scaled): one quad per
+/// glyph, (the glyph's GL texture name, x, y, width, height in the game's text units, the game's colour 0..4), drawn from the
+/// game's own 16x16 glyph textures, nearest-scaled at the output resolution; never through the game's drawer
+#[derive(Clone, Copy, Debug)]
+pub struct GameGlyph { pub tex: u32, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub col: u8 }
+static TITLE_GLYPHS: Mutex<Option<Vec<GameGlyph>>> = Mutex::new(None);
+pub fn set_title_glyphs(v: Option<Vec<GameGlyph>>) { *TITLE_GLYPHS.lock().unwrap() = v; }
+/// the game's 16x16 uploads by GL texture name (its font: one texture per glyph), kept for the drawer above
+/// (each upload numbered: the drawer's cache, on the render thread, compares numbers; F7u-1 2026-12-22: the old per-thread
+/// removal ran on the game thread, which uploads, and never reached the render thread's cache, so a name the next level
+/// re-uploaded with another letter kept the title's letter)
+/// (width, height, pixels) of a letter or an in-text icon
+type GlyphPx = (u32, u32, Vec<u8>);
+static GAME_GLYPH_PX: Mutex<Option<HashMap<u32, (u64, GlyphPx)>>> = Mutex::new(None);
+static GAME_GLYPH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn offer_glyph(name: u32, w: u32, h: u32, rgba: &[u8]) {
+    // the letters are 16x16, the icons in the texts (button, golden carrot, clock) 32x16 and 64x32; until 2026-12-23 only the letters
+    // were kept, so the drawer left the icons out
+    if !matches!((w, h), (16, 16) | (32, 16) | (64, 32)) || rgba.len() != (w * h * 4) as usize { return; }
+    let px = confirm_glyph(w, h, rgba).map_or_else(|| (w, h, rgba.to_vec()), |(w, h, px, _)| (w, h, px));   // the button as the game's own upload gets it
+    let gen = GAME_GLYPH_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    GAME_GLYPH_PX.lock().unwrap().get_or_insert_with(HashMap::new).insert(name, (gen, px));
+}
+/// the scroll mark of the Settings pages: a triangle of our own, 7 x 4 font pixels in a cell of a letter's height, under two names no GL
+/// texture has. White: the drawer gives it the text colour
+pub const MARK_W: u32 = 16;
+pub const MARK_H: u32 = 16;
+pub fn scroll_mark(up: bool) -> u32 {
+    let name = u32::MAX - 16 - up as u32;
+    let mut g = GAME_GLYPH_PX.lock().unwrap();
+    g.get_or_insert_with(HashMap::new).entry(name).or_insert_with(|| {
+        let mut px = vec![0u8; (MARK_W * MARK_H * 4) as usize];
+        for r in 0..4usize { for x in 3 - r..=3 + r {
+            let y = if up { 4 + r } else { 7 - r };   // from the cell's top
+            let d = ((15 - y) * 16 + x + 4) * 4;      // stored bottom-up, as the game uploads its letters
+            px[d..d + 4].copy_from_slice(&[255; 4]);
+        } }
+        (0, (MARK_W, MARK_H, px))
+    });
+    name
+}
+/// the drawer's textures by glyph name with the upload number they were built from (render thread)
+thread_local! { static GAME_GLYPH_TEX: RefCell<HashMap<(u32, bool), (u64, retro_wgpu::TextureId, [f32; 3], bool)>> = RefCell::new(HashMap::new()); }
+/// the pixels the drawer's cache must (re)build a texture from for glyph `name`, or None (cached and current, or no glyph)
+fn glyph_update(name: u32, cached: Option<u64>) -> Option<(u64, GlyphPx)> {
+    let g = GAME_GLYPH_PX.lock().unwrap();
+    let (gen, px) = g.as_ref()?.get(&name)?;
+    if cached == Some(*gen) { None } else { Some((*gen, px.clone())) }
+}
+#[cfg(test)]
+mod glyph_cache_tests {
+    /// an icon's colour number (9 and 10 in the levels' texts) is none of the five text colours: drawn as it is, not tinted
+    #[test]
+    fn a_colour_number_above_the_text_colours_is_white() {
+        for c in [0, 5, 9, 10] { assert_eq!(super::game_text_colour(c), [1.0; 4], "{c}"); }
+        assert_eq!(super::game_text_colour(4), [1.0, 0.0, 0.0, 1.0]);
+    }
+    /// the icons inside the game's texts reach the drawer too ("Press <X> to enter" lost its button under the overlay's letters)
+    #[test]
+    fn the_icons_in_the_texts_are_kept_for_the_drawer() {
+        for (name, w, h) in [(0x7f11u32, 32u32, 16u32), (0x7f12, 64, 32)] {
+            let px = vec![7u8; (w * h * 4) as usize];
+            super::offer_glyph(name, w, h, &px);
+            assert_eq!(super::glyph_update(name, None).expect("kept").1, (w, h, px));
+        }
+        super::offer_glyph(0x7f13, 128, 128, &vec![0u8; 128 * 128 * 4]);
+        assert!(super::glyph_update(0x7f13, None).is_none(), "the levels' textures are not kept");
+    }
+    /// F7u-1 (rc2 7u, 2026-12-22): the game re-uploads its font glyphs under the same GL texture names with different letters
+    /// when the next level loads (title -> hub); offer_glyph runs on the game thread, the drawer on the render thread. The drawer's
+    /// cached texture for a name must be rebuilt from the new pixels, or the pause text shows the title's letters ("NA3E WABSED").
+    #[test]
+    fn a_glyph_reuploaded_on_another_thread_is_redrawn_with_its_new_pixels() {
+        let a = vec![1u8; 16 * 16 * 4]; let b = vec![2u8; 16 * 16 * 4];
+        let (a2, b2) = (a.clone(), b.clone());
+        std::thread::spawn(move || super::offer_glyph(0x7f01, 16, 16, &a2)).join().unwrap();
+        let (gen, px) = super::glyph_update(0x7f01, None).expect("first draw builds the texture");
+        assert_eq!(px, (16, 16, a));
+        assert!(super::glyph_update(0x7f01, Some(gen)).is_none(), "an unchanged glyph keeps its texture");
+        std::thread::spawn(move || super::offer_glyph(0x7f01, 16, 16, &b2)).join().unwrap();
+        let (_, px) = super::glyph_update(0x7f01, Some(gen)).expect("the re-upload must rebuild the drawer's texture");
+        assert_eq!(px, (16, 16, b), "the drawer must use the re-uploaded letter");
+    }
+}
+/// the game's text colours as its drawer 0x44cfa0 sets them (record byte 7: 0 white, 1 yellow, ...; the vertex words read as B, G,
+/// R, A), as RGBA
+fn game_text_colour(c: u8) -> [f32; 4] {
+    let (w0, w1): (u16, u16) = match c { 0 => (0xffff, 0xffff), 1 => (0xff00, 0xffff), 2 => (0xff00, 0xff00), 3 => (0x00ff, 0xff00), 4 => (0x0000, 0xffff), _ => (0xffff, 0xffff) };   // above 4 the game sets no colour (word 0), which its GL submit draws as white: the icons keep their own colours
+    let (b, g, r, a) = ((w0 & 0xff) as f32, (w0 >> 8) as f32, (w1 & 0xff) as f32, (w1 >> 8) as f32);
+    [r / 255.0, g / 255.0, b / 255.0, a / 255.0]
+}
+pub(crate) fn draw_game_glyphs(r: &mut GlRenderer, gs: &[GameGlyph], sx: f32, sy: f32, tcx: f32, tcy: f32) {
+    const K: usize = 16;   // nearest upscale, so the overlay's sampling keeps the texels sharp
+    // (texture, ink, whether it is a letter); a letter has two textures: plain for the copy behind, and shaded
+    let mut texture = |r: &mut GlRenderer, name: u32, shaded: bool| GAME_GLYPH_TEX.with(|t| {
+        let mut t = t.borrow_mut();
+        let key = (name, shaded);
+        let Some((gen, px)) = glyph_update(name, t.get(&key).map(|c| c.0)) else { return t.get(&key).map(|c| (c.1, c.2, c.3)) };
+        if let Some((_, old, ..)) = t.remove(&key) { r.overlay_texture_free(old); }   // re-uploaded: the old letter goes
+        let (w, h) = (px.0 as usize, px.1 as usize);
+        let (ink, letter) = (crate::lettering::ink(&px.2), crate::lettering::is_letter(px.0, px.1));
+        let px = if letter && shaded { crate::lettering::shaded(&px.2) } else { px.2 };
+        let k = if w > 64 { 1 } else { K };   // our own button icons are large already
+        let (ow, oh) = (w * k, h * k);
+        let mut out = vec![0u8; ow * oh * 4];
+        for y in 0..oh { for x in 0..ow { let s = ((y / k) * w + x / k) * 4; let d = (y * ow + x) * 4; out[d..d + 4].copy_from_slice(&px[s..s + 4]); } }
+        let id = r.overlay_texture(ow as u32, oh as u32, &out).ok()?;
+        t.insert(key, (gen, id, ink, letter)); Some((id, ink, letter))
+    });
+    let tint = |g: &GameGlyph, ink: [f32; 3]| match crate::lettering::colour_of(g.col) {
+        Some(c) => [c[0] / ink[0], c[1] / ink[1], c[2] / ink[2], 1.0], None => game_text_colour(g.col) };
+    // all copies behind first, then all letters: none lies on a neighbour
+    let (shift, dark) = crate::lettering::BEHIND;
+    let off = (sx * shift).round().max(1.0);   // sx = output pixels per pixel of the game, across and down
+    for (behind, shaded) in [(true, false), (false, true)] {
+        for g in gs {
+            let Some((id, ink, letter)) = texture(r, g.tex, shaded) else { continue };
+            if behind && !letter { continue; }
+            let c = if letter { tint(g, ink) } else { game_text_colour(g.col) };
+            let (d, k) = if behind { (off, dark) } else { (0.0, 1.0) };
+            let mut v = Vec::new();
+            quad(&mut v, tcx + g.x * sx + d, tcy + g.y * sy + d, tcx + (g.x + g.w) * sx + d, tcy + (g.y + g.h) * sy + d, [0.0, 1.0, 1.0, 0.0], [c[0] * k, c[1] * k, c[2] * k, c[3]]);   // v flipped: the game uploads bottom-up (GL)
+            r.overlay(Some(id), &v);
+        }
+    }
+}
+/// the title's menu in the pause menu's panel (2026-11-27): Some(description of the selected
 /// item) while one of the title's two menus (save files, Start / Go back) is up; set by menuhost every step
 static TITLE_PANEL: Mutex<Option<&'static str>> = Mutex::new(None);
 pub fn set_title_panel(v: Option<&'static str>) { *TITLE_PANEL.lock().unwrap() = v; }
@@ -37,7 +163,7 @@ pub static PLAQUE_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 static VIEW: Mutex<Option<crate::portmenu::View>> = Mutex::new(None);
 pub fn set_view(v: Option<crate::portmenu::View>) { *VIEW.lock().unwrap() = v; }
 
-// The title menu's panel (user 2026-11-25: "replace the border directly with the ingame one from the start menu"): two
+// The title menu's panel (2026-11-25): two
 // 128x128 textures the title level uploads at boot, recognised by content hash (FNV-1a 64 of the RGBA as uploaded; game
 // data stays the user's, only these hashes are in the repo). Composed as [left | middle | middle mirrored | left
 // mirrored] -> since 2026-11-27 [left | middle | left mirrored] as the title, rows flipped: a 384x128 panel.
@@ -48,6 +174,120 @@ const PANEL_HASH: [u64; 2] = [0x04538e2fd1cd4183, 0x34ccd01f97bc1bd8];
 const PANEL_HASH_PS1: [u64; 2] = [0x4ac104b3f388a1ed, 0xb12dddea0fd86085];
 /// the panel piece (0 left, 1 middle) this texture is, graded or not
 fn panel_index(k: u64) -> Option<usize> { PANEL_HASH.iter().position(|&p| p == k).or_else(|| PANEL_HASH_PS1.iter().position(|&p| p == k)) }
+/// the panel piece (0 left, 1 middle) an upload is
+pub fn panel_piece(w: u32, h: u32, rgba: &[u8]) -> Option<usize> { if (w, h) == (128, 128) { panel_index(fnv(rgba)) } else { None } }
+// The title's Settings frame (2026-12-23: the title's own frame taller, its size change animated): drawn by
+// the overlay from the game's two frame pieces as last uploaded, while the game's own is hidden under the open menu.
+struct PanelArt { gen: u64, w: u32, h: u32, px: Vec<u8> }
+static PANEL_ART: Mutex<[Option<PanelArt>; 2]> = Mutex::new([None, None]);
+pub fn offer_panel_art(i: usize, w: u32, h: u32, rgba: &[u8]) {
+    let mut a = PANEL_ART.lock().unwrap();
+    let gen = a[i].as_ref().map_or(1, |p| p.gen + 1);
+    a[i] = Some(PanelArt { gen, w, h, px: rgba.to_vec() });
+}
+/// the game's own frame on the title: top and bottom edge and half width in units (240 per picture height), from the middle
+static PLAQUE_BOX: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+pub fn set_plaque_box(top: f32, bottom: f32, half_w: f32) { *PLAQUE_BOX.lock().unwrap() = Some([top, bottom, half_w]); }
+/// the bottom edge the title's Settings wants (None = closed: back to the game's own height)
+static TITLE_FRAME: Mutex<Option<f32>> = Mutex::new(None);
+pub fn set_title_frame(bottom: Option<f32>) { *TITLE_FRAME.lock().unwrap() = bottom; }
+/// the frame's size change: from, to, start (seconds)
+type FrameAnim = Option<(f32, f32, f64)>;
+const FRAME_SECS: f64 = 0.25;
+/// the frame's bottom edge at `now`: it runs to `want` (closed: to `rest`, the game's own edge) in FRAME_SECS, slow at both ends; a
+/// new target starts from where the edge is. None = closed and at rest: the game's own frame shows
+fn frame_step(st: &mut FrameAnim, want: Option<f32>, rest: f32, now: f64) -> Option<f32> {
+    if want.is_none() && st.is_none() { return None; }
+    let to = want.unwrap_or(rest);
+    let at = |s: &(f32, f32, f64)| { let t = ((now - s.2) / FRAME_SECS).clamp(0.0, 1.0) as f32; s.0 + (s.1 - s.0) * t * t * (3.0 - 2.0 * t) };
+    let cur = st.as_ref().map_or(rest, at);
+    if st.is_none_or(|s| s.1 != to) { *st = Some((cur, to, now)); return Some(cur); }
+    if want.is_none() && now - st.unwrap().2 >= FRAME_SECS { *st = None; return None; }
+    Some(cur)
+}
+/// not drawn for a while: an open frame stands at its size (a switch of the resolution made it grow again), otherwise nothing to go on from
+fn after_a_gap(st: FrameAnim, want: Option<f32>, now: f64) -> FrameAnim {
+    st.filter(|s| want == Some(s.1)).map(|s| (s.1, s.1, now - FRAME_SECS))
+}
+/// the frame as rows of its art: (y from, y to, v from, v to) of the piece's 0..1 height, for a frame from `y0` to `y1` whose art is
+/// `h0` tall. The corners and the side ornaments keep their size, the plain lines between them get longer (one art row each)
+fn frame_rows(y0: f32, y1: f32, h0: f32) -> [(f32, f32, f32, f32); 5] {
+    const A: f32 = 26.5 / 128.0; const B: f32 = 103.5 / 128.0;   // the middles of two art rows where the sides are plain lines
+    let more = (y1 - y0 - h0).max(0.0) / 2.0;
+    let (a, b) = (y0 + A * h0, y0 + B * h0 + 2.0 * more);
+    [(y0, a, 0.0, A), (a, a + more, A, A), (a + more, b - more, A, B), (b - more, b, B, B), (b, y1, B, 1.0)]
+}
+thread_local! {
+    static FRAME_ANIM: RefCell<(FrameAnim, f64)> = const { RefCell::new((None, 0.0)) };
+    static TFRAME_TEX: RefCell<[Option<(u64, retro_wgpu::TextureId)>; 2]> = const { RefCell::new([None, None]) };
+}
+/// draws the title's Settings frame; the bottom edge as drawn, None = nothing drawn (the game's own frame shows)
+fn draw_title_frame(r: &mut GlRenderer) -> Option<f32> {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+    let [top, rest, hw] = (*PLAQUE_BOX.lock().unwrap())?;
+    let want = *TITLE_FRAME.lock().unwrap();
+    let bottom = FRAME_ANIM.with(|a| { let mut a = a.borrow_mut();
+        if now - a.1 > 0.5 { a.0 = after_a_gap(a.0, want, now); }
+        let gap = now - a.1;
+        a.1 = now; let e = frame_step(&mut a.0, want, rest, now);
+        if e.is_some() && sim::env_var!("TEXTLOG").is_ok() { eprintln!("TITLEFRAME {now:.4} gap {gap:.4} edge {:.2} to {:.2}", e.unwrap(), want.unwrap_or(rest)); }
+        e })?;
+    let ids: Vec<retro_wgpu::TextureId> = TFRAME_TEX.with(|t| { let mut t = t.borrow_mut(); let art = PANEL_ART.lock().unwrap();
+        (0..2).filter_map(|i| { let p = art[i].as_ref()?;
+            if t[i].is_none_or(|c| c.0 != p.gen) {
+                if let Some((_, old)) = t[i].take() { r.overlay_texture_free(old); }
+                // nearest upscale as the glyphs (the overlay samples smoothly)
+                let k = (1024 / p.w.max(p.h)).max(1) as usize; let (w, h) = (p.w as usize, p.h as usize);
+                let mut out = vec![0u8; w * k * h * k * 4];
+                for y in 0..h * k { for x in 0..w * k { let s = ((y / k) * w + x / k) * 4; let d = (y * w * k + x) * 4; out[d..d + 4].copy_from_slice(&p.px[s..s + 4]); } }
+                t[i] = r.overlay_texture((w * k) as u32, (h * k) as u32, &out).ok().map(|id| (p.gen, id));
+            }
+            t[i].map(|c| c.1) }).collect() });
+    let [left, middle] = ids[..] else { return None };
+    let (w, h) = r.surface_size(); let (w, h) = (w as f32, h as f32); let s = h / 240.0;
+    let (u0, u1) = PLAQUE_UV;
+    let vv = |v: f32| u1 - v * (u1 - u0);   // the rows are uploaded bottom-up
+    let third = 2.0 * hw / 3.0;
+    for (id, x, ua, ub) in [(left, -hw, u0, u1), (middle, -hw + third, u0, u1), (left, -hw + 2.0 * third, u1, u0)] {
+        let mut q = Vec::new();
+        for (ya, yb, va, vb) in frame_rows(top, bottom, rest - top) {
+            if yb > ya { quad(&mut q, w / 2.0 + x * s, h / 2.0 + ya * s, w / 2.0 + (x + third) * s, h / 2.0 + yb * s, [ua, vv(va), ub, vv(vb)], [1.0; 4]); }
+        }
+        r.overlay(Some(id), &q);
+    }
+    Some(bottom)
+}
+#[cfg(test)]
+mod title_frame_tests {
+    use super::*;
+    #[test]
+    fn the_frame_grows_turns_round_and_ends_at_the_games_own_size() {
+        let mut st = None;
+        assert_eq!(frame_step(&mut st, None, -14.0, 0.0), None, "closed: the game's own frame");
+        assert_eq!(frame_step(&mut st, Some(60.0), -14.0, 1.0), Some(-14.0), "opens from the game's size");
+        let mut last = -14.0;
+        for i in 1..=10 { let b = frame_step(&mut st, Some(60.0), -14.0, 1.0 + 0.02 * i as f64).unwrap(); assert!(b > last && b < 60.0, "grows: {b}"); last = b; }
+        // closed on the way: back from where it is, no jump
+        assert_eq!(frame_step(&mut st, None, -14.0, 1.2).unwrap(), last);
+        let b = frame_step(&mut st, None, -14.0, 1.3).unwrap(); assert!(b < last && b > -14.0);
+        assert_eq!(frame_step(&mut st, None, -14.0, 1.5), None, "at rest the game's own frame shows again");
+        assert_eq!(frame_step(&mut st, Some(40.0), -14.0, 2.0), Some(-14.0));
+        let mut g = after_a_gap(st, Some(40.0), 5.0);
+        assert_eq!(frame_step(&mut g, Some(40.0), -14.0, 5.0), Some(40.0), "open over a gap: at its size at once");
+        assert_eq!(after_a_gap(st, None, 5.0), None); assert_eq!(after_a_gap(st, Some(60.0), 5.0), None);
+        assert_eq!(frame_step(&mut st, Some(40.0), -14.0, 9.0), Some(40.0), "stays while open");
+    }
+    #[test]
+    fn only_the_plain_lines_get_longer() {
+        let whole = frame_rows(-100.0, -14.0, 86.0);
+        assert!((whole[1].1 - whole[1].0).abs() < 1e-3 && (whole[3].1 - whole[3].0).abs() < 1e-3, "the game's size: its art unchanged");
+        let tall = frame_rows(-100.0, 60.0, 86.0);
+        for i in [0, 2, 4] { assert!(((tall[i].1 - tall[i].0) - (whole[i].1 - whole[i].0)).abs() < 1e-3, "part {i} keeps its size"); }
+        for i in 0..4 { assert!((tall[i].1 - tall[i + 1].0).abs() < 1e-3 && tall[i].3 == tall[i + 1].2, "no gap after part {i}"); }
+        assert_eq!((tall[0].0, tall[4].1), (-100.0, 60.0));
+    }
+}
 static PANEL_SRC: Mutex<[Option<Vec<u8>>; 2]> = Mutex::new([None, None]);
 fn fnv(b: &[u8]) -> u64 { b.iter().fold(0xcbf29ce484222325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100000001b3)) }
 /// every texture upload of the game passes here: the two panel pieces are kept (game thread)
@@ -73,46 +313,52 @@ pub fn is_plaque(w: u32, h: u32, rgba: &[u8]) -> bool {
     match (w, h) { (512, 128) => LOGO_HASH.contains(&fnv(rgba)), (128, 128) => panel_index(fnv(rgba)).is_some(), _ => false }
 }
 pub const PLAQUE_DEPTH: f32 = 0.85;
+/// phase A, the title menu panel as the PS1 layers it (2026-12-18, checked against the PS1 frame: the whole frame shows,
+/// Bugs' ears go over it): the panel at half its depth (-2000 -> -1000), depth test on: in front of the stage set and props
+/// (their nearest vertices over the panel at -1075 .. -1250, ZPROBE 2026-12-18), behind Bugs (-760 .. -800)
+pub const PANEL_PS1_DEPTH: f32 = 0.65;
 // The title's copyright notice is a 512x64 texture (white on black); the playable build replaces it at upload with the
-// same three lines rendered at 4x in Noto Sans (SIL OFL 1.1, assets/fonts/OFL-NotoSans.txt) so it is crisp (user
-// 2026-11-25: "also replace the copyright text"). Recognised by content hash; the text is the notice's own wording.
+// same three lines rendered at 4x so they are crisp (2026-11-25), laid out like the
+// original (2026-12-22): its face is Arial Bold stretched
+// sideways by 1.22 to 1.24, so Liberation Sans Bold (Arial's widths; SIL OFL 1.1, assets/fonts/OFL-LiberationSans.txt)
+// with every line stretched to the original's own extent. Recognised by content hash; the text is the notice's own wording.
 // The button icons (title menu hints and text prompts): the two D-pad textures (128x128) and the four PlayStation
 // buttons (32x32) are replaced at upload by 16x nearest-neighbour upscales, then sampled linearly: crisp pixels with
-// smooth edges at any window size (user 2026-11-25: "scale the icons with near neighbour to about 16x").
-// Also the eight in-text icon sprites (32x16 / 64x32: small buttons, golden carrot, clock; user: "the clock and golden
-// carrots are not in there").
+// smooth edges at any window size (2026-11-25).
+// Also the eight in-text icon sprites (32x16 / 64x32: small buttons, golden carrot, clock; ).
+//
 const ICON_HASH: [u64; 28] = [0xcc81d2a399d47c4a, 0xd00979a94e95b96f, 0xa3eaba889afb9200, 0x253064b831491703, 0xe46fe2f183f00a6d, 0xe9689f2fe1a0dc57,
     0xd007506aab7e108c, 0xa36c6cf281cceefe, 0xa64ab9bfa2aaec10, 0x3e0bf43ab6fae1a, 0xb1ff620d63667333, 0xc8d16412882cb62d, 0x92aebd122c56d287, 0x5dd4d381c930e56c,
     // PS1 colours (ungraded), the same 14 in order
     0xacd7c000e17d4cfd, 0xac29dbb0626ce58d, 0x68bbea53f3ae3785, 0x3b7bec27f0aa3add, 0xcb861175fa8a5d75, 0x9deacb3df03025c5,
     0x12c1c970700e51e5, 0xead59010af385da5, 0x16e5d96478a00760, 0x05f2703285accf55, 0xd988661e1084b1bd, 0x52510bcdea03bb4d, 0x809f049dbfe38dad, 0xfe7eb198784486ed];
 const COPYRIGHT_HASH: [u64; 2] = [0x8cfa2ac93dcb32c1, /* PS1 colours */ 0x72081d392cb99965];
-const NOTO: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
+const NOTICE_FONT: &[u8] = include_bytes!("../assets/fonts/LiberationSans-Bold.ttf");
 /// In-text button icons per controller (PLAN 7b, 2026-11-26): the only button icon game text uses is Cross (icon character
 /// 0xAC, "Press <X> to enter", "Press the <X> button to select"; the PS1 data has no ">D" markup in its strings either), the
 /// in-text sprite (32x16; the 32x32 Cross is the DualShock model's button and stays). With Xbox / Nintendo / keyboard glyphs active they become our confirm
-/// glyph of that style (Kenney, CC0): square glyph centred in the sprite's 2:1 box, rows flipped to the upload's order.
+/// glyph of that style: square glyph centred in the sprite's 2:1 box, rows flipped to the upload's order.
 /// The style is taken when the texture is uploaded (a level load). PlayStation: the original Cross.
-fn confirm_glyph(w: u32, h: u32, rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+fn confirm_glyph(w: u32, h: u32, rgba: &[u8]) -> Option<(u32, u32, Vec<u8>, &'static str)> {
     const CROSS_SMALL: [u64; 2] = [0xd007506aab7e108c, /* PS1 colours */ 0x12c1c970700e51e5];
     if !sim::features::on(sim::features::Feature::ButtonIcons) || (w, h) != (32, 16) { return None; }
     let k = fnv(rgba);
     // only the in-text sprite: the 32x32 Cross is also the DualShock model's button on the configuration screen
-    // (user 2026-11-26 screenshot: an A on the PlayStation pad), so it stays
+    // (2026-11-26 screenshot: an A on the PlayStation pad), so it stays
     if !CROSS_SMALL.contains(&k) { return None; }
-    let auto_unused = GLYPH_STYLE.load(std::sync::atomic::Ordering::Relaxed) == 0 && crate::sdlwin::last_device() == 0;
+    let auto_unused = GLYPH_STYLE.load(std::sync::atomic::Ordering::Relaxed) == 0 && crate::sdlwin::no_device_yet();
     let fam = crate::sdlwin::PAD_FAMILY.load(std::sync::atomic::Ordering::Relaxed);
     let style = if auto_unused && crate::sdlwin::pad_present() { if fam == 0 { 1 } else { fam } } else { glyph_style() };
     let name = match style { 2 => "xbox_confirm", 3 => "switch_confirm", 4 => "key_confirm", _ => return None };
-    let px = GLYPHS.iter().find(|(n, _)| *n == name)?.1;
+    let px = GLYPHS.iter().find(|(n, _)| *n == name)?.1.to_vec();
+    let px = if style == 2 { crate::padglyph::menu_icon("confirm").map(|i| scale_nearest(i, (64, 64), (128, 128))) } else { None }.unwrap_or(px);
     let (ow, oh) = (256usize, 128usize);
     let x0 = (ow - 128) / 2;
     let mut out = vec![0u8; ow * oh * 4];
     for y in 0..128 { let d = ((oh - 1 - y) * ow + x0) * 4; out[d..d + 512].copy_from_slice(&px[y * 512..(y + 1) * 512]); }
-    eprintln!("[menudraw] in-text Cross icon as {name}");
-    Some((ow as u32, oh as u32, out))
+    Some((ow as u32, oh as u32, out, name))
 }
-/// The local texture pack (2026-11-25, user: "put these frames through a good upscale preset"): files
+/// The local texture pack (2026-11-25): files
 /// <hash16>_<W>x<H>.rgba (FNV-1a 64 of the texture as uploaded, hex; RGBA in the upload's row order) in
 /// $TEXPACK or <data dir>/renowhere/texpack replace that texture at upload. The files are made locally from the user's own
 /// game (e.g. RealESRGAN x4 of the title frame) and never ship. Playable build only.
@@ -120,6 +366,8 @@ fn confirm_glyph(w: u32, h: u32, rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 /// renderhost stall_check reports and resets them)
 pub static TP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static TP_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// the texture pack's reads since the start (ns, calls), never reset: the level-entry summary takes differences
+pub static TP_TOTAL: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
 /// the texture pack's folder: TEXPACK, else <data>/texpack next to the saves folder
 fn texpack_dir() -> Option<std::path::PathBuf> {
     sim::env_var!("TEXPACK").map(std::path::PathBuf::from).ok().or_else(|| crate::settings::saves_dir().and_then(|s| s.parent().map(|p| p.join("texpack"))))
@@ -138,6 +386,18 @@ pub fn texpack_colour() -> Option<&'static str> {
 }
 /// the colours the game uploads now
 pub fn game_colour(ps1_tex_colours: bool) -> &'static str { if ps1_tex_colours { "ps1" } else { "pc" } }
+fn pack_applies(see_through: bool) -> bool { !see_through }
+#[cfg(test)]
+#[test]
+fn see_through_textures_are_not_taken_from_the_pack() { assert!(pack_applies(false)); assert!(!pack_applies(true)); }
+#[cfg(test)]
+#[test]
+fn our_own_pictures_come_before_the_packs() {
+    let s = include_str!("menudraw.rs"); let f = &s[s.find(concat!("pub fn replace_", "texture(")).unwrap()..];
+    let at = |t: &str| f.find(t).unwrap_or_else(|| panic!("{t} is gone"));
+    let pack = at("pack_applies(see_through) {");
+    assert!(at("= confirm_glyph(") < pack && at("if is_notice(") < pack);
+}
 fn texpack(rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if !sim::features::on(sim::features::Feature::TexturePack) { return None; }
     // a pack of the other colours never matches: not looked up at all (the menu shows why, portmenu::inert)
@@ -149,7 +409,9 @@ fn texpack(rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     }
     let t0 = std::time::Instant::now();
     let r = texpack_inner(rgba);
-    TP_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); TP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ns = t0.elapsed().as_nanos() as u64;
+    TP_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed); TP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TP_TOTAL.0.fetch_add(ns, std::sync::atomic::Ordering::Relaxed); TP_TOTAL.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     r
 }
 fn texpack_inner(rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
@@ -180,7 +442,7 @@ fn texpack_inner(rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     }
     let (w, h, p) = list.get(&k)?;
     let px = std::fs::read(p).ok().filter(|b| b.len() == (*w * *h * 4) as usize)?;
-    // the title frame pieces at about their on-screen size (user 2026-11-26: "display them more high res"): the renderer
+    // the title frame pieces at about their on-screen size (2026-11-26): the renderer
     // has no mipmaps, so a 2048 master minified to ~400 px flickers and looks soft; it is box-filtered (premultiplied)
     // down to the next power of two above the piece's size on screen (about 0.36 x the output height), at least 512
     if panel_index(k).is_some() && *w == *h && w.is_power_of_two() {
@@ -203,17 +465,32 @@ fn box_down(px: &[u8], n: usize, f: usize) -> (usize, Vec<u8>) {
     } }
     (m, out)
 }
-/// a texture upload of the game: a replacement (w, h, RGBA in the upload's row order) or None
-pub fn replace_texture(w: u32, h: u32, rgba: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    // the title's panel pieces as the Cleland frame (user 2026-11-27, advisor: playable build only; before the texture pack)
+/// a texture upload of the game: a replacement (w, h, RGBA in the upload's row order) or None. A see-through texture (PS1
+/// mode 0..3) is never taken from the texture pack: its transparency stays at the original's resolution there (the PS1's
+/// codes), which made glows, stars and smoke blocky, and its invisible texels carry colour, which the PS1 blending takes
+/// as covered (dark gaps in railings)
+pub fn replace_texture(w: u32, h: u32, rgba: &[u8], see_through: bool) -> Option<(u32, u32, Vec<u8>)> {
+    // the title's panel pieces as the Cleland frame (2026-11-27, advisor: playable build only; before the texture pack)
     if sim::env_var!("TITLELOG").is_ok() && (w, h) == (128, 128) && panel_index(fnv(rgba)).is_some() {
         eprintln!("[titlelog] panel piece uploaded, title_new_menus {} (feature {}): {}", title_new_menus(), new_menus(), if title_new_menus() { "swapped" } else { "kept" });
     }
-    if title_new_menus() && (w, h) == (128, 128) {
+    // phase A (title_input_v2): the original style keeps the game's own panel art (2026-12-18)
+    // phase A: the game's own panel pieces, nearest-upscaled 4x (sampled linearly they stay sharp at the output resolution)
+    if sim::features::on(sim::features::Feature::TitleInputV2) && (w, h) == (128, 128) && panel_index(fnv(rgba)).is_some() {
+        const K: u32 = 4;
+        let n = 128 * K;
+        let mut out = vec![0u8; (n * n * 4) as usize];
+        for y in 0..n { for x in 0..n { let s = (((y / K) * 128 + x / K) * 4) as usize; let d = ((y * n + x) * 4) as usize; out[d..d + 4].copy_from_slice(&rgba[s..s + 4]); } }
+        return Some((n, n, out));
+    }
+    if title_new_menus() && !sim::features::on(sim::features::Feature::TitleInputV2) && (w, h) == (128, 128) {
         if let Some(i) = panel_index(fnv(rgba)) { return Some((512, 512, cleland_piece(i).to_vec())); }
     }
-    if let Some(t) = texpack(rgba) { return Some(t); }
-    if let Some(t) = confirm_glyph(w, h, rgba) { return Some(t); }
+    // our own pictures before the pack's (2026-12-24): the notice's quad is made wide for our own picture, and the pack's one was
+    // blurred and cut off on it; the pack's Cross hid the button icon of the player's controller
+    if let Some((w, h, px, name)) = confirm_glyph(w, h, rgba) { eprintln!("[menudraw] in-text Cross icon as {name}"); return Some((w, h, px)); }
+    if is_notice(w, h, rgba) { if let Some(n) = notice_picture() { return Some(n); } }
+    if pack_applies(see_through) { if let Some(t) = texpack(rgba) { return Some(t); } }
     if sim::features::on(sim::features::Feature::ReplacedTextures) && w <= 128 && h <= 128 && ICON_HASH.contains(&fnv(rgba)) {
         const K: u32 = 16;
         let (ow, oh) = (w * K, h * K);
@@ -224,46 +501,139 @@ pub fn replace_texture(w: u32, h: u32, rgba: &[u8]) -> Option<(u32, u32, Vec<u8>
         } }
         return Some((ow, oh, out));
     }
-    if !sim::features::on(sim::features::Feature::ReplacedTextures) || (w, h) != (512, 64) || !COPYRIGHT_HASH.contains(&fnv(rgba)) { return None; }
-    let font = fontdue::Font::from_bytes(NOTO, fontdue::FontSettings::default()).ok()?;
-    const K: usize = 4;
-    let (ow, oh) = (512 * K, 64 * K);
-    let mut img = vec![0u8; ow * oh * 4];
-    for px in img.chunks_mut(4) { px[3] = 255; }
-    // the original's lines: (text, top row, width in texels) measured on the texture, top first
-    let lines = [("LOONEY TUNES, characters, names and all related indicia", 8usize, 489f32),
-                 ("are trademarks of Warner Bros. \u{a9} 1999.", 26, 335.0), ("\u{a9} Infogrames 1999", 44, 160.0)];
-    let w100 = |t: &str| t.chars().map(|c| font.metrics(c, 100.0).advance_width).sum::<f32>();
-    // one size for all: fitted to the widest line, at most the original's cap height (8.5 texels; review: descenders
-    // of the last line touched the edge)
-    let size = (100.0 * (lines[0].2 * K as f32) / w100(lines[0].0)).min(100.0 * 8.5 * K as f32 / font.metrics('H', 100.0).height as f32);
-    let cap = font.metrics('H', size).height as f32;
-    for (t, top, _) in lines {
-        let lw = t.chars().map(|c| font.metrics(c, size).advance_width).sum::<f32>();
-        let mut pen = (ow as f32 - lw) / 2.0;
-        let base = (top * K) as f32 + cap;
-        for c in t.chars() {
-            let (m, bm) = font.rasterize(c, size);
-            let (x0, y0) = ((pen + m.xmin as f32).round() as i32, (base - (m.ymin as f32 + m.height as f32)).round() as i32);
-            for y in 0..m.height { for x in 0..m.width {
-                let (px, py) = (x0 + x as i32, y0 + y as i32);
-                if px < 0 || py < 0 || px >= ow as i32 || py >= oh as i32 { continue; }
-                let v = (bm[y * m.width + x] as u32 * 222 / 255) as u8;
-                let d = (py as usize * ow + px as usize) * 4;
-                for k in 0..3 { img[d + k] = img[d + k].max(v); }
-            } }
-            pen += m.advance_width;
-        }
-    }
-    // back to the upload's row order (bottom row first)
-    let mut out = vec![0u8; img.len()];
-    for y in 0..oh { out[y * ow * 4..(y + 1) * ow * 4].copy_from_slice(&img[(oh - 1 - y) * ow * 4..(oh - y) * ow * 4]); }
-    eprintln!("[menudraw] copyright notice replaced ({ow}x{oh}, Noto Sans)");
+    None
+}
+fn notice_picture() -> Option<(u32, u32, Vec<u8>)> {
+    let (ow, oh, out) = notice_upload()?;
+    eprintln!("[menudraw] copyright notice replaced ({ow}x{oh}, Liberation Sans Bold)");
     Some((ow as u32, oh as u32, out))
 }
 
-// Button hints (PLAN 7b, user 2026-11-25): Kenney Input Prompts 1.5A (CC0,
-// assets/glyphs/License-kenney.txt), the menu's 15 glyphs as raw 128x128 RGBA (converted from the pack's PNGs).
+/// the title's copyright notice, to be drawn crisp ("New textures" on)
+pub fn is_notice(w: u32, h: u32, rgba: &[u8]) -> bool {
+    sim::features::on(sim::features::Feature::ReplacedTextures) && (w, h) == (512, 64) && COPYRIGHT_HASH.contains(&fnv(rgba))
+}
+
+/// the crisp notice's picture and quad are this much wider than the game's, black at the sides: past both edges of a 32:9
+/// output (4:3 x 2.67); what lies outside the picture is clipped
+const NOTICE_WIDE: usize = 3;
+/// a corner of the notice's quad moved out from the other end of its horizontal edge, so the quad is NOTICE_WIDE as wide about
+/// its own centre: the text stays where it was
+pub fn notice_corner(v: [f32; 3], other: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| v[i] + (v[i] - other[i]) * (NOTICE_WIDE - 1) as f32 / 2.0)
+}
+/// the notice as uploaded: in the middle of the black bar, bottom row first
+fn notice_upload() -> Option<(usize, usize, Vec<u8>)> {
+    let (w, h, img) = notice_image()?;
+    let ow = w * NOTICE_WIDE;
+    let mut out: Vec<u8> = [0, 0, 0, 255].repeat(ow * h);
+    for y in 0..h {
+        let d = (y * ow + (ow - w) / 2) * 4;
+        out[d..d + w * 4].copy_from_slice(&img[(h - 1 - y) * w * 4..(h - y) * w * 4]);
+    }
+    Some((ow, h, out))
+}
+
+/// the notice's lines on its 512x64 texture, measured there: text, first and last + 1 ink column, baseline row
+const NOTICE_LINES: [(&str, usize, usize, usize); 3] = [("LOONEY TUNES, characters, names and all related indicia", 11, 500, 18),
+    ("are trademarks of Warner Bros. \u{a9} 1999.", 88, 423, 36), ("\u{a9} Infogrames 1999", 174, 334, 54)];
+/// the original's capitals are 10 texels high, its white is 222
+const NOTICE_CAP: usize = 10;
+
+/// the notice at 4x, top row first: each line is drawn large, then averaged down to the original's height and line extent
+fn notice_image() -> Option<(usize, usize, Vec<u8>)> {
+    const K: usize = 4;
+    const SS: usize = 4;   // the large drawing, per output pixel
+    let font = fontdue::Font::from_bytes(NOTICE_FONT, fontdue::FontSettings::default()).ok()?;
+    let (ow, oh) = (512 * K, 64 * K);
+    let mut img = vec![0u8; ow * oh * 4];
+    for px in img.chunks_mut(4) { px[3] = 255; }
+    let size = 1000.0 * (NOTICE_CAP * K * SS) as f32 / font.metrics('H', 1000.0).height as f32;
+    for (text, x0, x1, base) in NOTICE_LINES {
+        // the line's glyphs: (left, top against the baseline, metrics, coverage)
+        let (mut pen, mut glyphs) = (0f32, Vec::new());
+        for c in text.chars() {
+            let (m, bm) = font.rasterize(c, size);
+            if m.width > 0 { glyphs.push(((pen + m.xmin as f32).round() as i32, -(m.ymin + m.height as i32), m, bm)); }
+            pen += m.advance_width;
+        }
+        let left = glyphs.iter().map(|g| g.0).min()?;
+        let right = glyphs.iter().map(|g| g.0 + g.2.width as i32).max()?;
+        let up = (-glyphs.iter().map(|g| g.1).min()?).max(0) as usize;
+        let down = glyphs.iter().map(|g| g.1 + g.2.height as i32).max()?.max(0) as usize;
+        let (up, down) = (up.div_ceil(SS), down.div_ceil(SS));   // output rows above and below the baseline
+        let (lw, lh) = ((right - left) as usize, (up + down) * SS);
+        let mut line = vec![0u8; lw * lh];
+        for (x, y, m, bm) in &glyphs {
+            for r in 0..m.height { for c in 0..m.width {
+                let d = (y + (up * SS) as i32) as usize * lw + r * lw + (x - left) as usize + c;
+                line[d] = line[d].max(bm[r * m.width + c]);
+            } }
+        }
+        let tw = (x1 - x0) * K;
+        let step = lw as f32 / tw as f32;
+        for r in 0..up + down {
+            let Some(oy) = (base * K + r).checked_sub(up).filter(|&y| y < oh) else { continue };
+            for c in 0..tw {
+                // the average over the source columns this pixel covers, the edge columns by their part
+                let (a, b) = (c as f32 * step, ((c + 1) as f32 * step).min(lw as f32));
+                let mut sum = 0f32;
+                for sx in a as usize..(b.ceil() as usize).min(lw) {
+                    let part = (b.min((sx + 1) as f32) - a.max(sx as f32)).max(0.0);
+                    for sy in 0..SS { sum += part * line[(r * SS + sy) * lw + sx] as f32; }
+                }
+                let v = (sum / ((b - a) * SS as f32) * 222.0 / 255.0).round() as u8;
+                let d = (oy * ow + x0 * K + c) * 4;
+                img[d..d + 3].fill(v);
+            }
+        }
+    }
+    Some((ow, oh, img))
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    /// every line starts, ends and stands where the original's does (within a texel), as white, and inside the texture
+    #[test]
+    fn the_notice_is_laid_out_like_the_original() {
+        let (w, h, img) = notice_image().unwrap();
+        assert_eq!((w, h), (2048, 256));
+        let lit = |x: usize, y: usize| img[(y * w + x) * 4] > 60;
+        for (text, x0, x1, base) in NOTICE_LINES {
+            let rows = (base - NOTICE_CAP) * 4..base * 4;
+            let cols: Vec<usize> = (0..w).filter(|&x| rows.clone().any(|y| lit(x, y))).collect();
+            assert!(cols[0].abs_diff(x0 * 4) <= 4 && (cols[cols.len() - 1] + 1).abs_diff(x1 * 4) <= 4, "{text}: {}..{}", cols[0], cols[cols.len() - 1]);
+        }
+        // the L: the capitals' height and a solid stem
+        let stem: Vec<usize> = (0..h / 3).filter(|&y| lit(11 * 4 + 8, y)).collect();
+        assert!(stem[0].abs_diff(8 * 4) <= 1 && (stem[stem.len() - 1] + 1).abs_diff(18 * 4) <= 1, "{}..{}", stem[0], stem[stem.len() - 1]);
+        assert_eq!(img.chunks(4).map(|p| p[0]).max(), Some(222));
+        assert!((0..w).all(|x| !lit(x, 0) && !lit(x, h - 1)));
+    }
+    /// the bar is wider, the text stays: a point of the text is drawn at the same place with the wide picture on the wide quad
+    #[test]
+    fn the_bar_is_wider_and_the_text_stays() {
+        let ((w, h, img), (ow, oh, out)) = (notice_image().unwrap(), notice_upload().unwrap());
+        assert_eq!((ow, oh), (3 * w, h));
+        for y in 0..h {
+            let row = &out[y * ow * 4..(y + 1) * ow * 4];
+            assert_eq!(row[w * 4..2 * w * 4], img[(h - 1 - y) * w * 4..(h - y) * w * 4]);
+            assert!(row[..w * 4].iter().chain(&row[2 * w * 4..]).enumerate().all(|(i, &v)| v == if i % 4 == 3 { 255 } else { 0 }));
+        }
+        let (l, r) = ([-161.6, -113.4, -871.0], [160.7, -113.4, -871.0]);
+        let (wl, wr) = (notice_corner(l, r), notice_corner(r, l));
+        assert_eq!((wl[1], wl[2], wr[1], wr[2]), (l[1], l[2], r[1], r[2]));
+        // the game's uv ends, 4.5 / 255 and 250.5 / 255: texel column 11 (the first of the text) in both
+        let (u0, u1) = (4.5f32 / 255.0, 250.5f32 / 255.0);
+        let at = |a: f32, b: f32, u: f32| a + (b - a) * (u - u0) / (u1 - u0);
+        let (narrow, wide) = (at(l[0], r[0], 11.0 / 512.0), at(wl[0], wr[0], (512.0 + 11.0) / 1536.0));
+        assert!((narrow - wide).abs() < 0.01, "{narrow} {wide}");
+        assert!(wl[0] < -430.0 && wr[0] > 430.0);   // past a 32:9 output's edges (4:3's are at the narrow quad's ends)
+    }
+}
+
+// Button hints (PLAN 7b, 2026-11-25): our own icons, the menu's 15 glyphs as raw 128x128 RGBA (tools/make_button_icons.py).
 macro_rules! glyph { ($n:literal) => { include_bytes!(concat!("../assets/glyphs/", $n, ".rgba")) } }
 const GLYPHS: [(&str, &[u8]); 15] = [
     ("ps_confirm", glyph!("ps_confirm")), ("ps_back", glyph!("ps_back")), ("ps_prev", glyph!("ps_prev")), ("ps_next", glyph!("ps_next")),
@@ -273,15 +643,40 @@ const GLYPHS: [(&str, &[u8]); 15] = [
 ];
 /// the Button icons setting (0 auto: the device used last, 1 PlayStation, 2 Xbox, 3 Nintendo, 4 keyboard), set by the menu
 pub static GLYPH_STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-thread_local! { static GLYPH_TEX: RefCell<HashMap<&'static str, retro_wgpu::TextureId>> = RefCell::new(HashMap::new()); }
-fn glyph_tex(r: &mut GlRenderer, name: &'static str) -> Option<retro_wgpu::TextureId> {
-    GLYPH_TEX.with(|t| {
+/// the Icon style row: set at the start of the program (settings::apply_boot) and while a menu runs. Before 2026-12-23 only the open
+/// menu set it, so a fixed style did nothing until Settings had been opened once
+pub fn set_glyph_style(g: crate::settings::Glyphs) {
+    use crate::settings::Glyphs::*;
+    GLYPH_STYLE.store(match g { Auto => 0, PlayStation => 1, Xbox => 2, Nintendo => 3, Keyboard => 4 }, std::sync::atomic::Ordering::Relaxed);
+}
+thread_local! { static ICON_TEX: RefCell<HashMap<(usize, usize), retro_wgpu::TextureId>> = RefCell::new(HashMap::new()); }
+/// draws a button icon (`n` x `n` RGBA, pixel art) with its middle at (cx, cy), `size` output pixels wide: enlarged or reduced
+/// here with nearest sampling and set on whole pixels, as the overlay's own sampling is smooth
+pub fn draw_icon(r: &mut GlRenderer, px: &'static [u8], n: usize, cx: f32, cy: f32, size: f32) {
+    let nw = px.len() / (n * 4);   // (key caps are wider than high)
+    let m = (size.round() as usize).clamp(8, 512);
+    let mw = (size * nw as f32 / n as f32).round() as usize;
+    let id = ICON_TEX.with(|t| {
         let mut t = t.borrow_mut();
-        if let Some(id) = t.get(name) { return Some(*id); }
-        let px = GLYPHS.iter().find(|(n, _)| *n == name)?.1;
-        let id = r.overlay_texture(128, 128, px).ok()?;
-        t.insert(name, id); Some(id)
-    })
+        if let Some(id) = t.get(&(px.as_ptr() as usize, m)) { return Some(*id); }
+        // a window being resized leaves sizes behind
+        if t.len() >= 96 { for (_, id) in t.drain() { r.overlay_texture_free(id); } }
+        let id = r.overlay_texture(mw as u32, m as u32, &scale_nearest(px, (nw, n), (mw, m))).ok()?;
+        t.insert((px.as_ptr() as usize, m), id);
+        Some(id)
+    });
+    let Some(id) = id else { return };
+    let (x, y, mw, m) = ((cx - mw as f32 / 2.0).round(), (cy - m as f32 / 2.0).round(), mw as f32, m as f32);
+    let mut v = Vec::new();
+    quad(&mut v, x, y, x + mw, y + m, [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
+    r.overlay(Some(id), &v);
+}
+/// an RGBA picture of `from` (width, height) at `to`, each output pixel from the source pixel under its middle
+fn scale_nearest(px: &[u8], from: (usize, usize), to: (usize, usize)) -> Vec<u8> {
+    let at = |n: usize, m: usize| (0..m).map(move |i| (2 * i + 1) * n / (2 * m));
+    let mut out = Vec::with_capacity(to.0 * to.1 * 4);
+    for y in at(from.1, to.1) { for x in at(from.0, to.0) { out.extend_from_slice(&px[(y * from.0 + x) * 4..][..4]); } }
+    out
 }
 /// the glyph style in use: 1 PlayStation, 2 Xbox, 3 Nintendo, 4 keyboard (Auto = the device used last, keyboard at first)
 pub fn glyph_style() -> u8 { match GLYPH_STYLE.load(std::sync::atomic::Ordering::Relaxed) { 0 => match crate::sdlwin::last_device() { 0 => 4, d => d }, v => v } }
@@ -295,7 +690,7 @@ thread_local! {
     static FONTOBJ: fontdue::Font = fontdue::Font::from_bytes(FONT, fontdue::FontSettings::default()).expect("menu font");
 }
 
-/// the characters the menu atlas holds: ASCII 32..126 and Latin-1's letters and signs (the menu's six languages, user
+/// the characters the menu atlas holds: ASCII 32..126 and Latin-1's letters and signs (the menu's six languages,
 /// 2026-12-01: translations; before, an accented letter had no glyph and was left out)
 pub fn atlas_chars() -> impl Iterator<Item = char> {
     (' '..='~').chain('\u{a1}'..='\u{ff}').chain(['Œ', 'œ'])
@@ -353,8 +748,8 @@ const GOLD: [f32; 4] = [174.0 / 255.0, 135.0 / 255.0, 53.0 / 255.0, 1.0];
 const NAVY: [f32; 4] = [0.0, 0.0, 13.0 / 255.0, 1.0];
 fn colour(n: usize) -> [f32; 4] {
     let c = |r: f32, g: f32, b: f32| [r / 255.0, g / 255.0, b / 255.0, 1.0];
-    // 4 / 5 / 6: the launcher's navy, white, gold; 7 / 8: the pause menu's selection light gold and its dim grey (user
-    // 2026-11-27: "grey gold"; 0 is the grey of its rows)
+    // 4 / 5 / 6: the launcher's navy, white, gold; 7 / 8: the pause menu's selection light gold and its dim grey (2026-11-27;
+    // 0 is the grey of its rows)
     match n { 1 => c(248.0, 240.0, 0.0), 2 => c(32.0, 216.0, 0.0), 3 => c(128.0, 128.0, 160.0), 4 => NAVY, 5 => [1.0, 1.0, 1.0, 1.0], 6 => GOLD,
         7 => c(226.0, 180.0, 82.0), 8 => c(150.0, 145.0, 145.0), _ => c(200.0, 192.0, 192.0) }
 }
@@ -391,18 +786,18 @@ fn quad(v: &mut Vec<OverlayVertex>, x0: f32, y0: f32, x1: f32, y1: f32, uv: [f32
     let (a, b, c, d) = (p(x0, y0, uv[0], uv[1]), p(x1, y0, uv[2], uv[1]), p(x0, y1, uv[0], uv[3]), p(x1, y1, uv[2], uv[3]));
     v.extend_from_slice(&[a, b, c, b, d, c]);
 }
-// The frame of the pause menu and the title (user 2026-11-27: "Cleland" for both; advisor: playable build only (Feature::RestyledMenus), off
+// The frame of the pause menu and the title (2026-11-27 for both; advisor: playable build only (Feature::RestyledMenus), off
 // keeps the game's own panel, no toggle): a public-domain ornament (assets/frame/README.txt), gold with dark lines, navy
 // interior at alpha 210. Structure from a local-model draft; rewritten by Claude in review (the draft's slice edges
 // ignored the scale for the fixed spans, mixed float and integer maths and left the title pieces unresampled).
 const CLELAND: &[u8] = include_bytes!("../assets/frame/cleland_768x446.rgba");
 const CL_W: usize = 768; const CL_H: usize = 446;
-/// slice edges in source pixels: odd spans stretch. Only the art's plain strips stretch (user 2026-11-27: "frame looks
-/// broken": the earlier 200..265 / 134..312 spans held ornament ovals that smeared): columns 205..209 and 551..554 are plain
+/// slice edges in source pixels: odd spans stretch. Only the art's plain strips stretch (2026-11-27:
+/// the earlier 200..265 / 134..312 spans held ornament ovals that smeared): columns 205..209 and 551..554 are plain
 /// in both bands, rows 156..159 and 266..269 on both sides (measured on the asset); every ornament keeps its shape
 const CL_COLS: [f32; 6] = [0.0, 205.0, 209.0, 551.0, 554.0, 768.0];
 const CL_ROWS: [f32; 6] = [0.0, 156.0, 159.0, 266.0, 269.0, 446.0];
-/// the frame in two layers (user 2026-11-27: the title's frame looked different from Settings; advisor option D): FRAME =
+/// the frame in two layers (2026-11-27: the title's frame looked different from Settings; advisor option D): FRAME =
 /// the art with its see-through interior cut out, drawn by the same overlay 9-slice on the title and in Settings; FILL =
 /// navy at alpha 210 under the art's silhouette, 3 px inside its outline and left-right symmetric (the title's right third
 /// is its left one mirrored): the overlay draws it in Settings, the game's plaque carries it on the title (under its icons)
@@ -510,7 +905,7 @@ fn cleland_piece(i: usize) -> &'static [u8] {
                     let px = n as f32 * pw / 3.0 + ((x as f32 + 0.5) / 512.0 - u0) / (u1 - u0) * pw / 3.0;
                     if px < 0.0 || px >= pw || py < 0.0 || py >= ph { continue; }
                     let mut c = sample(fill, CL_W, CL_H, slice_map(px, &xs, &CL_COLS), slice_map(py, &ys, &CL_ROWS));
-                    // opaque on the title (user 2026-11-30, "position like original"): the panel covers the logo as the
+                    // opaque on the title (2026-11-30): the panel covers the logo as the
                     // original's does; the fill's 210 becomes 255, its anti-aliased edge scaled alike
                     c[3] = ((c[3] as f32 * 255.0 / 210.0).round()).min(255.0) as u8;
                     out[((511 - y) * 512 + x) * 4..][..4].copy_from_slice(&c);
@@ -535,7 +930,7 @@ fn title_box() -> Option<(f32, f32)> {
     let (t, w) = (f32::from_bits(TITLE_TOP.load(std::sync::atomic::Ordering::Relaxed)), f32::from_bits(TITLE_HW.load(std::sync::atomic::Ordering::Relaxed)));
     (t.is_finite() && w.is_finite() && w > 10.0).then_some((t, w))
 }
-/// The title's frame (user 2026-11-30, "position like original", "original box, shared frame"): its top edge and width are
+/// The title's frame (2026-11-30): its top edge and width are
 /// the game's own plaque box (the original's place, covering the logo as there), its height the pause panel's proportion
 /// (115.2 of 286.8): the part under the plaque's own bottom holds the description and the hints. The title menu and
 /// Settings opened from it use this one rectangle. panel_dy: the panel centre's offset in s0 units; panel_scale: its scale.
@@ -545,10 +940,9 @@ fn title_box() -> Option<(f32, f32)> {
 const TITLE_BAND: f32 = 10.0;
 pub fn panel_dy() -> f32 { match title_box() { Some((top, hw)) => { let k = hw / 143.4; top - TITLE_BAND * k + 57.6 * k } None => 0.0 } }
 pub fn panel_scale() -> f32 { match title_box() { Some((_, hw)) => hw / 143.4, None => 1.0 } }
-/// Selection animation (user 2026-11-30, "port the menu animation" from our other port's Xbox-style skin: glide + pulse; behaviour
-/// only, our own frame and colours). Per slot (0 sections, 1 rows, 2 actions, 3 title words): the box glides to a new
-/// target in 0.2 s (linear); a menu that was not drawn for 0.3 s starts in place. The pulse as that Xbox-style skin
-/// (MenuSkinXbox.cpp): a light copy of the box behind it, scaled about its centre while it fades, 5 keyframes 0.2 s apart,
+/// Selection animation (2026-11-30: glide + pulse). Per slot (0 sections, 1 rows, 2 actions, 3 title words): the box glides to a new
+/// target in 0.2 s (linear); a menu that was not drawn for 0.3 s starts in place. The pulse:
+/// a light copy of the box behind it, scaled about its centre while it fades, 5 keyframes 0.2 s apart,
 /// looping every 0.8 s from the last move, in 30 Hz steps. Returns the box to draw and the pulse box with its alpha.
 type Anim = Option<([f32; 4], [f32; 4], std::time::Instant, std::time::Instant)>;
 thread_local! { static SEL_ANIM: RefCell<[Anim; 4]> = const { RefCell::new([None; 4]) }; }
@@ -567,7 +961,7 @@ fn sel_anim(slot: usize, target: [f32; 4]) -> ([f32; 4], [f32; 4], f32) {
             }
             _ => *e = Some((target, target, now - std::time::Duration::from_secs(1), now)),
         }
-        // one animated thing at a time (user 2026-11-30: "1 animated thing good, 2 too much, newest only"): only the slot
+        // one animated thing at a time (2026-11-30): only the slot
         // that moved last glides and pulses; the others show a still box. Moves within 50 ms of each other (a new section
         // moves the row box too) go to the lower slot (the section).
         let me = e.unwrap();
@@ -597,7 +991,7 @@ pub fn title_new_menus() -> bool { TITLE_NEW_MENUS.load(std::sync::atomic::Order
 /// "New menus" (Feature::RestyledMenus) read live, at every drawn frame of the pause menu
 pub fn new_menus() -> bool { sim::features::on(sim::features::Feature::RestyledMenus) }
 
-/// the pause menu (user 2026-11-27, layout "side sections + description"): sections stacked left, a gold divider, the
+/// the pause menu (2026-11-27, layout "side sections + description"): sections stacked left, a gold divider, the
 /// rows right, one line about the selected row, the button hints. Units: s pixels per unit, origin at the screen centre;
 /// the panel is 286.8 x 115.2 units (1.195 x 0.48 of the height, as wide as the title's frame).
 fn draw_view(r: &mut GlRenderer, view: &crate::portmenu::View) {
@@ -613,7 +1007,7 @@ fn draw_view(r: &mut GlRenderer, view: &crate::portmenu::View) {
     let mut v: Vec<OverlayVertex> = Vec::new();
     let rect = |v: &mut Vec<OverlayVertex>, x0: f32, y0: f32, x1: f32, y1: f32, c: [f32; 4]| quad(v, px(x0), py(y0), px(x1), py(y1), [0.0; 4], c);
     // frame: the navy fill and the gold Cleland art (border bands 0.06 of the height, the approved mock); always since
-    // the menus toggle went (user 2026-12-03)
+    // the menus toggle went (2026-12-03)
     draw_frame(r, px(-143.4), py(-57.6), px(143.4), py(57.6), 14.4 * s / 134.0, true);
     let tri = |v: &mut Vec<OverlayVertex>, p: [(f32, f32); 3], c: [f32; 4]| for (x, y) in p { v.push(OverlayVertex { pos: [px(x), py(y)], color: c, uv: [0.0, 0.0] }); };
     // text lines per cap size, positions in deci-units (the markup's >CX / >CY are integers)
@@ -623,7 +1017,7 @@ fn draw_view(r: &mut GlRenderer, view: &crate::portmenu::View) {
     let d = |u: f32| (u * 10.0).round() as i32;
     let mut sections = true;
     match view {
-        // layout A (user 2026-11-30, the approved mock-up; like the title menu): the sections as a centred tab row under the
+        // layout A (2026-11-30, the approved mock-up; like the title menu): the sections as a centred tab row under the
         // frame's top ornament, a gold divider, then Game: the volumes and the action row Continue / Quit Game; Display /
         // Graphics: two columns as the save slots (labels left, values right-aligned); Controls: one column. Selection as
         // the title's: a gold box and light-gold text. Units as above; text tops (the markup's >CY), cap heights per list.
@@ -769,11 +1163,8 @@ fn draw_hints(r: &mut GlRenderer, s: f32, cx: f32, cy: f32, sections: bool, smal
     for (x, glyphs, label) in groups {
         let mut gx = x.max(end + 6.0);
         for name in glyphs {
-            if let Some(id) = glyph_tex(r, name) {
-                let mut g = Vec::new();
-                quad(&mut g, px(gx), py(hy - 3.6), px(gx + 7.2), py(hy + 3.6), [0.0, 0.0, 1.0, 1.0], [1.0; 4]);
-                r.overlay(Some(id), &g);
-            }
+            let own = name.strip_prefix("xbox_").and_then(crate::padglyph::menu_icon).map(|i| (i, 64));
+            if let Some((icon, n)) = own.or_else(|| GLYPHS.iter().find(|(n, _)| *n == name).map(|g| (g.1, 128))) { draw_icon(r, icon, n, px(gx + 3.6), py(hy), 7.2 * s); }
             gx += 8.16;
         }
         small.push(format!(">CX{} >CY{} >CP8 {label} >W1 ", d(gx - 0.96 + 1.44), d(hy - 1.92)));
@@ -783,6 +1174,7 @@ fn draw_hints(r: &mut GlRenderer, s: f32, cx: f32, cy: f32, sections: bool, smal
 
 /// draws the menu over this frame (call before present); nothing when it is closed
 pub fn draw(r: &mut GlRenderer) {
+    crate::langscreen::draw(r);
     // the title's strings at the game's own 4:3 scale (its panel and icons are drawn by the game)
     if let (Some(t), true) = (TITLE.lock().unwrap().clone(), VIEW.lock().unwrap().is_none()) {
         let (w, h) = r.surface_size(); let (w, h) = (w as f32, h as f32);
@@ -819,6 +1211,15 @@ pub fn draw(r: &mut GlRenderer) {
             if !TITLE_GAME_LETTERS.load(std::sync::atomic::Ordering::Relaxed) { draw_text(r, &small, s / 10.0, s / 10.0, cx, cy, (38.4, 0.0)); }
         }
         draw_text(r, &t, sx, sy, tcx, tcy, GAME_TEXT);
+        let frame = draw_title_frame(r);
+        if let Some(mut gs) = TITLE_GLYPHS.lock().unwrap().clone() {
+            // the page's rows show as the growing frame reaches them
+            if let (Some(b), true) = (frame, TITLE_FRAME.lock().unwrap().is_some()) { gs.retain(|g| g.y + g.h < b - 6.0); }
+            // PAUSELOG (diagnostic): how many game glyphs the overlay draws, once per change
+            if sim::env_var!("PAUSELOG").is_ok() { thread_local! { static N: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) }; } if N.with(|n| n.replace(gs.len())) != gs.len() { eprintln!("[pausedraw] overlay draws {} game glyphs", gs.len()); } }
+            // OVLGLYPHS=0 (diagnostic): our letters left out; any letter still in the picture is the game's own
+            if sim::env_var!("OVLGLYPHS").as_deref() != Ok("0") { draw_game_glyphs(r, &gs, sx, sy, tcx, tcy); }
+        }
     }
     let Some(view) = VIEW.lock().unwrap().clone() else { return };
     draw_view(r, &view);
@@ -826,8 +1227,8 @@ pub fn draw(r: &mut GlRenderer) {
 
 /// text lines of the game's markup at layout scale `s` around (cx, cy), in the port font with a shadow
 /// sx / sy: units to pixels across / down (the game's 512x240 screen on a 4:3 area is not square: h/384 by h/240)
-/// the game's own texts restyled: cap height and top offset in units, measured against the original font (2026-11-25,
-/// user: "compare sizes": its capitals are 24 px at 1080 = 5.3 units, their top 2.2 units below the glyph row's y)
+/// the game's own texts restyled: cap height and top offset in units, measured against the original font (2026-11-25:
+/// its capitals are 24 px at 1080 = 5.3 units, their top 2.2 units below the glyph row's y)
 const GAME_TEXT: (f32, f32) = (5.8, 2.2);   // 5.8: capitals 24 px, small capitals 19 px at 1080 as the original (W measured)
 /// `cap_top`: (cap height, top offset) in units
 /// the width in units of a line drawn by draw_text at cap height `cap` units (the same advances and tracking)
@@ -877,6 +1278,7 @@ mod tests {
     #[test]
     fn title_new_menus_latched_per_visit() {
         use sim::features::{set, Feature};
+        let _one = crate::menumode::ONE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         set(Feature::RestyledMenus, true);
         super::latch_title_new_menus();
         assert!(super::title_new_menus());
@@ -961,6 +1363,12 @@ mod tests {
                 }
             }
         }
+        // the Europe edition's row (the loop above sees the US tabs): a two-column tab
+        for lang in 0..6u8 { for v in ["Never", "First start", "Every start"] {
+            let (l, val) = (crate::i18n::tr_in(lang, "Language screen"), crate::i18n::tr_value_in(lang, crate::portmenu::tab_value(crate::portmenu::Item::LangScreen, v)));
+            let w = text_w(l, 4.3) + 4.0 + text_w(&val, 4.3) + 6.2;
+            if w > 116.0 { bad.push(format!("lang {lang} tab 3: {l:?} + {val:?} = {w:.1} > 116")); }
+        } }
         // the Game tab: the volume labels before their gauges (lx -91.4 .. gauge at 10 - 5), the actions in one row
         for lang in 0..6u8 {
             for k in ["Music Volume", "Sound FX"] {

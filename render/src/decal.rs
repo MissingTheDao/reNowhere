@@ -142,9 +142,9 @@ fn build(mem: &Mem, pool_obj: &[u32]) -> HashMap<u32, f32> {
             if SEEN.with(|s| s.borrow_mut().insert((nv, h as i64, wd as i64))) { eprintln!("DECALHIT part {part:#x} n {nv} h {h:.1} wd {wd:.0} flat {flat}"); }
         }
         if flat {
-            // the pull is per part, 0.35 x the part's size in view space + 8, along the view ray (the rule the user approved
+            // the pull is per part, 0.35 x the part's size in view space + 8, along the view ray (the rule decided on
             // for the hub hole, 1f02b5e; BBLIT's per-primitive pull left the hole's small rim pieces under the ground and
-            // only its big quad on top, user 2026-11-26: "back to old behaviour")
+            // only its big quad on top, 2026-11-26)
             let v = views.get(&part).map(|v| v.as_slice()).unwrap_or(&[]);
             let mut diag: f64 = 0.0;
             for i in 0..v.len() { for j in i + 1..v.len() {

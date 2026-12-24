@@ -7,4 +7,5 @@ description = "reNowhere step 4: simulation"
 [dependencies]
 
 [features]
+gen-only = []   # 0.4.0: every generated original instead of the hand-written replacements (gates baseline, A/B)
 release = []   # tools/build_game.py: the player's build (diagnostic env switches off)

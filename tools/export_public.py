@@ -2,9 +2,13 @@
 """export_public.py: copies the publishable part of the repository (port4's PUBLIC allow-list minus the generated
 code) into an empty folder and lint-scans it (option C, step 8). The
 public set is the PUBLIC allow-list below.
-Usage: export_public.py <outdir> [--list] [--allow-dirty]   (--list: print what would be exported, copy nothing)
-Lint rules: label (Ghidra address labels), locals, syntax (decompiler syntax outside the translator), internal,
-names (other projects and private paths, private list), binary (only allowed asset types). No opt-out comments.
+Usage: export_public.py <outdir> [--list] [--allow-dirty] [--release-bin <rplay built with sim/release>]   (--list: print what would be exported, copy nothing)
+Lint rules: x87-table (the format of tools/editions/x87helpers.*.tsv), gen-io (tool output: newline/encoding on text opens,
+path labels through genio), label (Ghidra address labels), locals, syntax (decompiler syntax outside the translator), internal,
+names (other projects and private paths, private list), binary (only allowed asset types), env-direct / env-unlisted
+(every env switch the shipped code reads is in DIAG behind env_var! or in ENV_SETTINGS), release-bin (no DIAG name
+left as an env read in the given release binary); perf-data, perf-translator,
+perf-locals on the hand-written replacements (sim/src/perf, render/src/perf). No opt-out comments.
 Exit 1 if the scan finds anything. Draft by the local model from a spec; rewritten in review (paths, counts, the scan)."""
 import collections, fnmatch, os, re, shutil, subprocess, sys
 
@@ -23,9 +27,11 @@ BINARY_OK = ['launcher/assets/*.png', 'render/assets/*.rgba', 'render/assets/*.p
 PUBLIC = ['Cargo.toml', 'Cargo.lock', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'audio/*', 'formats/Cargo.toml', 'formats/src/*', 'sim/Cargo.toml', 'sim/src/*',
           'render/Cargo.toml', 'render/src/*', 'render/assets/*', 'render/examples/rplay.rs', 'launcher/*', 'upscale/*',
           'texdump/*', 'tools/c2rs.py', 'tools/c2rs_calls/*', 'tools/c2rs_split.py', 'tools/c2rs_script.py',
-          'tools/fnindex.py', 'tools/objdump_compat.py', 'tools/refpatch.py', 'tools/refpatch_mkall.py', 'tools/refpatches/*', 'tools/gen_game.py',
+          'tools/fnindex.py', 'tools/make_button_icons.py', 'tools/objdump_compat.py', 'tools/refpatch.py', 'tools/refpatch_mkall.py', 'tools/refpatches/*', 'tools/gen_game.py',
           'tools/decompile_game.py', 'tools/build_game.py', 'tools/own_tools.py', 'tools/test_own_tools.py', 'tools/test_build_files.py', 'tools/build_tools.json', 'tools/make_appimage.sh', 'tools/release_linux.sh', 'tools/export_public.py', 'tools/ghidra/*', 'tools/c2rs_in/glslots.tsv',
-          'tools/c2rs_tests/*', 'tools/edition.py', 'tools/edition_map.py', 'tools/editions/*']
+          'tools/c2rs_tests/*', 'tools/edition.py', 'tools/edition_map.py', 'tools/editions/*',
+          'a2m-x87/*', 'retro-menu/*', 'tools/x87gen.py', 'tools/test_x87_tables.py',
+          'tools/genio.py', 'tools/test_genio.py']   # genio: output bytes the same on every OS (c2rs imports it)   # a2m-x87: vendored from a2m-engine (a2m-x87/VENDORED); x87gen.py: a2m's CRT x87 helper translator
 RULES = {
     # Ghidra's labels of the game's code and data (FUN_/DAT_/PTR_/LAB_ + address): the public tree uses bare addresses
     'label': re.compile(r'\b_?(?:thunk_)?(?:FUN|DAT|PTR|LAB|EXT|SUB|switchD|caseD)_(?:\w+_)?[0-9a-fA-F]{6,8}\b'),
@@ -36,6 +42,98 @@ RULES = {
     'syntax': re.compile(r'\(code \*\)|\bCONCAT\d\d\b|\bSUB\d\d\(|\bundefined[1-8]?\b|\._\d+_\d+_'),
     'internal': re.compile(r'LOCAL\sONLY'),
 }
+# the hand-written replacements of generated functions (0.4.0, sim/src/perf, render/src/perf; 2026-12-03: they may
+# be public under the strict lint): our own readable code only, so on top of RULES: no game data (a numeric table of 16
+# or more literals in one line), no translator output (its stack-frame and guard names) and no generic generated-local
+# names; the equality cases (game memory) live outside the repository
+PERF_FILES = ['sim/src/perf/*', 'render/src/perf/*']
+PERF_RULES = {
+    'perf-data': re.compile(r'(?:\b(?:0x[0-9a-fA-F]+|\d+)(?:[iu](?:8|16|32|64))?\s*,\s*){15,}'),
+    'perf-translator': re.compile(r'\b__[fg]\b|// c2rs|\bc2rs stale\b'),
+    'perf-locals': re.compile(r'\b(?:[a-z]{1,3}Var\d+|[pab][a-z]?\d+|ret\d+)\b'),
+}
+# environment switches (DM 2026-12-06): every literal env name the shipped code reads (libraries, launcher, rplay; not the
+# test examples) is either a diagnostic switch in sim/src/lib.rs DIAG, read only through env_var! (a release build drops
+# it), or a setting / platform variable listed here. A new switch that is in neither list is a finding, so the next
+# opt-in diagnostic cannot slip into the player's build. Reads through a variable name (rplay's num(), upscale's env())
+# are not seen by this rule; the --release-bin check below covers the built binary.
+ENV_SETTINGS = {
+    # platform and paths
+    'APPDATA', 'APPDIR', 'APPIMAGE', 'HOME', 'LOCALAPPDATA', 'SteamDeck', 'SystemDrive', 'SystemRoot', 'XDG_CACHE_HOME',
+    'XDG_DATA_HOME', 'GAMEDIR', 'SAVES', 'RENOWHERE_GAME', 'RENOWHERE_HOME', 'RENOWHERE_SAVES', 'RENOWHERE_SRC',
+    'RENOWHERE_NO_MENU', 'RENOWHERE_TEXDUMP', 'RENOWHERE_TEXCOLOUR', 'RENOWHERE_UPSCALE', 'TEXDUMP', 'TILE_CORE', 'SEAMCHECK',
+    # launcher tests (the launcher's own test hooks)
+    'LAUNCHER_AUTOPRESS', 'LAUNCHER_CANCEL_AFTER', 'LAUNCHER_PICK', 'LAUNCHER_PREFER', 'LAUNCHER_SEQ', 'LAUNCHER_SHOTS',
+    'RENOWHERE_TEST_EU', 'RENOWHERE_TEST_EU_EXE', 'RENOWHERE_TEST_EU_GAME', 'RENOWHERE_TEST_HOME', 'RENOWHERE_TEST_ISO', 'RENOWHERE_TEST_PS1',
+    'RENOWHERE_TEST_SRC',
+    # build time (launcher/build.rs: cargo's own variables and the release scripts' version and windres; 0.4.0 A9)
+    'CARGO_CFG_TARGET_OS', 'CARGO_PKG_VERSION', 'OUT_DIR', 'RENOWHERE_VERSION', 'WINDRES',
+    # launcher tests (unzip.rs: a real archive against Python's zipfile, ignored by default)
+    'RENOWHERE_TEST_ZIP', 'RENOWHERE_TEST_OUT',
+    # the perf harness's case folder (tests and captures; captures themselves are gated by FNCAP in DIAG)
+    'FNCAP_DIR',
+    # settings (renowhere.cfg and the launcher write them; feature toggles and their tuning values)
+    'A2C', 'ACTDIST', 'ANALOG', 'AUDIOLAT', 'AUDIORING', 'BBGPU', 'CAMSWAP', 'DECALS', 'DITHER', 'DUMPDIR', 'ENHANCE',
+    'FADEIN', 'FIXSFX', 'FOG', 'FPS', 'FSR', 'FULLSCREEN', 'HAZE', 'HEAPSIZE', 'HFR', 'HFR2', 'HIRES', 'HUDASPECT',
+    'HUDEDGES', 'JUMPBUF', 'MSAA', 'MUTE', 'NOSOUND', 'NOVSYNC', 'PADMAP', 'PERSP', 'PLAQUEDEPTH', 'PORTMENU', 'POSTAA',
+    'PRESET', 'PS1BLEND', 'PS1LIGHT', 'PS1RES', 'QUADFIX', 'QUADSPLIT', 'RENDERER', 'RES', 'RSTICK', 'SECS', 'SHADOWACT',
+    'SKYDOME', 'SPRLIGHT', 'TEXPACK', 'THREADS', 'TITLESTYLE', 'TRANSLAYER', 'VSYNC', 'WATCHDOG', 'WIDE', 'WIN_H', 'WIN_W',
+}
+ENV_FILES = ['*.rs']
+ENV_SKIP = ['*/examples/*', '*/tests/*', 'sim/src/gen/selftest.rs']
+ENV_KEEP = ['render/examples/rplay.rs']
+ENV_DIRECT = re.compile(r'env::var(?:_os)?\(\s*"([A-Za-z0-9_]+)"')
+ENV_MACRO = re.compile(r'env_var!\(\s*"([A-Za-z0-9_]+)"')
+
+
+def diag_names(root):
+    src = open(os.path.join(root, 'sim', 'src', 'lib.rs'), encoding='utf-8').read()
+    return set(re.findall(r'"([A-Za-z0-9_]+)"', src[src.index('pub const DIAG'):src.index('pub const fn is_diag')]))
+
+
+def env_rule(root, rel, text, diag, found):
+    if not any(fnmatch.fnmatch(rel, p) for p in ENV_FILES) or rel == 'sim/src/lib.rs':
+        return
+    if any(fnmatch.fnmatch(rel, p) for p in ENV_SKIP) and rel not in ENV_KEEP:
+        return
+    for n, line in enumerate(text.split('\n'), 1):
+        for m in ENV_DIRECT.finditer(line):
+            k = m.group(1)
+            if k in diag:
+                found['env-direct'].append((rel, n, '%s is a diagnostic switch read past env_var!' % k))
+            elif k not in ENV_SETTINGS:
+                found['env-unlisted'].append((rel, n, '%s: neither in DIAG nor in ENV_SETTINGS' % k))
+        for m in ENV_MACRO.finditer(line):
+            k = m.group(1)
+            if k not in diag and k not in ENV_SETTINGS:
+                found['env-unlisted'].append((rel, n, '%s: neither in DIAG nor in ENV_SETTINGS' % k))
+
+
+def release_bin(path, diag):
+    """the built release binary: a DIAG name that is not a log prefix (followed by a space, ':', ']', '=' or '(') means
+    an env read survived the gate (2026-12-06: SLOTWATCH_MARK read through plain std::env). Rust packs its string
+    literals without separators, so there is no word boundary to look for; a hit that is the start of a longer DIAG
+    name (or a listed setting) counts under that name. ELF: the .rodata section only (objcopy)"""
+    data, hits = open(path, 'rb').read(), []
+    if data[:4] == b'\x7fELF':   # string literals only: the symbol table names statics after the switches they cache
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            ro = os.path.join(td, 'rodata')
+            subprocess.run(['objcopy', '-O', 'binary', '--only-section=.rodata', path, ro], check=True)
+            data = open(ro, 'rb').read()
+    longer = {k: [l.encode() for l in diag | ENV_SETTINGS if len(l) > len(k) and l.startswith(k)] for k in diag}
+    for k in sorted(diag):
+        for m in re.finditer(re.escape(k.encode()), data):
+            p, e = m.start(), m.end()
+            if data[e:e + 1] in (b' ', b':', b']', b'=', b'('):
+                continue
+            if any(data[p:p + len(l)] == l for l in longer[k]):
+                continue
+            hits.append((os.path.basename(path), p, '%s in the release binary: %r' % (k, data[max(0, p - 12):e + 12])))
+            break
+    return hits
+
+
 # other projects' names and private paths: kept out of the public tree, so the list itself is private
 # (tools/private/ is never exported)
 NAMES_FILE = os.path.join(PORT4, 'tools', 'private', 'lint_names.txt')
@@ -83,9 +181,64 @@ EDITION_GRAMMAR = {
 }
 
 
+# the x87 helper tables (tools/editions/x87helpers.<edition>.tsv; DM 2026-12-07: offsets, lengths, roles, names and sha256
+# per entry, never byte content): every row one of these kinds with exactly these columns, names from fixed lists
+X87_ENTRIES, X87_ROLES, X87_IMPORTS = ('acos', 'pow'), ('matherr',), ('RaiseException',)
+X87_ROWS = re.compile(
+    r'entry\t(?:%s)\t[0-9a-f]{8}\tfpu_args=[0-9]\tsha256=[0-9a-f]{64}|role\t[0-9a-f]{8}\t(?:%s)|'
+    r'import\t[0-9a-f]{8}\t(?:%s)\t(?:panic|noop)(?:\targs=[0-9]{1,2})?(?:\tret=[0-9]{1,10})?|'
+    r'(?:global|const)\t[0-9a-f]{8}\t[1-9][0-9]{0,4}' % ('|'.join(X87_ENTRIES), '|'.join(X87_ROLES), '|'.join(X87_IMPORTS)))
+# a comment names things; hex in it may only be an address (8 digits) or, in the first line, the exe hash the table is keyed
+# to: no 0x literal, no other run of hex digits with a digit in it (ISO dates aside), no sequence of byte pairs
+X87_KEY = re.compile(r'# x87gen helper table \(tools/x87gen\.py\) for bugs\.exe [\w .]+, sha256 [0-9a-f]{64}')
+X87_HEXRUN = re.compile(r'(?<![0-9A-Za-z_])[0-9a-fA-F]*[0-9][0-9a-fA-F]*(?![0-9A-Za-z_])')
+X87_BYTES = re.compile(r'(?<![0-9A-Za-z_])[0-9a-fA-F]{2}(?:[\s,:-]+[0-9a-fA-F]{2}){2,}(?![0-9A-Za-z_])')
+
+
+def x87_table_findings(lines):
+    """[(line number, text)] of the lines of an x87 helper table outside its format (the first line must be its key)"""
+    bad = []
+    for n, line in enumerate(lines, 1):
+        if n == 1:
+            if not X87_KEY.fullmatch(line):
+                bad.append((n, line))
+            continue
+        if not line.startswith('#'):
+            if line and not X87_ROWS.fullmatch(line):
+                bad.append((n, line))
+            continue
+        text = re.sub(r'\b\d{4}-\d{2}-\d{2}\b', '', line)
+        if ('0x' in text.lower() or X87_BYTES.search(text)
+                or any(len(m.group()) not in (1, 8) for m in X87_HEXRUN.finditer(text))):
+            bad.append((n, line))
+    if not any(l.startswith('entry\t') for l in lines):
+        bad.append((0, 'no entry row'))
+    return bad
+
+
+GEN_IO_OPEN = re.compile(r"""open\([^()]*(?:\([^()]*\)[^()]*)*,\s*(['"])[wa]t?\+?\1([^()]*)\)""")
+GEN_IO_SPLIT = re.compile(r"""\.r?split\(\s*['"]/['"](?:\s*,\s*1)?\s*\)\s*\[-1\]""")
+
+
+def gen_io_bad(line):
+    """a text-mode output open without newline= and encoding=, or a hand split of a path on '/'"""
+    return (any('newline=' not in m.group(2) or 'encoding=' not in m.group(2) for m in GEN_IO_OPEN.finditer(line))
+            or bool(GEN_IO_SPLIT.search(line)))
+
+
 def lint(outdir, files):
     found, names = collections.defaultdict(list), names_rule()
+    diag = diag_names(os.path.join(outdir, 'port4'))
     for rel in files:
+        if fnmatch.fnmatch(rel, 'tools/editions/x87helpers.*.tsv'):
+            text = open(os.path.join(outdir, 'port4', rel), encoding='utf-8').read()
+            lines = text.split('\n')[:-1] if text.endswith('\n') else text.split('\n')
+            for n, line in x87_table_findings(lines):
+                found['x87-table'].append((rel, n, line.strip()[:120]))
+            for n, line in enumerate(lines, 1):
+                if any(rx.search(line) for rx in list(RULES.values()) + [names]):
+                    found['x87-table'].append((rel, n, line.strip()[:120]))
+            continue
         gram = next((rx for p, rx in EDITION_GRAMMAR.items() if fnmatch.fnmatch(rel, p)), None)
         if gram is not None:
             for n, line in enumerate(open(os.path.join(outdir, 'port4', rel), encoding='utf-8').read().split('\n'), 1):
@@ -95,6 +248,12 @@ def lint(outdir, files):
         if rel.startswith('tools/editions/'):
             found['edition'].append((rel, 0, 'not an edition map, pin or manifest file'))
             continue
+        if rel.startswith('tools/') and rel.endswith('.py'):
+            # gen-io (DM 2026-12-07): tool output is the same bytes on every OS: every text-mode output open names
+            # newline and encoding, and path labels go through genio.path_label (a hand split on '/' misses Windows paths)
+            for n, line in enumerate(open(os.path.join(outdir, 'port4', rel), encoding='utf-8').read().split('\n'), 1):
+                if gen_io_bad(line):
+                    found['gen-io'].append((rel, n, line.strip()[:120]))
         raw = open(os.path.join(outdir, 'port4', rel), 'rb').read()
         try:
             text = raw.decode('utf-8')
@@ -102,8 +261,17 @@ def lint(outdir, files):
             if not any(fnmatch.fnmatch(rel, p) for p in BINARY_OK):
                 found['binary'].append((rel, 0, 'not UTF-8 text and not an allowed asset type'))
             continue
+        # DirectSound model v0a / v0 (DM 2026-12-06): parity replays only, never in a release build: every variant, match
+        # arm and parse arm naming them sits right under #[cfg(not(feature = "release"))] (sim/release = the player's build)
+        if rel == 'sim/src/dsmodel.rs':
+            ls = text.split('\n')
+            for n, line in enumerate(ls, 1):
+                if re.search(r'^\s*(V0a?,|Version::V0a? =>|"v0a?" =>)', line) and 'cfg(not(feature = "release"))' not in ls[n - 2]:
+                    found['dsmodel_v0'].append((rel, n, line.strip()[:120]))
+        env_rule(outdir, rel, text, diag, found)
+        perf = any(fnmatch.fnmatch(rel, p) for p in PERF_FILES)
         for n, line in enumerate(text.split('\n'), 1):
-            for name, rx in list(RULES.items()) + [('names', names)]:
+            for name, rx in list(RULES.items()) + [('names', names)] + (list(PERF_RULES.items()) if perf else []):
                 if name == 'locals' and any(fnmatch.fnmatch(rel, p) for p in ALLOW_LOCALS):
                     continue
                 if name == 'syntax' and any(fnmatch.fnmatch(rel, p) for p in ALLOW_SYNTAX):
@@ -146,8 +314,12 @@ def main():
     # tree manifest: tools/build_game.py checks it before a build (a damaged or edited tree stops early)
     import hashlib
     rows = ['%s  %s' % (hashlib.sha256(open(os.path.join(outdir, 'port4', r), 'rb').read()).hexdigest(), r) for r in sorted(keep)]
-    open(os.path.join(outdir, 'port4', 'tree.sha256'), 'w', newline='\n').write('\n'.join(rows) + '\n')
+    open(os.path.join(outdir, 'port4', 'tree.sha256'), 'w', encoding='utf-8', newline='\n').write('\n'.join(rows) + '\n')
     found = lint(outdir, keep)
+    if '--release-bin' in sys.argv[2:]:
+        rb = sys.argv[sys.argv.index('--release-bin') + 1]
+        found['release-bin'].extend(release_bin(rb, diag_names(os.path.join(outdir, 'port4'))))
+        found = collections.defaultdict(list, {k: v for k, v in found.items() if v})
     print('exported %d files; excluded: %s' % (len(keep), ', '.join('%s %d' % kv for kv in sorted(why.items()))))
     print('lint: ' + (', '.join('%s %d' % (k, len(v)) for k, v in sorted(found.items())) or 'clean'))
     per_file = collections.Counter()

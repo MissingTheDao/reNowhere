@@ -1,4 +1,4 @@
-//! The app menu entry (user 2026-11-30: "the launcher should add that to the users app launcher"). Linux: once setup is
+//! The app menu entry (2026-11-30). Linux: once setup is
 //! done, and again at every start (so a moved or updated AppImage keeps a working entry), the launcher writes
 //! $XDG_DATA_HOME/applications/renowhere.desktop (default ~/.local/share) pointing at itself, the AppImage file when it runs
 //! from one ($APPIMAGE), and its icon to icons/hicolor/256x256/apps/renowhere.png. Unchanged entries are not rewritten.

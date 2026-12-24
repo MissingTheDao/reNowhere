@@ -1,5 +1,5 @@
-//! "Own tools" (0.2.5, user: "let the user set their own tool directories instead of download them, so users can run
-//! this even if download fails or the launcher goes out of date"): the player's own Ghidra / Java / Rust (Windows also
+//! "Own tools" (0.2.5: folders the player sets instead of the downloads, so setup still
+//! works when a download fails or the launcher is out of date): the player's own Ghidra / Java / Rust (Windows also
 //! Python, llvm-mingw, CMake) folders, kept in launcher.cfg (`tool.<key>` = folder, `tool.<key>.use` = yes|no), passed
 //! to tools/build_game.py as `--tool <key>=<folder>`, and checked with its `--check-tools` (TOOL lines).
 //! Drafted by the local model from a spec; review fixes: the config's own Cfg (a copy was drafted), the key names, a

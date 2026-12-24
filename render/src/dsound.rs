@@ -22,6 +22,8 @@ pub struct Buffer {
     pub pan: i32,
     pub freq: u32,
     pub primary: bool,
+    /// DSBUFFERDESC.dwFlags (the CTRL* bits decide which setters a v1 buffer accepts)
+    pub caps: u32,
     pub dirty: Vec<(u32, u32)>,
     /// released for the last time: its object (and its data, when no live duplicate shares it) went back to the heap
     pub dead: bool,
@@ -35,6 +37,8 @@ pub struct DSound {
     /// something the audio mirror copies changed since the last flush (advisor 2026-11-27: set by every call except
     /// the read-only ones; ds_flush skips its diff while clear)
     pub changed: bool,
+    /// the buffer rules in force (sim::dsmodel; a replay runs the model its recording was made with, else v1)
+    pub ver: sim::dsmodel::Version,
     /// review C4: COM reference counts of buffer objects beyond the first (AddRef +1, Release -1); the last Release
     /// stops the buffer and forgets the object, as DirectSound frees it
     pub extra_refs: HashMap<u32, u32>,
@@ -43,6 +47,28 @@ pub struct DSound {
     pub to_free: Vec<u32>,
     /// sample stores freed since the mirror's last diff: a new buffer at the same address must be sent again
     pub dropped: Vec<u32>,
+}
+
+/// The DirectSound model of this run (DM 2026-12-06): a replay (PADPLAY) runs the model its recording was made with
+/// (sim::dsmodel::version_for_pad: <stem>.dsmodel, else the meta's ds_model= / port= build); a recording that names none is
+/// refused. Everything else runs v1; a new recording (PADREC) gets <stem>.dsmodel = v1 next to it.
+pub fn run_version() -> sim::dsmodel::Version {
+    static V: std::sync::OnceLock<sim::dsmodel::Version> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        // a run that records (PADREC, also lane 2's PADPLAY + PADREC) is a new recording: v1, stamped below
+        if let (Ok(p), Err(_)) = (sim::env_var!("PADPLAY"), sim::env_var!("PADREC")) {
+            match sim::dsmodel::version_for_pad(&p) {
+                Some(v) => { eprintln!("[dsmodel] {} (the model {p} was recorded with)", v.name()); v }
+                None => { eprintln!("[dsmodel] replay refused: {p} names no DirectSound model (no .dsmodel, no ds_model= or known port= build in its meta; tools/dsmodel_versions.tsv)"); std::process::exit(4) }
+            }
+        } else {
+            if let Ok(p) = sim::env_var!("PADREC") {
+                let stem = p.trim_end_matches(".pad");
+                let _ = std::fs::write(format!("{stem}.dsmodel"), "v1\n");
+            }
+            sim::dsmodel::Version::V1
+        }
+    })
 }
 
 pub enum Kind {
@@ -57,6 +83,7 @@ impl DSound {
             buffers: Vec::new(),
             log: false,
             changed: true,
+            ver: sim::dsmodel::Version::V1,
             extra_refs: HashMap::new(),
             to_free: Vec::new(),
             dropped: Vec::new(),
@@ -110,7 +137,7 @@ impl DSound {
                 let o = alloc(mem, 16);
                 mem.set_u32(o, 0x0D5B0000 + self.buffers.len() as u32);
                 self.buffers.push(Buffer { obj: o, data, size, rate, channels, bits, block_align: block_align.max(1), avg_bytes,
-                    playing: false, looping: false, play_start: 0, start_pos: 0, volume: 0, pan: 0, freq: rate, primary, dirty: Vec::new(), dead: false });
+                    playing: false, looping: false, play_start: 0, start_pos: 0, volume: 0, pan: 0, freq: rate, primary, caps: flags, dirty: Vec::new(), dead: false });
                 self.objects.insert(o, Kind::Buffer(self.buffers.len() - 1));
                 if out != 0 { mem.set_u32(out, o); }
             }
@@ -125,43 +152,57 @@ impl DSound {
                 let s = &self.buffers[si];
                 let nb = Buffer { obj: o, data: s.data, size: s.size, rate: s.rate, channels: s.channels, bits: s.bits,
                     block_align: s.block_align, avg_bytes: s.avg_bytes, playing: false, looping: false, play_start: 0,
-                    start_pos: 0, volume: s.volume, pan: s.pan, freq: s.freq, primary: false, dirty: Vec::new(), dead: false };
+                    start_pos: 0, volume: s.volume, pan: s.pan, freq: s.freq, primary: false, caps: s.caps, dirty: Vec::new(), dead: false };
                 self.buffers.push(nb);
                 self.objects.insert(o, Kind::Buffer(self.buffers.len() - 1));
                 if out != 0 { mem.set_u32(out, o); }
             }
             return 0;   // Release, GetCaps, SetCooperativeLevel, ...: nothing to do
         };
-        // a non-looping buffer that played to its end stops with its position back at 0 (the game replays such buffers
-        // with SetFrequency + Play only, no SetCurrentPosition)
-        if self.ended(i, now, per_step) { let b = &mut self.buffers[i]; if b.playing || b.start_pos != 0 { self.changed = true; } b.playing = false; b.start_pos = 0; }
-        let cur = self.play_cursor(i, now, per_step);
+        // the buffer rules are sim::dsmodel's, shared with the original's step-clock double (versioned, DM 2026-12-06):
+        // every call first settles an ended one-shot (stopped, position 0), then applies the method
+        let ver = self.ver;
+        let mut m = self.model(i);
+        if m.settle(ver, now, per_step) { self.changed = true; }
+        let cur = m.cursor(now, per_step);
         let b = &mut self.buffers[i];
+        let mut hr = 0u32;
         match off {
             0x10 => {
-                if self.log { eprintln!("[dsound] cursor {cur:#x} now {now} per {per_step} start {} playing {}", b.play_start, b.playing); }
+                if self.log { eprintln!("[dsound] cursor {cur:#x} now {now} per {per_step} start {} playing {}", m.play_start, m.playing); }
+                // DSPOSLOG (parity runner, opt-in, 2026-12-07): every GetCurrentPosition answer with the step (the hook's POSALL)
+                if sim::env_var!("DSPOSLOG").is_ok() { eprintln!("POSALL step {} {:#x} {} {} now {now}", sim::stephash_port::CURRENT.load(std::sync::atomic::Ordering::Relaxed), obj, cur, m.write_cursor(ver, cur)); }
                 if a(1) != 0 { mem.set_u32(a(1), cur); }
-                if a(2) != 0 { mem.set_u32(a(2), (cur + 2 * b.block_align as u32) % b.size); }
+                if a(2) != 0 { mem.set_u32(a(2), m.write_cursor(ver, cur)); }
             }
-            0x24 => { if sim::env_var!("STATUSLOG").ok().and_then(|v| v.parse::<u32>().ok()) == Some(b.size) { eprintln!("[status] {now} obj {:#x} playing {} looping {} start {:#x} play_start {} freq {} rate {}", b.obj, b.playing, b.looping, b.start_pos, b.play_start, b.freq, b.rate); } if self.log { eprintln!("[dsound] status playing {} looping {} size {:#x} start {:#x} rate {} freq {} align {} play_start {} now {} per {}", b.playing, b.looping, b.size, b.start_pos, b.rate, b.freq, b.block_align, b.play_start, now, per_step); } if a(1) != 0 { mem.set_u32(a(1), (b.playing as u32) | if b.looping { 4 } else { 0 }); } }
+            0x24 => {
+                if sim::env_var!("STATUSLOG").ok().and_then(|v| v.parse::<u32>().ok()) == Some(m.size) { eprintln!("[status] {now} obj {:#x} playing {} looping {} start {:#x} play_start {} freq {} rate {}", b.obj, m.playing, m.looping, m.start_pos, m.play_start, m.freq, m.rate); }
+                if self.log { eprintln!("[dsound] status playing {} looping {} size {:#x} start {:#x} rate {} freq {} align {} play_start {} now {} per {}", m.playing, m.looping, m.size, m.start_pos, m.rate, m.freq, m.align, m.play_start, now, per_step); }
+                let st = m.status(ver);
+                if a(1) != 0 { mem.set_u32(a(1), st); }
+                // DSSTATUSLOG (parity runner, 2026-12-06): every GetStatus with its ordinal (= the original's replay queue index), step and answer
+                if sim::env_var!("DSSTATUSLOG").is_ok() { static K: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); let k = K.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("STATUS {:#x} step {} q {k} now {now} per {per_step} | {} {} {:#x} {} {:#x} {} {} -> {}", b.obj, sim::stephash_port::CURRENT.load(std::sync::atomic::Ordering::Relaxed) as i32, m.playing as u8, m.looping as u8, m.start_pos, m.play_start, m.size, m.freq, m.align, st); }
+            }
             0x2c => {
-                let (mut o, mut bytes, flags) = (a(1), a(2), a(7));
-                if flags & 2 != 0 { o = 0; bytes = b.size; }
-                if flags & 1 != 0 { o = (cur + 2 * b.block_align as u32) % b.size; }
-                // DirectSound refuses a lock larger than the buffer (DSERR_INVALIDPARAM) and writes no outputs (fix
-                // 2026-11-24: the refill 0x4014f0's silence pad asks for a negative size after a cutscene stream start;
-                // accepted, its fill loop ran ~2^30 writes = the user's hang)
-                if bytes > b.size || bytes == 0 { return 0x8007_0057; }
-                o %= b.size;
-                let n1 = bytes.min(b.size - o);
-                let n2 = bytes - n1;
-                if a(3) != 0 { mem.set_u32(a(3), b.data + o); }
-                if a(4) != 0 { mem.set_u32(a(4), n1); }
-                if a(5) != 0 { mem.set_u32(a(5), if n2 > 0 { b.data } else { 0 }); }
-                if a(6) != 0 { mem.set_u32(a(6), n2); }
+                let (res, zero) = m.lock(ver, cur, a(1), a(2), a(7));
+                if zero { for k in 3..=6 { if a(k) != 0 { mem.set_u32(a(k), 0); } } }
+                match res {
+                    Err(e) => hr = e,
+                    Ok((o, n1, n2)) => {
+                        if a(3) != 0 { mem.set_u32(a(3), b.data + o); }
+                        if a(4) != 0 { mem.set_u32(a(4), n1); }
+                        if a(5) != 0 { mem.set_u32(a(5), if n2 > 0 { b.data } else { 0 }); }
+                        if a(6) != 0 { mem.set_u32(a(6), n2); }
+                    }
+                }
             }
-            0x30 => { if sim::env_var!("PLAYLOG").is_ok() { eprintln!("[play] {} size {} obj {:#x} playing {} pos {:#x} loop {} freq {} vol {} pan {}", now, b.size, b.obj, b.playing, cur, a(3) & 1, b.freq, b.volume, b.pan); } if !b.playing { b.start_pos = cur; b.play_start = now; } b.playing = true; b.looping = a(3) & 1 != 0; }
-            0x34 => { b.start_pos = a(1) % b.size; b.play_start = now; }
+            0x30 => { if sim::env_var!("PLAYLOG").is_ok() { eprintln!("[play] {} size {} obj {:#x} playing {} pos {:#x} loop {} freq {} vol {} pan {}", now, m.size, b.obj, m.playing, cur, a(3) & 1, m.freq, b.volume, b.pan); } m.play(now, cur, a(3)); }
+            0x34 => hr = m.set_pos(ver, now, a(1)),
+            0x3c => { hr = m.check_volume(ver, a(1) as i32); if hr == 0 { b.volume = a(1) as i32; if sim::env_var!("PLAYLOG").is_ok() { eprintln!("[vol] {} size {} obj {:#x} vol {} pan {} freq {}", now, m.size, b.obj, b.volume, b.pan, m.freq); } } }
+            0x40 => { hr = m.check_pan(ver, a(1) as i32); if hr == 0 { b.pan = a(1) as i32; } }
+            0x44 => hr = m.set_freq(ver, a(1)),
+            0x48 => m.stop(cur),
             0x04 => { let n = self.extra_refs.entry(b.obj).or_insert(0); *n += 1; return *n + 1; }
             0x08 => {
                 let obj = b.obj;
@@ -180,46 +221,26 @@ impl DSound {
                     }
                 }
             }
-            // review C8: DirectSound takes -10000..0 (hundredths of dB) and refuses anything else (DSERR_INVALIDPARAM)
-            0x3c if (a(1) as i32) > 0 || (a(1) as i32) < -10000 => return 0x8007_0057,
-            0x3c => { b.volume = a(1) as i32; if sim::env_var!("PLAYLOG").is_ok() { eprintln!("[vol] {} size {} obj {:#x} vol {} pan {} freq {}", now, b.size, b.obj, b.volume, b.pan, b.freq); } }
-            0x40 => b.pan = a(1) as i32,
-            0x44 => b.freq = a(1),
-            0x48 => { b.start_pos = cur; b.playing = false; }
             0x4c => {
                 if a(2) != 0 { b.dirty.push((a(1).wrapping_sub(b.data), a(2))); }
                 if a(4) != 0 { b.dirty.push((a(3).wrapping_sub(b.data), a(4))); }
             }
             _ => {}   // Release, GetFormat, SetFormat, Restore, ...
         }
-        0
+        b.playing = m.playing; b.looping = m.looping; b.play_start = m.play_start; b.start_pos = m.start_pos; b.freq = m.freq;
+        hr
     }
 
-    /// the step clock (PLAN 'Audio timing', decision 2026-11-17): the cursor advances frequency * block_align / 30
-    /// bytes per step (the music ring: 44100 * 4 / 30 = 5880); review change 2026-11-24: the current frequency
-    /// (SetFrequency), not the format's average rate
-    pub fn play_cursor(&self, i: usize, now: u64, per_step: u64) -> u32 {
+    /// buffer i under the rules in force (sim::dsmodel)
+    fn model(&self, i: usize) -> sim::dsmodel::Buf {
         let b = &self.buffers[i];
-        if !b.playing || per_step == 0 { return b.start_pos; }
-        let steps = now.saturating_sub(b.play_start) / per_step;
-        let bps = (if b.freq != 0 { b.freq } else { b.rate }) as u64 * b.block_align as u64 / 30;
-        let mut pos = b.start_pos as u64 + steps * bps;
-        pos -= pos % b.block_align as u64;
-        if b.looping { (pos % b.size as u64) as u32 } else { pos.min(b.size as u64) as u32 }
+        sim::dsmodel::Buf { size: b.size, rate: b.rate, align: b.block_align as u32, freq: b.freq, caps: b.caps, primary: b.primary,
+            playing: b.playing, looping: b.looping, play_start: b.play_start, start_pos: b.start_pos }
     }
-    /// a non-looping buffer has ended once the clock passed its audio length (size - start) / (frequency * block_align)
-    /// seconds, one step = per_step counts at 30 steps/s. On the ideal step clock (gates: now = step * per_step) this is the
-    /// PLAN rule play step + ceil((size - start) * 30 / rate). In real time the end is the exact time, as a device's
-    /// play cursor reports it (2026-12-03, rc4 audio gate D76: rounding the length up to whole steps put the end on the
-    /// poll instant itself, so jitter of under 1 ms ended a 8.04-step sound a step late, and a voice of another def
-    /// restarting the shared buffer in that step kept it alive for a second length)
-    pub fn ended(&self, i: usize, now: u64, per_step: u64) -> bool {
-        let b = &self.buffers[i];
-        if !b.playing || b.looping || per_step == 0 { return false; }
-        let rate = (if b.freq != 0 { b.freq } else { b.rate }) as u128 * b.block_align as u128;
-        if rate == 0 { return false; }
-        now.saturating_sub(b.play_start) as u128 * rate >= (b.size - b.start_pos) as u128 * 30 * per_step as u128
-    }
+    /// the step clock's play cursor (sim::dsmodel::Buf::cursor)
+    pub fn play_cursor(&self, i: usize, now: u64, per_step: u64) -> u32 { self.model(i).cursor(now, per_step) }
+    /// whether a playing one-shot has passed its end (sim::dsmodel::Buf::ended, under the rules in force)
+    pub fn ended(&self, i: usize, now: u64, per_step: u64) -> bool { self.model(i).ended(self.ver, now, per_step) }
 }
 
 #[cfg(test)]
@@ -248,6 +269,33 @@ mod tests {
         ds.call(&mut mem, &mut alloc, buf, 0x30, &[buf, 0, 0, 1], 0, 100);
         ds.call(&mut mem, &mut alloc, buf, 0x10, &[buf, 0x1020, 0], 300, 100);
         assert_eq!(mem.u32(0x1020), (3 * 5880) % 0x1000);
+    }
+    /// GetStatus (0x24): DSBSTATUS_LOOPING (4) only with PLAYING (1); a stopped buffer reports 0, also after a looping
+    /// play (parity 080823, 2026-12-06; hand-written: the local model was down)
+    #[test]
+    fn status_looping_only_while_playing() {
+        let mut ds = DSound::new();
+        let mut mem = Mem::default();
+        mem.add(0x1000, vec![0; 0x10000]);
+        let mut next = 0x8000u32;
+        let mut alloc = |_m: &mut Mem, n: u32| { let a = next; next += (n + 15) & !15; a };
+        mem.add(0x8000, vec![0; 0x8000]);
+        ds.create(&mut mem, &mut alloc, 0x1000);
+        let dev = mem.u32(0x1000);
+        mem.set_u32(0x2008, 0x1000);   // 4 KiB, default format (44100 Hz, 4-byte frames: 0.023 s)
+        ds.call(&mut mem, &mut alloc, dev, 0x0c, &[dev, 0x2000, 0x1004, 0], 0, 100);
+        let buf = mem.u32(0x1004);
+        let status = |ds: &mut DSound, mem: &mut Mem, alloc: &mut dyn FnMut(&mut Mem, u32) -> u32, now: u64| {
+            mem.set_u32(0x1030, 0xdead); ds.call(mem, alloc, buf, 0x24, &[buf, 0x1030], now, 100); mem.u32(0x1030)
+        };
+        assert_eq!(status(&mut ds, &mut mem, &mut alloc, 0), 0, "never played");
+        ds.call(&mut mem, &mut alloc, buf, 0x30, &[buf, 0, 0, 1], 0, 100);   // looping
+        assert_eq!(status(&mut ds, &mut mem, &mut alloc, 10_000), 5, "looping and playing (well past the data's end)");
+        ds.call(&mut mem, &mut alloc, buf, 0x48, &[buf], 10_000, 100);        // Stop
+        assert_eq!(status(&mut ds, &mut mem, &mut alloc, 10_100), 0, "stopped after a looping play");
+        ds.call(&mut mem, &mut alloc, buf, 0x30, &[buf, 0, 0, 0], 10_100, 100); // one-shot
+        assert_eq!(status(&mut ds, &mut mem, &mut alloc, 10_100), 1, "one-shot playing");
+        assert_eq!(status(&mut ds, &mut mem, &mut alloc, 10_000_000), 0, "one-shot past its end");
     }
     #[test]
     fn last_release_frees_object_and_unshared_data() {

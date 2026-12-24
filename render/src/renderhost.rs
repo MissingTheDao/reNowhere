@@ -9,6 +9,8 @@ use crate::glhost::GlHost;
 /// BBLIT level_gen (probe.c lvl_index, ++ at each 0x42e7a0 level load): counted at the loader's entry (r_level_load);
 /// resets the haze top and the fade-in grace also on a reload (audit M11)
 pub static LEVEL_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// the level id of the last load (the game's [[0x52fd00] + 0x10000], as LEVELGEN prints it), for the level-entry summary
+pub static LEVEL_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// one step's staged picture copy for the in-between frames (stage 3: sent to the render thread)
 /// the camera position and target words (0x40ceb0 reads them; high frame rate blends them)
 fn cam6(m: &Mem) -> [i32; 6] { std::array::from_fn(|k| m.i32(0x4b38c0 + 4 * k as u32)) }
@@ -47,7 +49,7 @@ static STALL_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 /// 0x40e270: wide pass + recorded draw) | after; -1 = that part did not run in the iteration. At most 200 lines, as BBLIT.
 /// the game's first start (0x4b1a31 != 0, bugs.ini FirstTime): its logo waits cannot be skipped, nor the hold
 pub static FIRST_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// the loading picture's hold (user 2026-11-27: "at about the same level of 'fake' loading as the logos last";
+/// the loading picture's hold (2026-11-27, about as long as the logos stay;
 /// advisor ruling (a)): at the first main-loop iteration after a level's own load, the picture (any loading picture the load
 /// drew: r_indirect 0x4b1a7c under 0x42e7a0, R1 2026-12-01; was L_P*_0.bze by name only) stays until LOGO_WAIT_MS after its first frame. The game
 /// never sees the wait (sdlwin::hold_add takes it out of every clock it reads). Real-time play only; not after the
@@ -67,7 +69,7 @@ pub fn loading_hold() -> std::time::Duration {
     let until = t_first + std::time::Duration::from_millis(LOGO_WAIT_MS);
     let skippable = !FIRST_START.load(std::sync::atomic::Ordering::Relaxed);
     let t0 = std::time::Instant::now();
-    // the mixer stops with the game (2026-12-01, user: audio desync after the intro, the hub's music before the picture
+    // the mixer stops with the game (2026-12-01: audio desync after the intro, the hub's music before the picture
     // ended): it mixes on the real clock, so voices started by the load played on, and streams ran ~3 s ahead of the
     // game's offset clock; paused, both sides resume where they stopped, as without a hold
     crate::dsmix::PAUSED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -85,17 +87,25 @@ pub fn loading_hold() -> std::time::Duration {
 
 /// a hold is running (r_redraw's re-entry guard)
 static HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// a main-loop iteration since the last pacer entry waited in the background pause (no STALL report for the next one)
+static BG_ITER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// background-pause waits so far (the level-entry log leaves out a frame gap that spans one: paused time is no stall)
+pub static BG_WAITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// this main-loop iteration held the loading picture at its repaint (no STALL report for it)
 static HELD_ITER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn stall_check() {
     use std::sync::atomic::Ordering::Relaxed;
+    // the texture pack's reads since the last pacer entry, taken before the early returns: a held or paused iteration
+    // drops its reads (load reads, counted by [levelentry]), so the lines below name one ordinary iteration only
+    let (tp_ns, tp_n) = (crate::menudraw::TP_NS.swap(0, Relaxed), crate::menudraw::TP_N.swap(0, Relaxed));
     // the loading picture's hold: at the first repaint after the load (r_redraw), else here at the first pacer entry
     // after it (a load whose iteration draws nothing); its iteration is no STALL
     if HELD_ITER.swap(false, Relaxed) || !loading_hold().is_zero() { return; }
+    // an iteration that waited in the background pause is no STALL either (it logged ~the pause's length as one)
+    if BG_ITER.swap(false, Relaxed) { return; }
     let now = sim::gen::mark_ns();
     let s = sim::gen::PACER_EXIT.load(Relaxed);
-    let (tp_ns, tp_n) = (crate::menudraw::TP_NS.swap(0, Relaxed), crate::menudraw::TP_N.swap(0, Relaxed));
     // the texture pack read in an ordinary iteration (during play, not a load): flagged (advisor 2026-11-27)
     if tp_n > 0 && s != 0 && now - s <= 25_000_000 { eprintln!("[texpack] {tp_n} call(s) {:.2} ms in an ordinary iteration", tp_ns as f64 / 1e6); }
     if s == 0 || now - s <= 25_000_000 || STALL_N.fetch_add(1, Relaxed) >= 200 { return; }
@@ -137,10 +147,11 @@ impl RenderHost {
         // 0x40d1a0(*0x9ca830, *0x9ca834, 512, 240) (asm 0x40e7f0): the view setup, called by 0x40e790 before the GL
         // init; its screen bounds 0x7bd968 / 0x6225cc / 0x7c623c / 0x7c6238 drive the prep's off-screen culling
         // (2026-11-24: they were 0 in the replay, so nothing was culled: 1170 polygons instead of 840)
+        picture_size_check(mem);
         let (vw, vh) = (mem.u32(0x9ca830), mem.u32(0x9ca834));
         // 0x40cbd0(*0x9ca830, *0x9ca834) (0x40e790 line 21): the client size 0x467748 / 0x46774c and the ortho bounds
         // 0x4ac09c..0x4ac0a8 (2026-11-24, real-time window: the game drew into 320 x 200, the exe's defaults)
-        // wider activity (marked option, user decision 2026-11-24, default off): the game itself runs at the wide view,
+        // wider activity (marked option, 2026-11-24, default off): the game itself runs at the wide view,
         // so its own zone visibility and object activity use the wide frustum (diverges from the original on purpose)
         match self.io.wide {
             // widescreen, single build (plan item 6; BBLIT runs the game in its wide window): the game's own view is the 4:3
@@ -189,7 +200,7 @@ impl RenderHost {
     /// is set, then in GL mode (0x4ac094 == 2) the wglSwapBuffers slot 0x7c9490 (its frame is the one the gate compares)
     pub fn r_redraw(&mut self, mem: &mut Mem) {
         // the loading picture's hold at the first repaint after the load, before the new level's first frame is drawn
-        // (2026-12-01, user: the picture after New Game showed only briefly: in some loads the same main-loop iteration
+        // (2026-12-01: the picture after New Game showed only briefly: in some loads the same main-loop iteration
         // draws the new level before the pacer entry, and that dark first frame stayed up for the hold; advisor PROCEED).
         // Not inside the load (0x42e7a0 on the generated call stack: its repaints present the picture itself); not
         // re-entered while waiting. The pacer entry stays the fallback (whichever comes first holds; LOADPIC is taken once).
@@ -214,7 +225,7 @@ impl RenderHost {
     fn r_redraw_inner(&mut self, mem: &mut Mem) {
         self.io.prep_done = false;
         // HFR2 recorder: the camera of this picture (only the wide pass set it, so the 4:3 picture blended with a zero
-        // camera and never saw a cut; fix 2026-11-25, user: 4:3 "wobbly")
+        // camera and never saw a cut; fix 2026-11-25: the 4:3 picture wobbled)
         self.gl.rec_cam = cam6(mem);
         // BBLIT bb_gl_sink: the recorder records only while the draw runs in an `ours` step
         if mem.u8(0x4b3e48) == 0 { self.gl.rec_window = self.gl.ours; self.run(mem, 0x4124b0, &[]); self.gl.rec_window = false; }
@@ -254,8 +265,11 @@ impl RenderHost {
     /// out.quad_cull (make_0040fdc0.py): the rplay enhancement switch
     pub fn r_quad_cull(&mut self, _m: &mut Mem) -> i32 { self.io.quad_fix as i32 }
     /// out.room_depth (make_0040fe90.py, BBLIT P-FT2): zones up to this many levels beyond their portal limit are drawn while
-    /// widescreen is on (BBLIT room_depth 3 with the G4 backoff, r_begin_build)
-    pub fn r_room_depth(&mut self, _m: &mut Mem) -> i32 { if self.hor_on() { self.io.g4_eff.0 } else { 0 } }
+    /// widescreen and Draw distance are on (BBLIT room_depth 3 with the G4 backoff, r_begin_build); 0 = the original's
+    /// portal limit (player report P2, 2026-12-05: keyed on widescreen alone, Draw distance off still drew the far rooms)
+    pub fn r_room_depth(&mut self, _m: &mut Mem) -> i32 { if self.far_rooms() { self.io.g4_eff.0 } else { 0 } }
+    /// the rooms beyond the original's portal limit are drawn (room_depth / room_mask): widescreen and the Draw distance toggle
+    fn far_rooms(&self) -> bool { self.hor_on() && sim::features::on(sim::features::Feature::DrawDistance) }
     /// out.pad_post (make_004065e0.py, after the pad parse 0x4491c0 at call site 0x40660b; BBLIT-Remaster input.c n1_post jump
     /// buffer, jump_buf = 4 ticks, parity row 12): a jump press up to JUMPBUF ticks before the player can jump still jumps.
     /// The press tick sets the bit itself; the next JUMPBUF-1 ticks OR the jump bit (remap word gd+0x34) into the held
@@ -272,15 +286,19 @@ impl RenderHost {
     pub fn r_part_pool(&mut self, m: &mut Mem) { if sim::features::on(sim::features::Feature::PartPool) && crate::sdlwin::active() { crate::actdist::part_pool_extend(m); } }
     /// BBLIT on_levelload (probe.c 522, the pre-detour at 0x42e7a0's entry): lvl_index++ = level_gen (audit M11)
     pub fn r_level_entry(&mut self, m: &mut Mem) {
+        crate::langscreen::at_level_entry(self, m);   // the Europe edition's language screen, before the first level
         // R1: a load starts without a loading picture; one drawn in this load arms the hold again (advisor: no stale
         // first-frame time from a load whose hold returned early)
         *crate::menuhost::LOADPIC.lock().unwrap() = None;
+        crate::menumode::title_input_due();   // the title's input changes with its look
         crate::menudraw::latch_title_new_menus();   // the title's "New menus" for this visit (frame art and layout alike)
-        // the title's menu overlay ends with the title (user 2026-12-01: it stayed over the loading picture after New
+        // the title's menu overlay ends with the title (2026-12-01: it stayed over the loading picture after New
         // Game): its lines and panel are published per frame by the game's text drawing (menuhost::title_render_text),
         // which does not run during a load, so the last title frame's overlay lived on over the picture
         crate::menudraw::set_title_lines(None);
         crate::menudraw::set_title_panel(None);
+        LEVEL_ID.store({ let b = m.u32(0x52fd00); if b != 0 { m.u32(b + 0x10000) } else { 0 } }, std::sync::atomic::Ordering::Relaxed);
+        sim::otlog::level_entry(LEVEL_GEN.load(std::sync::atomic::Ordering::Relaxed).wrapping_add(1), LEVEL_ID.load(std::sync::atomic::Ordering::Relaxed));   // this level's choice: depth or order
         let g = LEVEL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed); if sim::env_var!("LEVELGEN").is_ok() { eprintln!("LEVELGEN {} cow {} level {:#x}", g + 1, sim::pages::COW_COPIES.load(std::sync::atomic::Ordering::Relaxed), { let b = m.u32(0x52fd00); if b != 0 { m.u32(b + 0x10000) } else { 0 } }); } }
     /// out.cond_gate (sim::script::cond): BBLIT's dive gate, condition 0x34 false for an actor held beyond its stock range
     pub fn r_cond_gate(&mut self, _m: &mut Mem, id: u8, obj: u32, v: u32) -> u32 { if id == 0x34 && v != 0 && crate::actdist::dive_gated(obj) { 0 } else { v } }
@@ -306,7 +324,7 @@ impl RenderHost {
             });
         }
         // BBLIT M5-AR: this step's actor-distance state, before the object pass (render/src/actdist.rs)
-        if sim::features::on(sim::features::Feature::DrawDistance) && crate::actdist::on() { crate::actdist::step_begin(m); }   // the real-time host only (as r_input_poll); JBLOG=1 logs it
+        if sim::features::on(sim::features::Feature::WiderActivation) && crate::actdist::on() { crate::actdist::step_begin(m); }   // the real-time host only (as r_input_poll); JBLOG=1 logs it
         thread_local! { static JB: std::cell::Cell<(i32, u16, u32, u16)> = const { std::cell::Cell::new((0, 0, 0, 0)) }; }
         static BUF: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
         let buf = *BUF.get_or_init(|| sim::env_var!("JUMPBUF").ok().and_then(|v| v.parse().ok()).unwrap_or(0).clamp(0, 10));
@@ -352,9 +370,13 @@ impl RenderHost {
         // is) and capped at 200000, written back with its derived words, and the engine's vertex fog is off ([0x4efb60] =
         // -3e38; the GPU path fogs per pixel)
         if DD_B.with(|c| c.get()) == 0xfffc { return; }
-        if !sim::features::on(sim::features::Feature::DrawDistance) || sim::env_var!("FOG").as_deref() != Ok("1") { return; }
+        // the per-pixel fog follows Fog alone; Draw distance only scales its range (off = 100, the original's range). The
+        // Draw distance gate here came from the toggle split (c36671b: ENHANCE -> DrawDistance), so Fog on did nothing
+        // with Draw distance off (advisor review 2026-12-06)
+        if sim::env_var!("FOG").as_deref() != Ok("1") { return; }
+        let dd = if sim::features::on(sim::features::Feature::DrawDistance) { DRAW_DIST } else { 100 };
         let de = m.i32(0x4efb40);
-        let dc = if DRAW_DIST != 100 { let x = de as f64 * DRAW_DIST as f64 / 100.0; if x > 200000.0 { 200000 } else { x as i32 } } else { de };
+        let dc = if dd != 100 { let x = de as f64 * dd as f64 / 100.0; if x > 200000.0 { 200000 } else { x as i32 } } else { de };
         let fd = dc as f32;
         m.set_i32(0x4efb40, dc);
         m.set_u32(0x4efb44, fd.to_bits());
@@ -367,7 +389,7 @@ impl RenderHost {
     /// out.room_mask (make_00447d40.py): 3 while rooms beyond the stock depth are drawn (they sleep their actors as marked
     /// rooms do), else 1 (the original)
     pub fn r_room_mask(&mut self, _m: &mut Mem) -> i32 {
-        let on = self.hor_on();
+        let on = self.far_rooms();
         if on && ROOM_DEPTH > 0 { 3 } else { 1 }
     }
     /// out.screen_x (make_00447d40.py): the actor on-screen test's half-width (BBLIT H1, set per build in r_begin_build)
@@ -379,7 +401,7 @@ impl RenderHost {
         // logos (under 0x42e370) and every loading picture (under the level load 0x42e7a0). It is the game's own 4:3
         // picture: drawn without the Hor+ x expansion a wide build left in xscale3d (it stretched the quad to the wide
         // width; BBLIT's engine draws it at its 4:3 client). In the level load it also starts the picture's 3 s hold
-        // (one recogniser for both, user: "every loading picture" held, no name filter)
+        // (one recogniser for both: every loading picture is held, no name filter)
         if ptr == 0x4b1a7c {
             // no menu overlay over a logo or a loading picture (see r_level_entry)
             crate::menudraw::set_title_lines(None);
@@ -425,6 +447,21 @@ impl RenderHost {
             0x7c624c => {
                 let inst = args.get(9).copied().unwrap_or(0);
                 let o = if inst != 0 { mem.u32(inst + 0x34) & !3 | 2 } else { 0 };
+                // FARLOG (diagnostic, P2 (c) 2026-12-05): a billboard of an actor whose room is a far room (zone flag bit 1):
+                // the actor's flags and whether it is in this step's active list 0x4b39ac (linked at +0x10)
+                if o != 0 && sim::env_var!("FARLOG").is_ok() {
+                    let a = o & !3; let room = mem.i16(a + 0x26);
+                    let n = (mem.i16(0x4b39dc) as i32).clamp(0, 24) as u32;
+                    let fl = (0..n).find(|&i| mem.i16(0x4b3460 + 0x14 * i) == room).map(|i| mem.u8(0x4b3462 + 0x14 * i));
+                    if fl.is_some_and(|f| f & 2 != 0) {
+                        let mut inl = false; let (mut p, mut k) = (mem.u32(0x4b39ac), 0); while p != 0 && k < 4000 { if p == a { inl = true; break; } p = mem.u32(p + 0x10); k += 1; }
+                        thread_local! { static SEEN: std::cell::RefCell<std::collections::HashMap<u32, u32>> = Default::default(); }
+                        let sw = self.gl.swaps;
+                        if SEEN.with(|s| { let mut s = s.borrow_mut(); let e = s.entry(a).or_insert(0); let due = *e == 0 || sw.wrapping_sub(*e) >= 300; if due { *e = sw.max(1); } due }) {
+                            eprintln!("[farlog] swap {sw} actor {a:#x} room {room} zflag {:#x} +4 {:#x} +8 {:#x} +18 {:#x} +24 {} +2c {} +3c {:#x} active-list {inl} pos {} {} {}", fl.unwrap(), mem.u32(a + 4), mem.u32(a + 8), mem.u32(a + 0x18), mem.i32(a + 0x24), mem.i16(a + 0x2c), mem.u8(a + 0x3c), mem.i32(a + 0xe4), mem.i32(a + 0xe8), mem.i32(a + 0xec));
+                        }
+                    }
+                }
                 if o != 0 {
                     thread_local! { static ORD: std::cell::RefCell<(u32, std::collections::HashMap<u32, u16>)> = Default::default(); }
                     let sw = self.gl.swaps;
@@ -468,7 +505,7 @@ impl RenderHost {
         }
         // object fade-in: the mesh draws (0x414590 / 0x414b40) that 0x44b370's object pass makes; the object is its
         // context's +0x34 (ctx = *0x4efac0)
-        // (user 2026-11-24: carrots still popped in: they come from the active-list pass 0x44c4b0, same context field)
+        // (2026-11-24: carrots still popped in: they come from the active-list pass 0x44c4b0, same context field)
         // (again 2026-11-24, SLOTLOG: carrots in 0x44c4b0 also draw through 0x4b1aa4 / 0x4b1a9c / 0x7c624c: every back-end slot)
         if BACKEND.iter().any(|&(s, _)| s == ptr) && self.io.fade.is_some()
             && sim::gen::CALLS.with(|c| { let c = c.borrow(); c.contains(&0x44b370) || c.contains(&0x44c4b0) }) {
@@ -594,10 +631,34 @@ impl RenderHost {
     }
     pub fn r_qpc(&mut self, m: &mut Mem) { if crate::sdlwin::active() { self.r_qpc_at(m, 0x7c9600) } else { sim::phase_b::OutsideB::qpc(&mut self.inner, m) } }
     pub fn r_pump(&mut self, m: &mut Mem) -> u32 { crate::sdlwin::with(|w| w.pump() as u32).unwrap_or_else(|| sim::phase_b::OutsideB::pump(&mut self.inner, m)) }
-    pub fn r_foreground(&mut self, m: &mut Mem) -> u32 { if crate::sdlwin::active() { 1 } else { sim::phase_b::OutsideB::foreground(&mut self.inner, m) } }
+    /// out.foreground (0x405950: the frame body runs only while GetForegroundWindow() == the game's window or a music
+    /// change is in progress, [0x4b2277] != 0; finding 12, 2026-12-05). Live play with "Pause in Background" on: 0 while
+    /// the window is not in front, so no game step, no present and no sound (the mix is silenced, voices advancing: the original's sound buffers lack
+    /// the global-focus flag, so Windows mutes them while its window is not in front); the window's
+    /// events are pumped here (in the original its message loop runs between iterations), and the iteration waits 10 ms
+    /// instead of spinning. Never in replays (the swap_pace rule), scripted runs (SECS) or without a window: gates and recordings
+    /// are unchanged.
+    pub fn r_foreground(&mut self, m: &mut Mem) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !crate::sdlwin::active() { return sim::phase_b::OutsideB::foreground(&mut self.inner, m); }
+        // scripted runs never pause either: SECS is set only by test aids, the gates (the audio gate's live demos) and the
+        // launcher's title-art fallback, never by a player (FOCUSTEST, the pause's own test aid, keeps it)
+        if crate::sdlwin::replaying() || crate::sdlwin::scripted() || !sim::features::on(sim::features::Feature::PauseInBackground) || crate::sdlwin::in_front() {
+            crate::sdlwin::BG_PAUSED.store(false, Relaxed); crate::dsmix::MUTED.store(false, Relaxed);
+            return 1;
+        }
+        // a quit request (window closed) is handled by the frame body's own pump
+        if crate::sdlwin::with(|w| w.pump()).unwrap_or(false) || crate::sdlwin::in_front() { crate::sdlwin::BG_PAUSED.store(false, Relaxed); crate::dsmix::MUTED.store(false, Relaxed); return 1; }
+        let music = m.u8(0x4b2277) != 0;
+        crate::dsmix::MUTED.store(true, Relaxed);   // silent while not in front, as the original's DirectSound buffers
+        if !crate::sdlwin::BG_PAUSED.swap(!music, Relaxed) && !music { eprintln!("[bgpause] window not in front: game paused"); }
+        if !music { std::thread::sleep(std::time::Duration::from_millis(10)); BG_ITER.store(true, Relaxed); BG_WAITS.fetch_add(1, Relaxed); }
+        0
+    }
     pub fn r_sleep(&mut self, m: &mut Mem, ms: u32) { if crate::sdlwin::active() { std::thread::sleep(std::time::Duration::from_millis(ms as u64)) } else { sim::phase_b::OutsideB::sleep(&mut self.inner, m, ms) } }
     pub fn r_key_state(&mut self, m: &mut Mem, buf: u32) -> u32 {
-        let mut k = crate::sdlwin::with(|w| w.key_state()).unwrap_or([0; 256]);
+        let replay = pad_replay();
+        let mut k = live_keys(crate::sdlwin::with(|w| w.key_state()).unwrap_or([0; 256]), replay);
         // KEYHOLD=<vk>:<from ms>-<to ms>[,...] (hand-written test aid, 2026-11-24): scripted key holds on the real clock
         if let Ok(v) = sim::env_var!("KEYHOLD") {
             let t = crate::sdlwin::elapsed().as_millis() as u32;
@@ -618,11 +679,14 @@ impl RenderHost {
                 if vk < 256 && a.parse::<u32>().map_or(false, |a| a <= t) && b.parse::<u32>().map_or(false, |b| t < b) { k[vk] = 0x80; }
             }
         }
-        // WASD keys (player feedback 2026-12-02; after the test aids above, which stand for physical keys): the modern layout pressed as the game's own key table names it
-        if crate::sdlwin::WASD.load(std::sync::atomic::Ordering::Relaxed) && crate::sdlwin::active() {
-            let table: [u8; 12] = std::array::from_fn(|i| m.u8(0x9ca866 + i as u32));
+        crate::menuscript::held_keys(&mut k);
+        // the WASD layout (wasdkeys): in the game's own key table while it is in use; never in a replay
+        let wasd = crate::sdlwin::WASD.load(std::sync::atomic::Ordering::Relaxed) && crate::sdlwin::active() && !replay;
+        if let Some(l) = crate::wasdkeys::poll(m, wasd) { crate::menuhost::keep_key_layout(l); }
+        if wasd {
+            let table = std::array::from_fn(|i| m.u8(crate::wasdkeys::TABLE + i as u32));
             let mouse = crate::sdlwin::with(|w| w.mouse_buttons()).unwrap_or((false, false));
-            crate::sdlwin::wasd_keys(&mut k, table, mouse);
+            crate::wasdkeys::extra_keys(&mut k, table, mouse, crate::menuhost::waits_for_key());
         }
         for (i, b) in k.iter().enumerate() { m.set_u8(buf + i as u32, *b); }
         1
@@ -634,7 +698,21 @@ impl RenderHost {
     /// 0x41d5c0); F4 = run flag 0x45f2b0 = 0x14.
     pub fn key_down(&mut self, m: &mut Mem, vk: u32) {
         m.set_u32(0x7c95f8, 1);
-        if crate::menuhost::key_down(self, m, vk) { return; }   // the port settings menu takes Esc / Tab / PageUp / PageDown
+        // STEPHASH_KEYS=<file> (parity runner, DM 2026-12-05, finding 10): the key-downs that reach the game's WM_KEYDOWN
+        // logic (incl. the pad's Start as Esc in a level, a port addition), "<pad poll> <vk hex>"; the original's pass calls
+        // its window procedure with them at the same poll (hook RENOWHERE_KEYFILE)
+        let log_key = |io: &crate::loadio::LoadIo| if let (Ok(path), Some((_, k))) = (sim::env_var!("STEPHASH_KEYS"), io.pad_play.as_ref()) {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&*path) { let _ = writeln!(f, "{} {:x}", k, vk); }
+        };
+        let paused = m.u8(0x4b226c);
+        if crate::menuhost::key_down(self, m, vk) {   // the port settings menu takes Esc / Tab / PageUp / PageDown
+            // Esc that closed the port's pause menu with a resume (0x4b226c = 2) is the original's Esc in its pause
+            // (0x40e270: 0x4b226c = 2): logged as that key-down (080823 lane 1, 2026-12-06: the original stayed paused)
+            if vk == 0x1b && paused != 0 && paused != 2 && m.u8(0x4b226c) == 2 { log_key(&self.io); }
+            return;
+        }
+        log_key(&self.io);
         let game = m.u32(0x52fd00);
         match vk {
             0x1b => if m.i32(0x4b3fc0) == 0 && m.u8(0x4b2277) == 0 && m.u8(game + 0x10076) == 0 {
@@ -690,7 +768,7 @@ impl RenderHost {
             let hi = (if v[slot(8)] { 0x04 } else { 0 }) | (if v[slot(9)] { 0x08 } else { 0 });
             ((b2 & !0x0c) | hi, lo | st)
         };
-        if sim::env_var!("KEYLOG").is_ok() && m.u16(0x4b18d0) != 0 { eprintln!("[key] 0x4b18d0 {:#x} poll fn {:#x} t {} cfg {:02x?} pad {:#x} {:#x}", m.u16(0x4b18d0), m.u32(0x9ca9c0), crate::sdlwin::elapsed().as_millis(), (0x9ca866..0x9ca878).map(|a| m.u8(a)).collect::<Vec<_>>(), m.u16(m.u32(0x52fd00) + 0x1000a), m.u16(m.u32(0x52fd00) + 0x10010)); }
+        if sim::env_var!("KEYLOG").is_ok() && m.u16(0x4b18d0) != 0 { eprintln!("[key] 0x4b18d0 {:#x} poll fn {:#x} t {} cfg {:02x?} pad {:#x} {:#x}", m.u16(0x4b18d0), m.u32(0x9ca9c0), crate::sdlwin::diag_elapsed().as_millis(), (0x9ca866..0x9ca878).map(|a| m.u8(a)).collect::<Vec<_>>(), m.u16(m.u32(0x52fd00) + 0x1000a), m.u16(m.u32(0x52fd00) + 0x10010)); }
         if sim::env_var!("PADLOG").is_ok() && b2 | b3 != 0 { eprintln!("[pad] byte2 {b2:02x} byte3 {b3:02x} packet {:02x?} actions 0x1000a {:#x}", (0..8).map(|k| m.u8(0x4b31c0 + k)).collect::<Vec<_>>(), m.u16(m.u32(0x52fd00) + 0x1000a)); }
         // analog walk (BBLIT N2 in a level: packet type 0x41 without the stick): the stick's own direction bits leave the
         // packet while the game drives the player; r_pad_post writes the analog vector and the sector bits after the parse
@@ -707,12 +785,12 @@ impl RenderHost {
         let b2 = if front_end { b2 } else { b2 & !8 };
         // B in the pause menu = back (BBLIT input.c n1_post: RD8(G_PAUSE) && edge(B) -> extraInputKeys 0x4b18d0 |= 2, the
         // keyboard's Esc condition 0x60); after the keyboard reader, which clears the word
-        if sim::env_var!("PAUSELOG").is_ok() { thread_local! { static P: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; } let p = m.u8(0x4b226c); if P.with(|c| c.replace(p)) != p { eprintln!("[pause] 0x4b226c {p} at {} ms", crate::sdlwin::elapsed().as_millis()); } }
+        if sim::env_var!("PAUSELOG").is_ok() { thread_local! { static P: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; } let p = m.u8(0x4b226c); if P.with(|c| c.replace(p)) != p { eprintln!("[pause] 0x4b226c {p} at step {}", crate::sdlwin::STEP.load(std::sync::atomic::Ordering::Relaxed)); } }   // the step, not elapsed(): a clock read here is a read the recording never made and a replay with PAUSELOG left its recording (2026-12-19)
         if m.u8(0x4b226c) != 0 && crate::sdlwin::east_edge() && sim::env_var!("PADPLAY").is_err() { m.set_u16(0x4b18d0, m.u16(0x4b18d0) | 2); }
         // Back = Esc also sets the 'back' bit (BBLIT n1_post: post_esc and G_EXTRA |= 2; audit M9)
         if crate::sdlwin::take_back_esc() && sim::env_var!("PADPLAY").is_err() { m.set_u16(0x4b18d0, m.u16(0x4b18d0) | 2); }
         if b2 | b3 != 0 { m.set_u8(0x4b31c2, m.u8(0x4b31c2) & !b2); m.set_u8(0x4b31c3, m.u8(0x4b31c3) & !b3); }
-        // WM_KEYDOWN (2026-11-24, user: Esc did not open the pause menu): the game's window procedure 0x40e270 handles the
+        // WM_KEYDOWN (2026-11-24: Esc did not open the pause menu): the game's window procedure 0x40e270 handles the
         // key-down message itself (pause request, F1..F4); our window has no Win32 procedure, so its key-down events are
         // applied here, at the poll (the original's pump runs right before)
         // SAVELOG (module 7 diagnostics, 2026-11-24): the save request byte 0x4b226a (script variable 10; 6 = save in 0x407190)
@@ -723,7 +801,33 @@ impl RenderHost {
             let now = (m.u8(0x4b226a), m.u8(game + 0x100df));
             LAST.with(|l| if l.get() != now { eprintln!("[save] var10 {} slot {} level word {:#x}", now.0, now.1, m.u16(game + 0x10000)); l.set(now); });
         }
+        // PADSYNC=<source pad>.lv (lane 2, DM 2026-12-06, as the original's RENOWHERE_PADSYNC): when the level word changes,
+        // the replayed poll index jumps to the source recording's poll of the same change, so sections that take another
+        // number of polls here do not shift the rest of the input
+        if let (Ok(p), Some((_, k))) = (sim::env_var!("PADSYNC"), self.io.pad_play.as_mut()) {
+            thread_local! { static SYNC: std::cell::RefCell<(Vec<(u32, u32)>, usize, u32, bool)> = std::cell::RefCell::new((Vec::new(), 0, 0, false)); }
+            let game = m.u32(0x52fd00);
+            let w = if game != 0 { m.u32(game + 0x10000) } else { 0 };
+            SYNC.with(|s| { let mut s = s.borrow_mut();
+                if !s.3 { s.3 = true; if let Ok(d) = std::fs::read(&*p) { s.0 = d.chunks_exact(8).map(|c| (u32::from_le_bytes(c[..4].try_into().unwrap()), u32::from_le_bytes(c[4..].try_into().unwrap()))).collect(); } }
+                if w != s.2 { s.2 = w;
+                    if let Some(e) = (s.1..s.0.len()).find(|&e| s.0[e].1 == w) { if *k != s.0[e].0 as usize { eprintln!("[padsync] level {w:#x}: poll {} -> {}", *k, s.0[e].0); } *k = s.0[e].0 as usize; s.1 = e + 1; } } });
+        }
+        // KEYPOLLS=<file of "poll vk-hex"> (lane 2): the source run's window key-downs, delivered at the same replayed poll
+        if let (Ok(p), Some((_, k))) = (sim::env_var!("KEYPOLLS"), self.io.pad_play.as_ref()) {
+            thread_local! { static KP: std::cell::RefCell<Option<Vec<(usize, u8)>>> = const { std::cell::RefCell::new(None) }; }
+            let k = *k;
+            KP.with(|kp| { let mut kp = kp.borrow_mut();
+                let v = kp.get_or_insert_with(|| std::fs::read_to_string(&*p).unwrap_or_default().lines().filter_map(|l| { let mut c = l.split_whitespace(); Some((c.next()?.parse().ok()?, u8::from_str_radix(c.next()?, 16).ok()?)) }).collect());
+                let keys: Vec<u8> = v.iter().filter(|e| e.0 == k).map(|e| e.1).collect();
+                if !keys.is_empty() { crate::sdlwin::inject_keydowns(&keys); } });
+        }
         let downs = crate::sdlwin::take_keydowns();
+        // STEPHASH_WINKEYS=<file> (lane 2 source, 2026-12-06): this poll's window key-downs only, "<pad poll> <vk hex>"
+        if let (Ok(p), Some((_, k)), false) = (sim::env_var!("STEPHASH_WINKEYS"), self.io.pad_play.as_ref(), downs.is_empty()) {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&*p) { for vk in &downs { let _ = writeln!(f, "{} {:x}", k, vk); } }
+        }
         for vk in downs { self.key_down(m, vk as u32); }
         // PADPLAY: this poll's recorded bytes replace the live input (past the end: the live input); PADREC: record them
         if let Some((d, k)) = self.io.pad_play.as_mut() {
@@ -755,15 +859,28 @@ impl RenderHost {
                     let n = it.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(1);
                     Some((f, if n == nth { l } else { u32::MAX }))
                 });
-                if let Some((f, l)) = at(sim::env_var!("VARDUMP")) { if !dumped && l == w {
-                    let mut out = Vec::new();
+                let vardump = |m: &Mem| { let mut out = Vec::new();
                     for (kind, a, n) in [(0u32, 0x4b2260u32, 0x100u32), (1, 0x10000, 0x200)] {
                         let base = if kind == 1 { game } else { 0 };
                         out.extend_from_slice(&kind.to_le_bytes()); out.extend_from_slice(&a.to_le_bytes()); out.extend_from_slice(&n.to_le_bytes());
                         for j in 0..n { out.push(m.u8(base + a + j)); }
                     }
-                    let _ = std::fs::write(&f, out); eprintln!("[vardump] level {w:#x} -> {f}"); dumped = true;
+                    out };
+                if let Some((f, l)) = at(sim::env_var!("VARDUMP")) { if !dumped && l == w {
+                    let _ = std::fs::write(&f, vardump(m)); eprintln!("[vardump] level {w:#x} -> {f}"); dumped = true;
                 } }
+                // CUTMARK=<dir> (2026-12-04, per-level recording pieces): in a replay, at every level-word change, append
+                // "<pad step of this poll> <level hex> <clock log byte offset> <run count left or ->" to <dir>/marks.txt and
+                // write that poll's VARDUMP to <dir>/<step>_<level hex>.vardump
+                if let (Ok(dir), Some((_, k))) = (sim::env_var!("CUTMARK"), self.io.pad_play.as_ref()) {
+                    let step = k.saturating_sub(1);
+                    let (off, left) = crate::sdlwin::clock_play_pos().unwrap_or((0, None));
+                    let left = left.map_or("-".to_string(), |n| n.to_string());
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::fs::write(format!("{dir}/{step}_{w:x}.vardump"), vardump(m));
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/marks.txt")) { let _ = writeln!(f, "{step} {w:x} {off} {left}"); }
+                }
                 if let Some((f, l)) = at(sim::env_var!("POKEFILE")) { if !poked && l == w { if let Ok(d) = std::fs::read(&f) {
                     let mut i = 0;
                     while i + 12 <= d.len() {
@@ -793,7 +910,27 @@ impl RenderHost {
         }
         // the port settings menu (PLAN 7d): its navigation from this poll's packet (recorded above, so replays repeat it),
         // its text for this step; the game then sees no input
+        let before = (m.u16(0x4b31c2), m.u16(0x4b18d0), m.u8(0x4b226c));
+        crate::menuscript::poll(self, m);
         crate::menuhost::poll(self, m);
+        // STEPHASH_MENU=<file> (parity runner, DM 2026-12-05, finding 10): the polls where the port's own menus changed
+        // what the game sees (packet, keyboard flags, pause byte), "<pad poll> <packet> <0x4b18d0> <0x4b226c>" in hex;
+        // the original's pass applies them at the same poll (hook RENOWHERE_MENUFILE), as it replays the skip schedule
+        if let Ok(path) = sim::env_var!("STEPHASH_MENU") {
+            let after = (m.u16(0x4b31c2), m.u16(0x4b18d0), m.u8(0x4b226c));
+            let extra = crate::menuhost::EXTRA.with(|e| std::mem::take(&mut *e.borrow_mut()));
+            if after != before || !extra.is_empty() {
+                if let Some((_, k)) = self.io.pad_play.as_ref() {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&*path) {
+                        let poll = k.saturating_sub(1);
+                        let _ = writeln!(f, "{} {:x} {:x} {:x}", poll, after.0, after.1, after.2);
+                        // the menu actions' own effects on the game, in order: "<poll> x <op> <a hex> <b hex>"
+                        for (op, a, b) in extra { let _ = writeln!(f, "{poll} x {op} {a:x} {b:x}"); }
+                    }
+                }
+            }
+        }
     }
     /// 0x44e310's string of an id: the port menu's own ids, else the level's string table (PLAN 7d)
     pub fn r_text_ptr(&mut self, m: &mut Mem, id: i32, obj: i32) -> i32 {
@@ -941,22 +1078,48 @@ impl RenderHost {
     }
     pub fn r_com_call(&mut self, m: &mut Mem, obj: u32, off: u32, args: &[u32]) -> u32 {
         let (now, per) = self.ds_clock(m);
+        // STEPHASH_DSCLOCK=<file> (parity runner, DM 2026-12-05: the recording is the truth): this call's DirectSound clock,
+        // "<vtable offset hex> <now> <per>" per line; the original's step-clock double replays it (hook RENOWHERE_DSCLOCK)
+        // only buffer calls (2026-12-07): the double queues per buffer method, and a device call shares the offsets (the
+        // boot's IDirectSound::GetCaps is 0x10 = GetCurrentPosition), which put every later cursor answer one call behind
+        // each entry tagged with the buffer's creation ordinal and the step (the double checks the ordinal, DM 2026-12-07)
+        let ord = match self.io.ds.objects.get(&obj) { Some(crate::dsound::Kind::Buffer(i)) => Some(*i), _ => None };
+        if let (Ok(p), Some(ord)) = (sim::env_var!("STEPHASH_DSCLOCK"), ord) {
+            let st = sim::stephash_port::CURRENT.load(std::sync::atomic::Ordering::Relaxed);
+            thread_local! { static W: std::cell::RefCell<Option<std::io::LineWriter<std::fs::File>>> = const { std::cell::RefCell::new(None) }; }
+            W.with(|w| { use std::io::Write; let mut w = w.borrow_mut();
+                if w.is_none() { *w = std::fs::File::create(p).ok().map(std::io::LineWriter::new); }
+                if let Some(f) = w.as_mut() { let _ = writeln!(f, "{off:x} {now} {per} {ord} {st}"); } });
+        }
         let mut ds = std::mem::take(&mut self.io.ds);
         ds.log = sim::env_var!("DSLOG").is_ok();
+        ds.ver = crate::dsound::run_version();
         if ds.log { eprintln!("[dsound] caller {:x?}", sim::gen::CALLS.with(|c| c.borrow().clone())); }
         let io = &mut self.io;
         let r = ds.call(m, &mut |mm: &mut Mem, n: u32| io.ds_alloc(mm, n), obj, off, args, now, per);
+        // DSNOFREE=1 (diagnostic, 2026-12-04): the old behaviour, released buffers stay on the heap
+        if sim::env_var!("DSNOFREE").is_ok() { ds.to_free.clear(); }
         for p in ds.to_free.drain(..) { self.io.ds_free(p); }
         self.io.ds = ds;
-        // as on DirectSound hardware, a buffer call takes effect at once (2026-11-27, user: the pause menu repeated sound:
+        // as on DirectSound hardware, a buffer call takes effect at once (2026-11-27: the pause menu repeated sound:
         // the game stops the music outside the sound updates, so the stop waited for the next update)
         self.ds_flush(m);
         r
     }
     /// the simulation's sound hooks (common.py): the generated originals when gen_sound, else the gate host's
+    /// 0x449080 (pad device status / actuators), the generated original (2026-12-05, parity L01A 0x4b3242): in this exe
+    /// 0x408a50 returns 0, so every poll clears the actuator bytes 0x4b3241-0x4b3246; the old no-op host hook kept a level
+    /// script's actuator byte and the original did not
+    /// (0.4.0 controller vibration, release/0.4.0-GOALS.md "Controller vibration": the Modern setting reads the level
+    /// scripts' vibration requests 0x4b3240-46; it must read them BEFORE this call, which clears them every poll as the original)
+    pub fn r_pad_status(&mut self, m: &mut Mem) { self.run(m, 0x449080, &[]); }
     pub fn r_music_update(&mut self, m: &mut Mem) { self.r_music_update_body(m); self.ds_flush(m); }
     fn r_music_update_body(&mut self, m: &mut Mem) {
         if !self.io.gen_sound { return sim::phase_b::OutsideB::music_update(&mut self.inner, m); }
+        if sim::features::on(sim::features::Feature::SoundFixes) { if let Some(t) = crate::sfxfix::lost_track(m) {
+            if sim::env_var!("MUSLOG").is_ok() { eprintln!("[mus] lost track: loaded {} wanted {t}", m.u32(0x4abf94)); }
+            self.run(m, 0x41d630, &[t]);
+        } }
         self.run(m, 0x41e2b0, &[]);
         // the voice table (24 x 0x14 at 0x4b3260) belongs to the sound effects (0x41edb0, not generated yet): from the gate
         // host's recording when it has one (the sound request 0x41deb0 reads it before a rand draw), PLAN host inputs
@@ -993,7 +1156,7 @@ impl RenderHost {
     pub fn voice_log(&mut self, m: &Mem) {
         if sim::env_var!("VOICELOG").is_err() { return; }
         thread_local! { static T: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
-        let s = crate::sdlwin::elapsed().as_secs();
+        let s = crate::sdlwin::diag_elapsed().as_secs();
         if T.with(|t| t.replace(s)) == s { return; }
         eprintln!("[pace] t {s} skip 0x4b1d00 {} 0x4b1924 {} 0x4b2368 {:#x} 0x4b39c0 {}", m.u32(0x4b1d00), m.i32(0x4b1924), m.u32(0x4b2368), m.u32(0x4b39c0));
         let v: Vec<String> = (0..24u32).filter_map(|k| { let st = m.u16(0x4b3260 + 0x14 * k); if st == 0 { None } else { let o = m.u32(0x4b3268 + 0x14 * k); Some(format!("{k}:{st:#x}/tag{}", m.u8(0x4b326e + 0x14 * k))) } }).collect();
@@ -1018,7 +1181,7 @@ impl RenderHost {
     }
     /// 0x44c4b0's letterbox bars (x = -5 - w/2, width w + 10): in the compressed widescreen pass the view word holds
     /// the 4:3 view at the output height, so the bars covered only the 4:3 middle; answer its x half widened to the whole
-    /// output (user 2026-11-25: "cinematic borders the whole screen wide"). Otherwise the word itself.
+    /// output (2026-11-25). Otherwise the word itself.
     pub fn r_bar_width(&mut self, m: &mut Mem) -> u32 {
         let v = m.u32(0x4efb4c);
         match self.io.wide { Some((ow, oh, _)) if self.hor_on() => {
@@ -1058,7 +1221,7 @@ impl RenderHost {
         let (w, h) = self.io.wide.map(|(w, h, _)| (w, h)).unwrap_or((m.u32(0x9ca830), m.u32(0x9ca834)));
         if let Some(r) = self.gl.r.as_mut() { r.set_internal_size(w, h); }
         // the size the game draws for, from the start (two-thread rplay: the boot's logo frames are scaled to the render
-        // thread's size with it; user 2026-11-24: "logos not fullscreen anymore")
+        // thread's size with it; 2026-11-24: the logos were not fullscreen)
         self.gl.base = Some((w, h));
         if self.io.wide.is_some() { self.wide_gl(m, w, h); }
         0x1000
@@ -1163,5 +1326,63 @@ mod analog_tests {
         // inside the deadzone, or a D-pad direction held: nothing
         assert_eq!(run(0, 3000, 0), (0, 0, 0));
         assert_eq!(run(0, 32767, 0x2000), (0, 0, 0));
+    }
+}
+
+/// a pad replay runs (PADPLAY set, PADREC not): the game's input comes from the recording only
+pub fn pad_replay() -> bool { sim::env_var!("PADPLAY").is_ok() && sim::env_var!("PADREC").is_err() }
+/// the live window keys a poll may give the game: none while a pad replay runs, so host keys and mouse buttons on a test window
+/// cannot reach a replay (advisor 2026-12-17, next-bin item e: a focused test window put a held key into region 19 of a capture
+/// run). The test aids KEYHOLD / KEYSTEPS stand for physical keys and keep their own path. The gamepad needs no change: PADPLAY
+/// replaces the live pad bytes with the recording's while the recording lasts (past its end the live input is read, by design)
+pub fn live_keys(live: [u8; 256], pad_replay: bool) -> [u8; 256] { if pad_replay { [0; 256] } else { live } }
+
+#[cfg(test)]
+mod live_key_tests {
+    #[test]
+    fn host_keys_do_not_reach_a_replay() {
+        let mut k = [0u8; 256]; k[0x41] = 0x80; k[0x01] = 0x80;   // 'A' held and the left mouse button
+        assert_eq!(super::live_keys(k, true), [0u8; 256]);
+        assert_eq!(super::live_keys(k, false), k);
+    }
+}
+
+/// the game's picture size in config.pc (0x9ca830 x 0x9ca834) when it is none: 0 x 0 or out of every range (a damaged file, a tool's). The
+/// game then runs at its own first size, 512 x 384, and the file keeps what it has (picture_size_byte). A valid size of any shape stays
+const PICTURE: [u32; 2] = [0x9ca830, 0x9ca834];
+const PICTURE_FIRST: [u32; 2] = [512, 384];
+static PICTURE_WAS: std::sync::Mutex<Option<[u32; 2]>> = std::sync::Mutex::new(None);
+pub fn picture_size_check(mem: &mut Mem) {
+    let v = PICTURE.map(|a| mem.u32(a));
+    if (320..=16384).contains(&v[0]) && (200..=16384).contains(&v[1]) { return; }
+    eprintln!("[display] config.pc has the picture size {}x{}: {}x{} is used instead, the file stays as it is", v[0] as i32, v[1] as i32, PICTURE_FIRST[0], PICTURE_FIRST[1]);
+    *PICTURE_WAS.lock().unwrap() = Some(v);
+    for (a, n) in PICTURE.into_iter().zip(PICTURE_FIRST) { mem.set_u32(a, n); }
+}
+/// a byte of the config block as it is saved: the file's own size while the game runs at the replacement (the game's Video menu may have
+/// set another one since: that one is saved)
+pub fn picture_size_byte(mem: &Mem, a: u32, v: u8) -> u8 {
+    let Some(was) = *PICTURE_WAS.lock().unwrap() else { return v };
+    if PICTURE.map(|a| mem.u32(a)) != PICTURE_FIRST { return v; }
+    PICTURE.iter().zip(was).find(|(b, _)| (**b..**b + 4).contains(&a)).map_or(v, |(b, w)| w.to_le_bytes()[(a - b) as usize])
+}
+#[cfg(test)]
+mod picture_size_tests {
+    use super::*;
+    #[test]
+    fn an_impossible_size_is_replaced_and_not_saved() {
+        let mut m = Mem::default(); m.add(0x9ca820, vec![0; 0x80]);
+        let set = |m: &mut Mem, w: u32, h: u32| { m.set_u32(0x9ca830, w); m.set_u32(0x9ca834, h); };
+        let saved = |m: &Mem| { let b: Vec<u8> = (0..8).map(|k| picture_size_byte(m, 0x9ca830 + k, m.u8(0x9ca830 + k))).collect(); (u32::from_le_bytes(b[..4].try_into().unwrap()), u32::from_le_bytes(b[4..].try_into().unwrap())) };
+        for (w, h) in [(512, 384), (1280, 1024), (320, 200), (3440, 1440)] {   // valid ones, 5:4 among them
+            set(&mut m, w, h); picture_size_check(&mut m);
+            assert_eq!((m.u32(0x9ca830), m.u32(0x9ca834)), (w, h)); assert_eq!(saved(&m), (w, h));
+        }
+        for (w, h) in [(0, 0), (640, 0), (u32::MAX, 480), (5, 5)] {
+            set(&mut m, w, h); picture_size_check(&mut m);
+            assert_eq!((m.u32(0x9ca830), m.u32(0x9ca834)), (512, 384)); assert_eq!(saved(&m), (w, h), "the file keeps its own");
+            set(&mut m, 800, 600); assert_eq!(saved(&m), (800, 600), "a size chosen since");
+        }
+        *PICTURE_WAS.lock().unwrap() = None;
     }
 }

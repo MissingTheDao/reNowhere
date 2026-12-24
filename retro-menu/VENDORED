@@ -1,0 +1,8 @@
+# vendored copy of the retro-menu crate (the same author), revision 263192a ("retro-menu 0.2: Feed events"), unmodified;
+# 2026-12-19: vendored into the tree for 0.4.0, nothing published. Licence: MIT OR Apache-2.0 (as Cargo.toml).
+# files and sha256 (sha256sum -c VENDORED, comment lines ignored):
+952b6ff21862bec35dcebe9107e04aa3697cd8a4e61c5668cf3ea071b2f0e059  Cargo.toml
+db620a0243b6ba276d89e1cdd2d558fb6c0cb9a2ca0af83e2d37dcfdb94dfdb4  CHANGES.md
+e3c49df3b18bf7f0271736aedb6cd9148f4e986203d171291234d506d0c7a989  src/events.rs
+247b7478e3f499c720819d70bc051e7f3c41c6f87a0d33d2c91e671a18a91f88  src/lib.rs
+0f39a4f32c9cbbf666858ba0738cac7af68771df92cb431d9850162bdc707469  src/state.rs

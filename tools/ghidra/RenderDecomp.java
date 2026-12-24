@@ -9,6 +9,9 @@ import ghidra.app.script.GhidraScript; import ghidra.app.decompiler.*; import gh
 import ghidra.program.model.data.*; import ghidra.program.model.symbol.SourceType; import ghidra.program.model.util.*;
 import java.io.*; import java.nio.file.*; import java.util.*;
 public class RenderDecomp extends GhidraScript {
+  // a line at most every 20 s, so the build's watchdog on a quiet log sees a slow PC working (review 2026-12-23)
+  long beat = 0;
+  void at(String f) { long n = System.currentTimeMillis(); if (n - beat > 20000) { beat = n; println("at " + f); } }
   DataType ty(String t) {
     switch (t) { case "void": return VoidDataType.dataType; case "uint": return UnsignedIntegerDataType.dataType;
       case "int": return IntegerDataType.dataType; case "float": return FloatDataType.dataType;
@@ -70,6 +73,7 @@ public class RenderDecomp extends GhidraScript {
       try { fn.setCallingConvention("__cdecl"); } catch (Exception e) { println("cc " + f[0] + ": " + e); }
       fn.setSignatureSource(SourceType.USER_DEFINED); }
     DecompInterface d = new DecompInterface(); d.openProgram(currentProgram);
+    final int limit = Integer.parseInt(System.getenv().getOrDefault("RENOWHERE_DECOMPILE_SECONDS", "120"));
     new File(a[3]).mkdirs();
     // pass 1: commit each listed function's recovered parameters, so callers decompiled in pass 2 pass all their
     // arguments (0x420d10 called 0x420b20 without its three pushed arguments while its signature was unknown)
@@ -79,7 +83,8 @@ public class RenderDecomp extends GhidraScript {
     for (String l : commit) { l = l.trim(); if (l.isEmpty()) continue;
       Function f = getFunctionAt(toAddr(Long.parseLong(l, 16)));
       if (f.hasCustomVariableStorage()) continue;
-      DecompileResults r1 = d.decompileFunction(f, 300, monitor);
+      at(l); DecompileResults r1 = d.decompileFunction(f, limit, monitor);
+      incomplete(l, r1);
       if (r1.decompileCompleted() && r1.getHighFunction() != null)
         ghidra.program.model.pcode.HighFunctionDBUtil.commitParamsToDatabase(r1.getHighFunction(), true,
             ghidra.program.model.pcode.HighFunctionDBUtil.ReturnCommitOption.COMMIT, SourceType.ANALYSIS); }
@@ -100,17 +105,21 @@ public class RenderDecomp extends GhidraScript {
       Function fl = getFunctionAt(toAddr(Long.parseLong(l, 16)));
       if (fl == null) { disassemble(toAddr(Long.parseLong(l, 16))); fl = createFunction(toAddr(Long.parseLong(l, 16)), null); }
       if (comFns.contains(l)) comOverrides(fl);
-      DecompileResults r = d.decompileFunction(fl, 300, monitor);
+      at(l); DecompileResults r = d.decompileFunction(fl, limit, monitor);
+      incomplete(l, r);
       try (PrintWriter w = new PrintWriter(new FileWriter(new File(a[3], l + ".c")))) {
         w.println(r.decompileCompleted() ? r.getDecompiledFunction().getC() : "// failed: " + r.getErrorMessage()); }
       if (types != null && r.getHighFunction() != null) globalTypes(types, l, r.getHighFunction());
-      if (dn != null) { DecompileResults rn = dn.decompileFunction(fl, 300, monitor);
+      if (dn != null) { at(l); DecompileResults rn = dn.decompileFunction(fl, limit, monitor);
+        incomplete(l, rn);
         try (PrintWriter w = new PrintWriter(new FileWriter(new File(a[8], l + ".c")))) {
           w.println(rn.decompileCompleted() ? rn.getDecompiledFunction().getC() : "// failed: " + rn.getErrorMessage()); } } }
     if (dn != null) dn.dispose();
     if (types != null) types.close();
     println("RenderDecomp done");
   }
+  void incomplete(String fn, DecompileResults r) {
+    if (!r.decompileCompleted()) println("INCOMPLETE " + fn + (r.isTimedOut() ? " time limit" : " error")); }
   void globalTypes(PrintWriter w, String fn, ghidra.program.model.pcode.HighFunction hf) {
     for (var it = hf.getGlobalSymbolMap().getSymbols(); it.hasNext();) { ghidra.program.model.pcode.HighSymbol s = it.next();
       DataType t = s.getDataType();

@@ -27,9 +27,14 @@ pub fn ev_line(e: &DsEvent) -> String {
 /// the mixer is paused (silence, voice positions kept): the loading picture's hold stops the game, and the audio with it
 pub static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// the mixer is muted (voices advance, output silent): the background pause, as DirectSound mutes the original's buffers
+/// while its window is not in front (they are made without DSBCAPS_GLOBALFOCUS / STICKYFOCUS: flags 0x100e0), so the play
+/// cursors and the game's stream refills stay where the original has them on resume
+pub static MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// frames the audio thread mixes ahead of the output (rplay's retro-audio stream ring, kept full by the engine's
-/// update): the sound's fixed delay behind the game. 4096 (93 ms) made speech audibly late behind the picture (user,
-/// 0.3.0 playtest: "audio is slightly desync"; measured 2026-12-02 against the EU original under Wine, level start
+/// update): the sound's fixed delay behind the game. 4096 (93 ms) made speech audibly late behind the picture (0.3.0
+/// playtest; measured 2026-12-02 against the EU original under Wine, level start
 /// picture to music: original +12 ms, 4096 +118 ms, 1024 +10 ms). At least one device period (one callback takes that
 /// many frames at once), a power of two (retro-audio's StreamRing rounds up to one)
 pub const STREAM_RING: usize = 1024;
@@ -203,6 +208,7 @@ impl Mirror {
                 out[2 * k + 1] += r * gain * gr;
             }
         }
+        if MUTED.load(std::sync::atomic::Ordering::Relaxed) { out.iter_mut().for_each(|x| *x = 0.0); }
     }
 }
 

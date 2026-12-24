@@ -157,6 +157,14 @@ pub fn hud_edge(x0: f32, x1: f32, y0: f32, y1: f32, has_icon: bool) -> u8 {
     if x1 < -0.25 { 1 } else if x0 > 0.25 { 2 } else { 0 }
 }
 
+/// the corrected HUD, in levels only like its tilt (sim mem.rs dump_at): 3D pictures of the title and the menus keep the PC's look
+fn corrected_hud(b: &Snapshot) -> bool {
+    sim::features::on(sim::features::Feature::Ps1Hud) && b.level.is_none_or(|l| hud_gameplay(l, false))
+}
+
+/// how much wider than a 4:3 view the ortho is (1 = 4:3)
+fn wide_k(o: &[f64; 6]) -> f64 { ((o[1] - o[0]) / ((o[3] - o[2]) * 4.0 / 3.0)).max(1.0) }
+
 /// BBLIT hud_frame: half the HUD frame's width in window coordinates (hud_aspect caps it; 1 = the screen edges)
 pub fn hud_frame(hud_aspect: i32, hud_k: f64) -> f64 {
     let f = if hud_aspect > 0 { hud_aspect as f64 / 100.0 * hud_k * 0.75 } else { 1.0 };
@@ -166,6 +174,14 @@ pub fn hud_frame(hud_aspect: i32, hud_k: f64) -> f64 {
 fn hud_root(par: &mut [i32], mut i: i32) -> i32 {
     while par[i as usize] != i { par[i as usize] = par[par[i as usize] as usize]; i = par[i as usize]; }
     i
+}
+
+/// the least width (of 2.0) of the title's logo for title_scan: 0.5 up to 16:9. On a wider screen the recorded logo shrinks with
+/// the square of the aspect (measured: 0.527 at 16:9, 0.297 at 21:9): the wide view squeezes the scene's x, and the wider ortho
+/// divides it once more. There the logo was missed and got the scene's x1.8
+fn min_width(ortho: &[f64; 6]) -> f32 {
+    let aspect = ((ortho[1] - ortho[0]) / (ortho[3] - ortho[2])).abs();
+    if aspect.is_finite() && aspect > 16.0 / 9.0 + 0.01 { (0.5 * ((16.0 / 9.0) / aspect).powi(2)) as f32 } else { 0.5 }
 }
 
 impl Lists {
@@ -187,6 +203,9 @@ impl Lists {
             }
             par.push(idx.len() as i32); idx.push(i as u32); bx.push([x0, x1, y0, y1]);
         }
+        // the corrected HUD: the edge rule's quarter is measured in the 4:3 picture the counters were laid out for. In the wide view the
+        // paused clock with three digits stood just inside it at 21:9, was not moved and jumped towards the middle
+        let wide = if corrected_hud(b) { idx.first().map_or(1.0, |&i| wide_k(&b.states[b.prims[i as usize].state as usize].ortho)) as f32 } else { 1.0 };
         let n = idx.len();
         for i in 0..n { for j in i + 1..n {
             let gx = (bx[j][0] - bx[i][1]).max(bx[i][0] - bx[j][1]);
@@ -207,7 +226,7 @@ impl Lists {
         }
         for i in 0..n {
             let r = hud_root(&mut par, i as i32) as usize;
-            let e = hud_edge(cb[r][0], cb[r][1], cb[r][2], cb[r][3], icon[r]);
+            let e = hud_edge(cb[r][0] * wide, cb[r][1] * wide, cb[r][2], cb[r][3], icon[r]);
             if e != 0 { self.hud_anchor[idx[i] as usize] = e; }
         }
     }
@@ -234,7 +253,7 @@ impl Lists {
                     nv += 1;
                 }
             }
-            if (4..=64).contains(&nv) && z1 < 0.0 && z1 - z0 < -z1 * 0.03 && x1 - x0 > 0.5 { self.title_objs.push(v0.obj); }
+            if (4..=64).contains(&nv) && z1 < 0.0 && z1 - z0 < -z1 * 0.03 && x1 - x0 > min_width(&b.states[b.prims[i].state as usize].ortho) { self.title_objs.push(v0.obj); }
         }
     }
 
@@ -252,7 +271,7 @@ const FD_BITS: u32 = 13;
 #[derive(Clone, Copy, Default)]
 struct FdObj { last: u32, first: u32, distant: bool, inview: bool }
 
-/// BBLIT's fade-in table (fd_tab; its overflow rule: over half full, keep the objects of the last two builds)
+/// BBLIT's fade-in table (fd_tab; its overflow rule: over half full, the old ones go; ours keeps those of the last eight builds)
 #[derive(Default)]
 pub struct FadeIn { tab: std::collections::HashMap<u32, FdObj>, level: Option<u32>, level_build: u32 }
 
@@ -264,7 +283,7 @@ impl FadeIn {
         let test = has_a && !cam_cut && wo.is_some() && cams.is_some();
         if self.level != Some(level_gen) { self.level = Some(level_gen); self.level_build = build; }
         let grace = build < self.level_build + FADE_GRACE;
-        if self.tab.len() > (1 << FD_BITS) / 2 { self.tab.retain(|_, o| o.last + 2 >= build); }
+        if self.tab.len() > (1 << FD_BITS) / 2 { self.tab.retain(|_, o| o.last + FADE_TICKS as u32 >= build); }
         // BBLIT fd_in_a: the vertex's B pose under camera A lies in frame A
         let in_a = |v: &BbVert| -> bool {
             let (Some((ka, kb)), Some(o)) = (cams, wo.as_ref()) else { return false };
@@ -278,7 +297,10 @@ impl FadeIn {
             if v.obj == 0 || !is_world(v) || v.fl & VF_SKY != 0 { continue; }
             let o = self.tab.entry(v.obj).or_default();
             if o.last != build {
-                if o.last.wrapping_add(1) < build {
+                // gone for less than a fade: the game blinks the object or drops it for a few steps. It is no newcomer, its fade-in goes on
+                // from where it was; started again each time it stayed nearly invisible (2026-12-23; BBLIT's rule starts it again)
+                let blink = o.last != 0 && build.wrapping_sub(o.last) <= FADE_TICKS as u32;
+                if o.last.wrapping_add(1) < build && !blink {
                     o.first = build;
                     o.distant = !grace && (o.last != 0 || build > 2);
                     o.inview = !test && !(has_a && wo.is_some() && cam_cut);
@@ -363,7 +385,7 @@ pub struct GpuVert { pub pa: [f32; 3], pub pb: [f32; 3], pub uv: [f32; 4], pub c
 /// one draw command (BBLIT struct gpu_cmd): `first` / `count` in indices
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct GpuCmd { pub first: u32, pub count: u32, pub state: u16, pub abr: i8, pub trans: u8, pub wide: u8, pub uvin: u8,
-    /// the player's own part (list 1): clears the late-shadow stencil (user-decided deviation 2026-11-27)
+    /// the player's own part (list 1): clears the late-shadow stencil (decided deviation 2026-11-27)
     pub player: u8,
     /// floor layers (crate::bblayers): 0 = none, 1 = layer base (opaque), 2 = layer (translucent)
     pub layer: u8,
@@ -371,6 +393,11 @@ pub struct GpuCmd { pub first: u32, pub count: u32, pub state: u16, pub abr: i8,
     pub lgroup: u8 }
 
 pub const NLIST: usize = 6;
+
+/// Stream order (Modern's counterpart of the PlayStation draw order; on with PS1ORDER=1 for now): the world is drawn in
+/// the recorded order without the depth test (bbdraw), so the flush's PlayStation order decides what covers what.
+/// `load`: the picture's own level load (Snapshot::level_gen)
+pub fn stream_order(load: u32) -> bool { sim::otlog::enabled_in(load) }
 
 /// the pair's buffers: vertices (B's, then the ghost faces'), indices, commands per list (list 5 = ghost faces, A's states)
 #[derive(Default)]
@@ -413,6 +440,8 @@ pub struct UploadIn<'a> {
     pub cam_cut: bool, pub ghost_on: bool, pub trans_mode: i32, pub fade_in: bool, pub title_logo: i32,
     pub hud_k: f64, pub frame: f64,
     pub variant_mode: &'a dyn Fn(u32) -> i8,
+    /// stream order (stream_order()): the world's lists 1, 3 and 4 as one list 3 in recorded order
+    pub stream: bool,
 }
 
 impl Lists {
@@ -428,7 +457,11 @@ impl Lists {
         let is_tpanel = |p: &BbPrim| tpanel && is_world(&b.verts[p.first as usize]) && { let st = &b.states[p.state as usize]; st.caps & CAP_TEXTURE != 0 && crate::glhost::is_panel_tex(st.tex) };
         let lists: Vec<usize> = (0..b.prims.len()).map(|i| if is_tpanel(&b.prims[i]) { 0 } else { self.prim_list(b, i, inp.trans_mode, vm) }).collect();
         let mut nidx = [0u32; NLIST];
-        for (i, p) in b.prims.iter().enumerate() { nidx[lists[i]] += if p.nverts == 4 { 6 } else { 3 }; }
+        // stream order (stream_order()): the world's opaque, actor and shadow primitives stay in one list in the order they
+        // were recorded (the frame flush's PlayStation order); `lists` keeps each one's own kind for its vertex flags
+        let stream = inp.stream;
+        let put = |l: usize| if stream && matches!(l, 1 | 3 | 4) { 3 } else { l };
+        for (i, p) in b.prims.iter().enumerate() { nidx[put(lists[i])] += if p.nverts == 4 { 6 } else { 3 }; }
         let mut start = [0u32; NLIST];
         let mut ntotal = 0;
         for l in 0..NLIST { start[l] = ntotal; ntotal += nidx[l]; nidx[l] = 0; }
@@ -438,8 +471,9 @@ impl Lists {
         let pu_on = !b.pu_parts.is_empty() && ((b.pu_d[0] != 0.0 || b.pu_d[2] != 0.0) || a.is_some_and(|a| a.pu_d[0] != 0.0 || a.pu_d[2] != 0.0));
         let pda = a.map_or([0.0; 3], |a| a.pu_d);
         let gdepth = sim::features::on(sim::features::Feature::GroundDepth);
-        if up.vkeys.len() < up.verts.len() { up.vkeys.resize(up.verts.len(), 0); }
-        let hud_ps1 = sim::features::on(sim::features::Feature::Ps1Hud);
+        let hud_ps1 = corrected_hud(b);
+        let layers = crate::bblayers::enabled_in(b.level_gen);
+        if layers && up.vkeys.len() < up.verts.len() { up.vkeys.resize(up.verts.len(), 0); }
         for (i, p) in b.prims.iter().enumerate() {
             let st = &b.states[p.state as usize];
             let o = &st.ortho;
@@ -456,13 +490,17 @@ impl Lists {
                     w = pu_shift(w, kb, &b.pu_d);
                     if let Some(uu) = u { u = Some(pu_shift(uu, ka, &pda)); }
                 }
-                up.vkeys[vi] = if v.obj != 0 { (v.obj as u64) << 16 | v.local as u64 } else { 0 };
+                if layers { up.vkeys[vi] = if v.obj != 0 { (v.obj as u64) << 16 | v.local as u64 } else { 0 }; }
                 let g = &mut up.verts[vi];
                 let n = ndc_xy(w[0] as f64, w[1] as f64, o);
                 g.pb = [n[0], n[1], w[2]];
                 g.pa = match u { Some(uu) => { let n = ndc_xy(uu[0] as f64, uu[1] as f64, o); [n[0], n[1], uu[2]] } None => g.pb };
                 let plate = world && !self.title_objs.is_empty() && self.title_has(v.obj);
-                if plate && inp.title_logo > 0 && inp.title_logo < 100 {
+                // phase A: the menu panel keeps the game's depth (the scene's models overlap it as on the PC); the logo as before
+                let frame = world && st.caps & CAP_TEXTURE != 0 && crate::glhost::is_panel_tex(st.tex);
+                let panel_a = frame && sim::features::on(sim::features::Feature::TitleInputV2);
+                if plate && panel_a { g.pa[2] *= crate::menudraw::PANEL_PS1_DEPTH; g.pb[2] *= crate::menudraw::PANEL_PS1_DEPTH; }
+                if plate && !panel_a && inp.title_logo > 0 && inp.title_logo < 100 {
                     g.pa[2] *= inp.title_logo as f32 / 100.0; g.pb[2] *= inp.title_logo as f32 / 100.0;
                 }
                 if world {
@@ -474,7 +512,7 @@ impl Lists {
                         // PS1 HUD: BBLIT's x * hud_k expects the engine's 4:3 ortho (+-256); ours is the Hor+ one (+-341.5 at
                         // 16:9), so the counters came out at 0.75 of their width and too far in. Measured against the 4:3
                         // half width they keep the PS1's proportions and their distance to the 4:3 edge, moved to the frame's
-                        let k = if hud_ps1 { ((o[1] - o[0]) / ((o[3] - o[2]) * 4.0 / 3.0)).max(1.0) } else { 1.0 };
+                        let k = if hud_ps1 { wide_k(o) } else { 1.0 };
                         g.pa[0] = (g.pa[0] as f64 * k * inp.hud_k) as f32 + sh;
                         g.pb[0] = (g.pb[0] as f64 * k * inp.hud_k) as f32 + sh;
                     }
@@ -483,7 +521,9 @@ impl Lists {
                     g.sz[0] = ((-2.0 * ub[2] as f64 - (o[5] + o[4])) / (o[5] - o[4])) as f32;
                 }
                 // 2 = the PS1's 2x texture modulation (vertex / 128 against the PC's / 255) on the 3D HUD (bbvs.wgsl fs_bb)
-                g.flags[2] = if hud_ps1 && v.tag == TAG_HUD3D { 2 } else { (v.tag == TAG_BB || plate) as u8 };
+                // the title's frames always in their own colours, as the original draws them: title_scan misses the Start / Go back
+                // one, which then came out 1.8 times as bright as the save list's (2026-12-23)
+                g.flags[2] = if hud_ps1 && v.tag == TAG_HUD3D { 2 } else { (v.tag == TAG_BB || plate || frame) as u8 };
                 g.flags[3] = (world && v.fl & crate::bbsnap::VF_NOFOG != 0) as u8 | ((list == 4) as u8) << 1;
                 g.fade = if world { fade.fade(b.build, &v, inp.fade_in) } else { 1.0 };
                 if world {
@@ -508,7 +548,7 @@ impl Lists {
                 } }
                 for k in 0..p.nverts as usize { up.verts[p.first as usize + k].sz = [(0.35 * diag + 8.0) as f32; 2]; }
             }
-            let base = start[list] + nidx[list];
+            let base = start[put(list)] + nidx[put(list)];
             let f = p.first;
             let n = if p.nverts == 4 { 6 } else { 3 };
             let ix = &mut up.idx[base as usize..(base + n) as usize];
@@ -518,32 +558,70 @@ impl Lists {
             // split, bit-identical to the reference driver); with the depth interpolated linearly across the screen the
             // diagonal decides a large floor quad's depth (B07: (0,2) put the ledge in front of Bugs' feet, GL path too)
             if n == 6 && world && gdepth { ix.copy_from_slice(&[f, f + 1, f + 3, f + 1, f + 2, f + 3]); }
-            nidx[list] += n;
+            nidx[put(list)] += n;
             let trans = world && (is_translucent(b, p, inp.trans_mode, vm) || list == 4);
             let uvin = (0..p.nverts as usize).all(|k| { let g = &up.verts[p.first as usize + k]; (0.0..=1.0).contains(&g.uv[0]) && (0.0..=1.0).contains(&g.uv[1]) });
             let wide = (!world && (self.hud_anchor.get(i).copied().unwrap_or(0) != 0 || is_wide_overlay(b, p)))
                 || (is_tpanel(p) && b.fcull > 0.0 && b.fcull < 1.0)   // the world's viewport for the moved plaque
                 // a screen primitive with a wide ortho (the title's text icons: +-341.5 at 16:9) spans the full width; in the 4:3
-                // viewport it was squeezed by 0.75 (user 2026-11-27: "the clock and carrot dont look right at 16:9")
+                // viewport it was squeezed by 0.75 (2026-11-27)
                 || (!world && { let o = &st.ortho; o[1] - o[0] > (o[3] - o[2]) * 4.0 / 3.0 * 1.01 });
-            // user-decided deviation 2026-11-27 ("bugs shadow ... below him so he is on top of it", advisor option A): the
+            // decided deviation 2026-11-27 (his own shadow lies below Bugs; advisor option A): the
             // player's parts (list +0x78, as the push-out) clear the late-shadow stencil, so no shadow is drawn over Bugs
             let player = sim::features::on(sim::features::Feature::ShadowOverBugs) && list == 1 && b.verts[p.first as usize].tag == TAG_ACTOR && b.pu_parts.contains(&b.verts[p.first as usize].obj);
-            up.cmd_add(list, base, n, p.state, abr0, trans, wide, uvin, player);
+            up.cmd_add(put(list), base, n, p.state, abr0, trans, wide, uvin, player);
         }
-        if crate::menudraw::title_panel_on() { title_panel_place(b, inp.hud_k, up); } else { crate::menudraw::set_overlay_light(1.0); }
+        if crate::menudraw::title_panel_on() { title_panel_place(b, inp.hud_k, up); }
+        else if sim::features::on(sim::features::Feature::TitleInputV2) {
+            // phase A: the overlay's letters fade with the game's own plaque (its vertex colour), as in the plain path
+            let light = b.prims.iter().filter(|p| { let st = &b.states[p.state as usize]; st.caps & CAP_TEXTURE != 0 && crate::glhost::is_panel_tex(st.tex) && is_world(&b.verts[p.first as usize]) })
+                .flat_map(|p| p.first as usize..(p.first + p.nverts as u32) as usize).map(|i| (b.verts[i].rgba & 0xff) as f32 / 255.0).fold(None, |m: Option<f32>, c| Some(m.map_or(c, |m| m.max(c))));
+            crate::menudraw::set_overlay_light(light.unwrap_or(1.0));
+            if light.is_some() { plaque_measure(b, inp.hud_k, up); }
+        } else { crate::menudraw::set_overlay_light(1.0); }
+        plaque_log(b, up);   // PLAQUELOG (diagnostic)
         if let Some(a) = a { if inp.ghost_on && !inp.cam_cut { self.ghost_build(a, b, inp, up); } }
         // floor layers: the world lists' layers on their bases (bblayers; bbdraw draws them with the stencil)
-        if crate::bblayers::enabled() { crate::bblayers::mark_layers(up, &[3, 1]); }
+        if layers { crate::bblayers::mark_layers(up, &[3, 1]); }
     }
 
 }
 
-/// the title's menu panel moved onto the pause menu's panel rectangle (user 2026-11-27, "Full Settings panel"; playable
+/// the title's menu panel moved onto the pause menu's panel rectangle (2026-11-27; playable
 /// build only, menudraw::title_panel_on): the plaque's vertices (its two panel textures) are mapped from their own
 /// bounding box onto 1.195 x 0.48 of the height around the screen centre, so the game's icons and the port's words sit
 /// on the same panel as Settings. Final NDC of a world vertex = (n.x * xs_world, n.y) in the world viewport (bbvs.wgsl):
 /// the target there is +-0.89625 across a 4:3 viewport (+-0.89625 * hud_k across the wide one) and +-0.48 down.
+/// PLAQUELOG (diagnostic, phase A): the game's plaque prims once: texture, vertices (screen pb, depth, uv)
+fn plaque_log(b: &Snapshot, up: &Upload) {
+    if sim::env_var!("PLAQUELOG").is_err() { return; }
+    thread_local! { static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    if DONE.with(|d| d.get()) { return; }
+    let ps: Vec<&BbPrim> = b.prims.iter().filter(|p| { let st = &b.states[p.state as usize]; st.caps & CAP_TEXTURE != 0 && crate::glhost::is_panel_tex(st.tex) }).collect();
+    if ps.is_empty() { return; }
+    DONE.with(|d| d.set(true));
+    for p in ps {
+        let st = &b.states[p.state as usize];
+        let vs: Vec<String> = (p.first as usize..(p.first + p.nverts as u32) as usize).map(|i| { let g = &up.verts[i]; format!("pb({:.3},{:.3},{:.3}) uv({:.3},{:.3})", g.pb[0], g.pb[1], g.pb[2], g.uv[0], g.uv[1]) }).collect();
+        eprintln!("[plaquelog] tex {} world {} nverts {}: {}", st.tex, is_world(&b.verts[p.first as usize]), p.nverts, vs.join(" "));
+    }
+}
+/// where the game draws the title's frame (glhost::plaque_measure's twin for BBLIT's snapshot frames)
+fn plaque_measure(b: &Snapshot, hud_k: f64, up: &Upload) {
+    let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+    for p in b.prims.iter() { let st = &b.states[p.state as usize];
+        if st.caps & CAP_TEXTURE == 0 || !crate::glhost::is_panel_tex(st.tex) || !is_world(&b.verts[p.first as usize]) { continue; }
+        for i in p.first as usize..(p.first + p.nverts as u32) as usize { let q = up.verts[i].pb; x0 = x0.min(q[0]); x1 = x1.max(q[0]); y0 = y0.min(q[1]); y1 = y1.max(q[1]); } }
+    if x1 - x0 < 1e-4 || y1 - y0 < 1e-4 { return; }
+    crate::menudraw::set_plaque_box(-y1 * 120.0, -y0 * 120.0, (x1 - x0) / 2.0 * 143.4 / (0.89625 * plaque_half(b, hud_k)) as f32);
+}
+/// the 4:3 picture's half width in the world's x units there (title_panel_place: half_x / xs without its 0.89625)
+fn plaque_half(b: &Snapshot, hud_k: f64) -> f64 {
+    let fcull = if b.fcull > 0.0 { b.fcull } else { 1.0 };
+    let k_ortho = b.prims.iter().find(|p| is_world(&b.verts[p.first as usize]))
+        .map(|p| { let o = &b.states[p.state as usize].ortho; (o[1] - o[0]) / ((o[3] - o[2]) * 4.0 / 3.0) }).filter(|k| *k > 0.0).unwrap_or(1.0);
+    if fcull < 1.0 { fcull / k_ortho } else { 1.0 }
+}
 fn title_panel_place(b: &Snapshot, hud_k: f64, up: &mut Upload) {
     let panel = |p: &BbPrim| { let st = &b.states[p.state as usize]; st.caps & CAP_TEXTURE != 0 && crate::glhost::is_panel_tex(st.tex) && is_world(&b.verts[p.first as usize]) };
     let vs: Vec<usize> = b.prims.iter().filter(|p| panel(p)).flat_map(|p| p.first as usize..(p.first + p.nverts as u32) as usize).collect();
@@ -557,7 +635,7 @@ fn title_panel_place(b: &Snapshot, hud_k: f64, up: &mut Upload) {
         if LAST.with(|l| l.replace(now)) != now { eprintln!("[titlelog] plaque prims {all}, world verts {} (tag, z) {tags:?}", vs.len()); }
     }
     // the title fades by the plaques' vertex colour (0xff down to 0x10 over 15 steps, measured 2026-11-27): the overlay's
-    // frame and words follow it (user: "check fades": they stayed bright over the black)
+    // frame and words follow it (they stayed bright over the black)
     let light = vs.iter().map(|&i| (b.verts[i].rgba & 0xff) as f32 / 255.0).fold(0.0f32, f32::max);
     crate::menudraw::set_overlay_light(if vs.is_empty() { 1.0 } else { light });
     if vs.is_empty() { return; }
@@ -570,7 +648,7 @@ fn title_panel_place(b: &Snapshot, hud_k: f64, up: &mut Upload) {
         .map(|p| { let o = &b.states[p.state as usize].ortho; (o[1] - o[0]) / ((o[3] - o[2]) * 4.0 / 3.0) }).filter(|k| *k > 0.0).unwrap_or(1.0);
     let (xs, half_x) = if fcull < 1.0 { (hud_k * k_ortho / fcull, 0.89625 * hud_k) } else { (1.0, 0.89625) };
     // the plaque's own box in units (143.4 per half_x / xs across, 120 per NDC unit down; NDC y points up): the frame and
-    // the words follow it (menudraw::panel_dy / panel_scale, user 2026-11-30 "position like original")
+    // the words follow it (menudraw::panel_dy / panel_scale, 2026-11-30)
     let ux = 143.4 / (half_x / xs) as f32;
     crate::menudraw::set_title_box(-y1.max(y0) * 120.0, (x1 - x0) / 2.0 * ux);
     let f = crate::menudraw::panel_scale();
@@ -641,6 +719,16 @@ mod tests {
         let v = BbVert { z: -100.0, tag, fl, obj: 5, rgba: 0x00ff_ffff | alpha << 24, ..Default::default() };
         Snapshot { verts: vec![v; n as usize], prims: vec![BbPrim { first: 0, state: 0, nverts: n }], states: vec![BbState { caps, tex, ..Default::default() }], overflow: false, ..Default::default() }
     }
+    /// the logo's least width follows the screen only beyond 16:9: narrower screens keep the value they had
+    #[test]
+    fn logo_width_follows_wide_screens() {
+        let o = |a: f64| [-a * 192.0, a * 192.0, 192.0, -192.0, -1.0, 1.0];
+        for a in [4.0 / 3.0, 16.0 / 10.0, 683.0 / 384.0, 16.0 / 9.0] { assert_eq!(min_width(&o(a)), 0.5, "{a}"); }
+        assert!((min_width(&o(2560.0 / 1080.0)) - 0.28125).abs() < 0.001 && (min_width(&o(32.0 / 9.0)) - 0.125).abs() < 0.001);
+        assert!(min_width(&[-455.0, 455.0, -192.0, 192.0, 0.0, 65536.0]) < 0.297, "the logo as recorded at 2560x1080");
+        assert_eq!(min_width(&[0.0; 6]), 0.5);
+    }
+
     #[test]
     fn lists_as_bblit() {
         let l = Lists::new();
@@ -671,6 +759,25 @@ mod tests {
         l.hud_scan(&s, false, true, 1.0, 0.75);
         assert_eq!(l.hud_anchor, vec![0, 0, 0]);
     }
+    /// the paused clock's counter at 21:9 (three digits): with the corrected HUD at the edge as while playing
+    #[test]
+    fn corrected_hud_edge_in_the_wide_view() {
+        let _one = crate::menumode::ONE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        use sim::features::{on, set, Feature::Ps1Hud};
+        let was = on(Ps1Hud);
+        let half = 240.0 * 21.5 / 9.0;   // 21:9 (1720 x 720)
+        let o = [-half, half, -240.0, 240.0, 0.0, 1.0];
+        let verts: Vec<BbVert> = (0..4).map(|k| BbVert { x: 140.0 + (k & 1) as f32 * 150.0, y: -200.0 + (k >> 1) as f32 * 40.0, tag: TAG_HUD3D, ..Default::default() }).collect();
+        let s = Snapshot { verts, prims: vec![BbPrim { first: 0, state: 0, nverts: 4 }], states: vec![BbState { ortho: o as [f64; 6], ..Default::default() }], ..Default::default() };
+        let mut l = Lists::new();
+        let mut at = |v: bool| { set(Ps1Hud, v); l.hud_scan(&s, true, true, 0.744, 0.558); l.hud_anchor[0] };
+        let got = (at(false), at(true));
+        let title = Snapshot { level: Some(0), ..s.clone() };
+        set(Ps1Hud, true);
+        assert!(corrected_hud(&s) && !corrected_hud(&title), "levels only");
+        set(Ps1Hud, was);
+        assert_eq!(got, (0, 2));
+    }
     #[test]
     fn fade_in_far_new_object() {
         let snap = |z: f32| Snapshot { verts: vec![BbVert { z, obj: 7, tag: TAG_BLOCK, ..Default::default() }; 3], prims: vec![BbPrim { first: 0, state: 0, nverts: 3 }], states: vec![Default::default()], overflow: false, ..Default::default() };
@@ -680,13 +787,32 @@ mod tests {
         f.scan(&snap(-3000.0), 100, 1, false, true, None, 1.0);   // seen at build 1, gone 2..99: new again at 100
         let v = BbVert { obj: 7, ..Default::default() };
         assert_eq!(f.fade(100, &v, true), 0.0);
-        f.scan(&snap(-3000.0), 102, 1, false, true, None, 1.0);   // missed 101: new again at 102
-        assert_eq!(f.fade(102, &v, true), 0.0);
-        f.scan(&snap(-3000.0), 103, 1, false, true, None, 1.0);
-        assert_eq!(f.fade(103, &v, true), 1.0 / 8.0);
+        f.scan(&snap(-3000.0), 102, 1, false, true, None, 1.0);   // missed 101: no newcomer, the fade-in goes on
+        assert_eq!(f.fade(102, &v, true), 2.0 / 8.0);
+        for b in 103..=130 { if b % 2 == 0 { f.scan(&snap(-3000.0), b, 1, false, true, None, 1.0); } }
+        assert!(f.fade(130, &v, true) >= 1.0, "blinking every second step: whole");
+        f.scan(&snap(-3000.0), 138, 1, false, true, None, 1.0);   // gone 131..137, 7 steps
+        assert!(f.fade(138, &v, true) >= 1.0);
+        f.scan(&snap(-3000.0), 147, 1, false, true, None, 1.0);   // gone 139..146, 8 steps: new again
+        assert_eq!(f.fade(147, &v, true), 0.0);
         // a near vertex in its first build: whole at once
         f.scan(&snap(-500.0), 200, 1, false, true, None, 1.0);
         assert_eq!(f.fade(200, &v, true), 1.0);
+    }
+    /// the title's frame keeps its own colours although title_scan did not find it; the room beside it gets the scene's brightness
+    #[test]
+    fn the_titles_frame_is_not_brightened() {
+        const T: u32 = 0xf00d_0001;
+        let v = |tex: u32| Snapshot { verts: vec![BbVert { z: -100.0, tag: TAG_ACTOR, obj: 5, rgba: 0xffff_ffff, ..Default::default() }; 4], prims: vec![BbPrim { first: 0, state: 0, nverts: 4 }],
+            states: vec![BbState { caps: CAP_TEXTURE, tex, ortho: [-320.0, 320.0, -240.0, 240.0, 0.0, 65536.0], ..Default::default() }], ..Default::default() };
+        let mark = |b: &Snapshot| {
+            let pair = |i: usize| (None, [b.verts[i].x, b.verts[i].y, b.verts[i].z]); let vm = |_: u32| -1i8;
+            let inp = UploadIn { pair: &pair, ka: None, kb: None, cam_cut: true, ghost_on: false, trans_mode: 1, fade_in: false, title_logo: 85, hud_k: 0.75, frame: 1.0, variant_mode: &vm, stream: false };
+            let mut up = Upload::default(); Lists::new().build(None, b, &FadeIn::default(), &inp, &mut up); up.verts[0].flags[2] };
+        crate::glhost::mark_panel_tex(T, true);
+        let got = (mark(&v(T)), mark(&v(T + 1)));
+        crate::glhost::mark_panel_tex(T, false);
+        assert_eq!(got, (1, 0));
     }
     #[test]
     fn build_lists_indices_and_commands() {
@@ -702,7 +828,7 @@ mod tests {
         let f = FadeIn::default();
         let pair = |i: usize| (None, [b.verts[i].x, b.verts[i].y, b.verts[i].z]);
         let vm = |_: u32| -1i8;
-        let inp = UploadIn { pair: &pair, ka: None, kb: None, cam_cut: true, ghost_on: true, trans_mode: 1, fade_in: true, title_logo: 85, hud_k: 0.75, frame: 1.0, variant_mode: &vm };
+        let inp = UploadIn { pair: &pair, ka: None, kb: None, cam_cut: true, ghost_on: true, trans_mode: 1, fade_in: true, title_logo: 85, hud_k: 0.75, frame: 1.0, variant_mode: &vm, stream: false };
         let mut up = Upload::default();
         l.build(None, &b, &f, &inp, &mut up);
         // list 3 first in the index buffer (lists 0, 1, 2 empty), then list 4
@@ -714,5 +840,29 @@ mod tests {
         assert_eq!(up.verts[8].flags[3], 2);
         // NDC of (40, 30) at ortho 640 x 480: (0.125, 0.125)
         assert_eq!(up.verts[3].pb, [0.125, 0.125, -1000.0]);
+    }
+    #[test]
+    fn stream_order_keeps_the_recorded_order() {
+        // block, shadow, actor, block: in stream order all four in list 3, in the order recorded; the shadow keeps its flag
+        let o = [-320.0, 320.0, -240.0, 240.0, 0.0, 65536.0];
+        let quad = |x: f32, tag: u8| (0..4).map(move |k| BbVert { x: x + (k & 1) as f32 * 40.0, y: (k >> 1) as f32 * 30.0, z: -1000.0, tag, obj: 3, local: k as u16, rgba: 0xffff_ffff, ..Default::default() });
+        let mut verts: Vec<BbVert> = quad(0.0, TAG_BLOCK).collect();
+        verts.extend(quad(-100.0, TAG_SHADOW));
+        verts.extend(quad(100.0, TAG_ACTOR));
+        verts.extend(quad(40.0, TAG_BLOCK));
+        let b = Snapshot { verts, prims: (0..4).map(|k| BbPrim { first: 4 * k, state: 0, nverts: 4 }).collect(),
+                           states: vec![BbState { ortho: o, ..Default::default() }], ..Default::default() };
+        let (l, f) = (Lists::new(), FadeIn::default());
+        let pair = |i: usize| (None, [b.verts[i].x, b.verts[i].y, b.verts[i].z]);
+        let vm = |_: u32| -1i8;
+        let inp = UploadIn { pair: &pair, ka: None, kb: None, cam_cut: true, ghost_on: true, trans_mode: 1, fade_in: true, title_logo: 85, hud_k: 0.75, frame: 1.0, variant_mode: &vm, stream: true };
+        let mut up = Upload::default();
+        l.build(None, &b, &f, &inp, &mut up);
+        assert!(up.cmds[1].is_empty() && up.cmds[4].is_empty());
+        let firsts: Vec<(u32, u32, u8)> = up.cmds[3].iter().map(|c| (c.first, c.count, c.trans)).collect();
+        assert_eq!(firsts, vec![(0, 6, 0), (6, 6, 1), (12, 12, 0)]);   // the actor and the last block share one command
+        let starts: Vec<u32> = up.idx.chunks(6).map(|q| q[0]).collect();
+        assert_eq!(starts, vec![0, 4, 8, 12]);
+        assert_eq!(up.verts[4].flags[3], 2);
     }
 }

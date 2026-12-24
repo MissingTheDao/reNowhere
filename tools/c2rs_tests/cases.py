@@ -40,3 +40,7 @@ CASES = [
  ("int t_fnegzero(int param_1) { float fVar1; fVar1 = (float)param_1 * (float)-1; if (fVar1 == (float)0) { return (int)((float)1 / fVar1) + 7; } return 9; }", [((0, ), 7), ((2, ), 9)]),
  ("int t_fround(int param_1,int param_2) { return (int)ROUND((float)param_1 / (float)param_2); }", [((5, 2), 2), ((7, 2), 4), ((-5, 2), -2), ((11, 4), 3)]),
 ]
+
+# per-case c2rs options (2026-12-17, as a2m's selftest OPTS): a case whose code needs a translator option gets it here.
+# A float compare needs an x87 NaN class since 41ee728; same classes as a2m's selftest (F: the compare is false on NaN).
+OPTS = {'t_fnan': ['--nanclass', '0=F,1=F'], 't_fnegzero': ['--nanclass', '0=F']}

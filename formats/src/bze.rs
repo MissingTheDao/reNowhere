@@ -15,18 +15,18 @@ pub struct Pack {
     pub version: u32,
     pub chunks: Vec<ChunkEntry>,
     pub checksum_ok: bool,
-    /// reGranwich packs only (the next port's game): the header word after the version (round numbers such as 200000 / 250000 in all 58 packs;
+    /// another game's packs only: the header word after the version (round numbers such as 200000 / 250000 in all 58 packs;
     /// not the file length; meaning not established yet)
     pub extra: Option<u32>,
 }
 
-/// The two games' pack headers: Lost in Time {version, n} then the table from byte 8; reGranwich (the next port's game)
+/// The two games' pack headers: Lost in Time {version, n} then the table from byte 8; another game on this engine
 /// {version, extra, n} then the table from byte 12 (checked 2026-11-30 on all 58 of its packs: chunks end at the file end, checksums
 /// match). Chunk data, alloc stepping and the checksum are the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
     LostInTime,
-    ReGranwich,
+    SizedHeader,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +72,7 @@ pub fn read_pack_as(data: &[u8], layout: Layout) -> Option<Pack> {
     let version = u32::from_le_bytes(data[0..4].try_into().ok()?);
     let (extra, table) = match layout {
         Layout::LostInTime => (None, 8usize),
-        Layout::ReGranwich => (Some(u32::from_le_bytes(data[4..8].try_into().ok()?)), 12usize),
+        Layout::SizedHeader => (Some(u32::from_le_bytes(data[4..8].try_into().ok()?)), 12usize),
     };
     let n = u32::from_le_bytes(data[table - 4..table].try_into().ok()?);
 
@@ -322,7 +322,7 @@ mod tests {
         data[20..24].copy_from_slice(&0x800u32.to_le_bytes());
         let sum: i32 = data[..0x7fc].iter().map(|&b| b as i8 as i32).sum();
         data[0x7fc..0x800].copy_from_slice(&sum.to_le_bytes());
-        let p = read_pack_as(&data, Layout::ReGranwich).unwrap();
+        let p = read_pack_as(&data, Layout::SizedHeader).unwrap();
         assert_eq!(p.extra, Some(250000));
         assert_eq!(p.chunks, vec![ChunkEntry { kind: 7, size: 16, alloc: 0x800, offset: SECTOR }]);
         assert!(p.checksum_ok);

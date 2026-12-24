@@ -72,10 +72,10 @@ The game is built on this computer by `tools/build_game.py`, which downloads pin
   `MISSING.txt` there names each file with its sha256 and official link.
 
 ## Frame and colours
-The launcher draws the same frame as the game's title and pause menus (user 2026-11-27: "match the game"): the
+The launcher draws the same frame as the game's title and pause menus (2026-11-27): the
 public-domain Cleland ornament `port4/render/assets/frame/cleland_768x446.rgba` (provenance and the release caveat in
 its README.txt), 9-slice with the game's proportions (border band 1/8 of the panel height), and the game's menu colours
-(gold 174,135,53; selection light gold 226,180,82; text grey 200,192,192; navy 0,0,13). The user's earlier frame retraces
+(gold 174,135,53; selection light gold 226,180,82; text grey 200,192,192; navy 0,0,13). Earlier frame retraces
 are no longer used (they stay in git history); the launcher writes nothing into the texture pack.
 
 ## Texture reading and upscaling
@@ -102,16 +102,21 @@ licence and offers Download (curl / curl.exe by argv, `--proto =https`, pinned c
 sha256 `36a340b5…bcbc` checked, then renamed), Choose file (same check) or Skip. Public release: licence question open
 (NEEDS USER).
 
-## Windows notes (not tested yet; N150)
-- Build: `cargo build --release -p launcher -p texdump` and `cargo build --release -p render --example rplay`; ship
-  `renowhere.exe`, `rplay.exe` renamed `renowhere-game.exe`, `renowhere-texdump.exe`, and `SDL3.dll` in one folder (sdl3-sys links SDL3
-  dynamically, as the N150 rplay builds do). No installer: a zip.
-- Data goes to `%APPDATA%\renowhere`; the file and folder pickers are the native Windows dialogs (SDL3).
+## Windows notes (tested on Windows 11 and stock Wine, 0.4.0)
+- The release package is built on Linux by `tools/release_windows.sh` (x86_64-pc-windows-gnu with mingw; SDL3 built from
+  source and linked into the exe, so there is no SDL3.dll; no Visual C++ runtime needed). Only `renowhere.exe` ships; the
+  game itself is built on the player's machine (`renowhere-game.exe`).
+- **"Windows protected your PC" (SmartScreen):** the launcher is not code-signed, so Windows may warn the first time you start
+  a downloaded copy. Choose "More info", then "Run anyway". Check the file first if you like: right-click, Properties,
+  Details shows "reNowhere launcher" and the version; the release notes list each file's SHA-256.
+- No console window: the launcher and the game are Windows GUI programs. Their messages go to `launcher.log` in the data
+  folder (the previous run's in `launcher.prev.log`); started from a terminal, they print there instead.
+- Downloads (Python for the build, the optional upscale model) and unpacking are built in (WinHTTP and an own zip reader):
+  no System32 `curl.exe` / `tar.exe` needed, so it also runs under stock Wine.
+- Nothing is created directly under `C:\`: a data folder whose path the build tools cannot use (spaces or non-ASCII
+  letters) gets its build files under `%LOCALAPPDATA%\reNowhere\build-<hash>` (or `%ProgramData%` when the user name
+  itself is not plain).
 - A mounted ISO (double-click in Explorer) is a drive letter: "Disc folder…" on `E:\` works as well as the image.
-- Check on the N150: the DPI-aware window (SDL_WINDOW_HIGH_PIXEL_DENSITY), the dialogs, the title capture window,
-  and that `renowhere-game.exe` finds `../run/game/bin/bugs.exe` from `work\` (the GAMEDIR change makes this moot).
-- The game's console window: build the game with the Windows GUI subsystem for a release, or the launcher should
-  start it with `CREATE_NO_WINDOW` (not done yet).
 
 ## Development
 - `renowhere --make-manifest <iso> "<name>"` prints a `Disc` entry for `src/manifest.rs`.

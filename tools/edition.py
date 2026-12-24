@@ -100,7 +100,7 @@ def translate_list(src, dst, m):
                 raise SystemExit('%s: %s has no counterpart in this edition' % (os.path.basename(src), f[0]))
             line = '%08x' % e + line[8:]
         out.append(line)
-    with open(dst, 'w', newline='\n') as f:
+    with open(dst, 'w', encoding='utf-8', newline='\n') as f:
         f.write(''.join(out))
 
 

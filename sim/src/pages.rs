@@ -6,6 +6,9 @@ use std::sync::Arc;
 pub const PAGE: usize = 4096;
 /// diagnostics: copy-on-write page copies so far (shared page written)
 pub static COW_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// test aid: the same count for this thread only (COW_COPIES is shared by every test running in parallel)
+#[cfg(test)]
+thread_local! { pub(crate) static COW_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
 
 #[derive(Default)]
 pub struct Pages {
@@ -61,11 +64,21 @@ impl Pages {
             unsafe { &mut *(Arc::as_ptr(&self.pages[i]) as *mut [u8; PAGE]) }
         } else {
             self.owned[i].set(true);
-            if Arc::strong_count(&self.pages[i]) > 1 { COW_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+            if Arc::strong_count(&self.pages[i]) > 1 { COW_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); #[cfg(test)] COW_THREAD.with(|c| c.set(c.get() + 1)); }
             Arc::make_mut(&mut self.pages[i])
         }
     }
 
+    /// page `i`'s bytes (the Mem fast path, MEMFAST; perf04 2026-12-18): the caller found `i` through Mem's page table
+    #[inline(always)]
+    pub(crate) fn page_bytes(&self, i: usize) -> &[u8; PAGE] { &self.pages[i] }
+    /// page `i`'s bytes for writing, through the copy-on-write rule of page_mut (the Mem fast path)
+    #[inline(always)]
+    pub(crate) fn page_bytes_mut(&mut self, i: usize) -> &mut [u8; PAGE] { self.page_mut(i) }
+    /// parity diagnostic (FINDINGS.md P1): (len, page count, page vector address)
+    pub fn header(&self) -> (usize, usize, usize) { (self.len, self.pages.len(), self.pages.as_ptr() as usize) }
+
+    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
@@ -74,15 +87,19 @@ impl Pages {
         self.len == 0
     }
 
+    #[inline]
     pub fn get(&self, i: usize) -> u8 {
         if i >= self.len {
-            panic!("index out of bounds: {} >= {}", i, self.len);
+            // FINDINGS.md P1: the length read again, and the header, for a transient change (panic path only)
+            let l2 = unsafe { std::ptr::read_volatile(&self.len) };
+            panic!("index out of bounds: {} >= {} (P1: len reread {:#x}, pages {} at {:p}, thread {:?})", i, self.len, l2, self.pages.len(), self.pages.as_ptr(), std::thread::current().name());
         }
         let page_index = i / PAGE;
         let offset = i % PAGE;
         self.pages[page_index][offset]
     }
 
+    #[inline]
     pub fn set(&mut self, i: usize, v: u8) {
         if i >= self.len {
             panic!("index out of bounds: {} >= {}", i, self.len);
@@ -92,6 +109,7 @@ impl Pages {
         self.page_mut(page_index)[offset] = v;
     }
 
+    #[inline]
     pub fn read<const N: usize>(&self, off: usize) -> [u8; N] {
         if off + N > self.len {
             panic!("read out of bounds: {} + {} > {}", off, N, self.len);
@@ -113,6 +131,7 @@ impl Pages {
         }
     }
 
+    #[inline]
     pub fn write(&mut self, off: usize, bytes: &[u8]) {
         if off + bytes.len() > self.len {
             panic!("write out of bounds: {} + {} > {}", off, bytes.len(), self.len);
@@ -277,5 +296,28 @@ mod tests {
         let mut pages3 = Pages::zeroed(4096);
         pages3.set(0, 1);
         assert_ne!(pages1, pages3);
+    }
+
+    #[test]
+    fn cow_model_fuzz() {
+        // random clone / write / drop / replace sequences over several Pages against plain Vec<u8> models; the fast path's
+        // copy-on-write must keep every copy's bytes (a write reaching a shared page would change another copy)
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
+        let len = 5 * PAGE + 123;
+        let mut ps: Vec<Pages> = vec![Pages::zeroed(len)];
+        let mut ms: Vec<Vec<u8>> = vec![vec![0u8; len]];
+        for step in 0..200_000 {
+            let k = rnd(ps.len());
+            match rnd(10) {
+                0 if ps.len() < 8 => { let c = ps[k].clone(); ps.push(c); ms.push(ms[k].clone()); }
+                1 if ps.len() > 1 => { ps.swap_remove(k); ms.swap_remove(k); }
+                2 => { let mut c = ps[k].clone(); let off = rnd(len); c.set(off, 7); ps[k] = c; ms[k][off] = 7; }
+                3 => { let off = rnd(len - 8); let b = [rnd(256) as u8; 8]; ps[k].write(off, &b); ms[k][off..off + 8].copy_from_slice(&b); }
+                _ => { let off = rnd(len); let v = rnd(256) as u8; ps[k].set(off, v); ms[k][off] = v; }
+            }
+            if step % 997 == 0 { for (p, m) in ps.iter().zip(&ms) { assert_eq!(&p.to_vec(), m, "step {step}"); } }
+        }
+        for (p, m) in ps.iter().zip(&ms) { assert_eq!(&p.to_vec(), m); }
     }
 }

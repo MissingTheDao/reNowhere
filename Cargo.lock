@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "a2m-x87"
+version = "0.1.0"
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -414,6 +418,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 name = "launcher"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "fontdue",
  "formats",
  "sdl3-sys",
@@ -776,12 +781,14 @@ dependencies = [
 name = "render"
 version = "0.1.0"
 dependencies = [
+ "a2m-x87",
  "fontdue",
  "formats",
  "libc",
  "log",
  "retro-audio",
  "retro-gl11",
+ "retro-menu",
  "retro-sdl",
  "retro-wgpu",
  "sdl3-sys",
@@ -809,6 +816,10 @@ source = "git+https://github.com/MissingTheDao/retro-gl11?rev=6a85754c0c36812d8b
 dependencies = [
  "retro-wgpu",
 ]
+
+[[package]]
+name = "retro-menu"
+version = "0.2.0"
 
 [[package]]
 name = "retro-sdl"

@@ -105,10 +105,10 @@ class TestOwnTools(unittest.TestCase):
         fake_run = FakeRun()
         ghidra_dir = os.path.join(self.temp_dir, 'ghidra')
         os.makedirs(os.path.join(ghidra_dir, 'Ghidra'))
-        with open(os.path.join(ghidra_dir, 'Ghidra', 'application.properties'), 'w') as f:
+        with open(os.path.join(ghidra_dir, 'Ghidra', 'application.properties'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('application.version=12.2')
         os.makedirs(os.path.join(ghidra_dir, 'support'))
-        with open(os.path.join(ghidra_dir, 'support', 'analyzeHeadless'), 'w') as f:
+        with open(os.path.join(ghidra_dir, 'support', 'analyzeHeadless'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('')
         result = own_tools.check('ghidra', ghidra_dir, PINS, 'linux', fake_run)
         self.assertEqual(result.status, 'ok')
@@ -121,13 +121,13 @@ class TestOwnTools(unittest.TestCase):
         self.assertEqual((result.status, result.root), ('ok', ghidra_dir))
 
         # a property 'application.version.extra=9' line before the real one is not taken as the version.
-        with open(os.path.join(ghidra_dir, 'Ghidra', 'application.properties'), 'w') as f:
+        with open(os.path.join(ghidra_dir, 'Ghidra', 'application.properties'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('application.version.extra=9\napplication.version=12.2')
         result = own_tools.check('ghidra', ghidra_dir, PINS, 'linux', fake_run)
         self.assertEqual(result.version, '12.2')
 
         # version 12.1 -> warn
-        with open(os.path.join(ghidra_dir, 'Ghidra', 'application.properties'), 'w') as f:
+        with open(os.path.join(ghidra_dir, 'Ghidra', 'application.properties'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('application.version=12.1')
         result = own_tools.check('ghidra', ghidra_dir, PINS, 'linux', fake_run)
         self.assertEqual(result.status, 'warn')
@@ -151,9 +151,9 @@ class TestOwnTools(unittest.TestCase):
         fake_run = FakeRun()
         java_dir = os.path.join(self.temp_dir, 'jdk-linux')
         os.makedirs(os.path.join(java_dir, 'bin'))
-        with open(os.path.join(java_dir, 'bin', 'java'), 'w') as f:
+        with open(os.path.join(java_dir, 'bin', 'java'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('')
-        with open(os.path.join(java_dir, 'release'), 'w') as f:
+        with open(os.path.join(java_dir, 'release'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('JAVA_VERSION="25.0.5.1"')
         result = own_tools.check('java', java_dir, PINS, 'linux', fake_run)
         self.assertEqual(result.status, 'ok')
@@ -173,14 +173,14 @@ class TestOwnTools(unittest.TestCase):
         self.assertEqual(result.version, '26.0.1')
 
         # release JAVA_VERSION="21.0.2" -> error containing 'too old'
-        with open(os.path.join(java_dir, 'release'), 'w') as f:
+        with open(os.path.join(java_dir, 'release'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('JAVA_VERSION="21.0.2"')
         result = own_tools.check('java', java_dir, PINS, 'linux', fake_run)
         self.assertEqual(result.status, 'error')
         self.assertIn('too old', result.text)
 
         # release JAVA_VERSION="1.8.0_392" -> error (major 8)
-        with open(os.path.join(java_dir, 'release'), 'w') as f:
+        with open(os.path.join(java_dir, 'release'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('JAVA_VERSION="1.8.0_392"')
         result = own_tools.check('java', java_dir, PINS, 'linux', fake_run)
         self.assertEqual(result.status, 'error')
@@ -192,11 +192,11 @@ class TestOwnTools(unittest.TestCase):
         rust_dir = os.path.join(self.temp_dir, 'rustup-linux')
         os.makedirs(os.path.join(rust_dir, 'bin'))
         os.makedirs(os.path.join(rust_dir, 'lib', 'rustlib', 'x86_64-unknown-linux-gnu', 'bin'))
-        with open(os.path.join(rust_dir, 'bin', 'rustc'), 'w') as f:
+        with open(os.path.join(rust_dir, 'bin', 'rustc'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('')
-        with open(os.path.join(rust_dir, 'bin', 'cargo'), 'w') as f:
+        with open(os.path.join(rust_dir, 'bin', 'cargo'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('')
-        with open(os.path.join(rust_dir, 'lib', 'rustlib', 'x86_64-unknown-linux-gnu', 'bin', 'llvm-objdump'), 'w') as f:
+        with open(os.path.join(rust_dir, 'lib', 'rustlib', 'x86_64-unknown-linux-gnu', 'bin', 'llvm-objdump'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('')
         result = own_tools.check('rust', rust_dir, PINS, 'linux', fake_run)
         self.assertEqual(result.status, 'ok')
@@ -240,7 +240,7 @@ class TestOwnTools(unittest.TestCase):
         fake_run = FakeRun()
         python_dir = os.path.join(self.temp_dir, 'python-windows')
         os.makedirs(python_dir)
-        with open(os.path.join(python_dir, 'python.exe'), 'w') as f:
+        with open(os.path.join(python_dir, 'python.exe'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('')
         fake_run.return_values['python'] = {'cmd': 'python', 'returncode': 0, 'stdout': 'Python 3.13.17', 'stderr': ''}
         result = own_tools.check('python', python_dir, PINS, 'windows', fake_run)
@@ -267,7 +267,7 @@ class TestOwnTools(unittest.TestCase):
         # cmake: bin/cmake.exe, stdout 'cmake version 4.5.1\n\nCMake suite...' -> ok
         cmake_dir = os.path.join(self.temp_dir, 'cmake-windows')
         os.makedirs(os.path.join(cmake_dir, 'bin'))
-        with open(os.path.join(cmake_dir, 'bin', 'cmake.exe'), 'w') as f:
+        with open(os.path.join(cmake_dir, 'bin', 'cmake.exe'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('')
         fake_run.return_values['cmake'] = {'cmd': 'cmake', 'returncode': 0, 'stdout': 'cmake version 4.5.1\n\nCMake suite...', 'stderr': ''}
         result = own_tools.check('cmake', cmake_dir, PINS, 'windows', fake_run)
@@ -283,7 +283,7 @@ class TestOwnTools(unittest.TestCase):
         # llvm-mingw: bin/x86_64-w64-mingw32-clang.exe, stdout 'clang version 21.1.6 (https://github.com/llvm/llvm-project ...)'
         llvm_dir = os.path.join(self.temp_dir, 'llvm-mingw')
         os.makedirs(os.path.join(llvm_dir, 'bin'))
-        with open(os.path.join(llvm_dir, 'bin', 'x86_64-w64-mingw32-clang.exe'), 'w') as f:
+        with open(os.path.join(llvm_dir, 'bin', 'x86_64-w64-mingw32-clang.exe'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('')
         fake_run.return_values['clang'] = {'cmd': 'clang', 'returncode': 0, 'stdout': 'clang version 21.1.6 (https://github.com/llvm/llvm-project ...)', 'stderr': ''}
         result = own_tools.check('llvm-mingw', llvm_dir, PINS, 'windows', fake_run)
@@ -294,10 +294,10 @@ class TestOwnTools(unittest.TestCase):
         # ghidra on windows needs support/analyzeHeadless.bat (with only analyzeHeadless without .bat -> error).
         ghidra_dir = os.path.join(self.temp_dir, 'ghidra')
         os.makedirs(os.path.join(ghidra_dir, 'Ghidra'))
-        with open(os.path.join(ghidra_dir, 'Ghidra', 'application.properties'), 'w') as f:
+        with open(os.path.join(ghidra_dir, 'Ghidra', 'application.properties'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('application.version=12.2')
         os.makedirs(os.path.join(ghidra_dir, 'support'))
-        with open(os.path.join(ghidra_dir, 'support', 'analyzeHeadless'), 'w') as f:
+        with open(os.path.join(ghidra_dir, 'support', 'analyzeHeadless'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('')
         fake_run = FakeRun()
         result = own_tools.check('ghidra', ghidra_dir, PINS, 'windows', fake_run)
@@ -313,16 +313,16 @@ class TestOwnTools(unittest.TestCase):
         fake_run = FakeRun()
         rust_dir = os.path.join(self.temp_dir, 'rustup-linux')
         os.makedirs(os.path.join(rust_dir, 'bin'))
-        with open(os.path.join(rust_dir, 'bin', 'rustc'), 'w') as f:
+        with open(os.path.join(rust_dir, 'bin', 'rustc'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('')
-        with open(os.path.join(rust_dir, 'bin', 'cargo'), 'w') as f:
+        with open(os.path.join(rust_dir, 'bin', 'cargo'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('')
         ghidra_dir = os.path.join(self.temp_dir, 'ghidra')
         os.makedirs(os.path.join(ghidra_dir, 'Ghidra'))
-        with open(os.path.join(ghidra_dir, 'Ghidra', 'application.properties'), 'w') as f:
+        with open(os.path.join(ghidra_dir, 'Ghidra', 'application.properties'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('application.version=12.2')
         os.makedirs(os.path.join(ghidra_dir, 'support'))
-        with open(os.path.join(ghidra_dir, 'support', 'analyzeHeadless'), 'w') as f:
+        with open(os.path.join(ghidra_dir, 'support', 'analyzeHeadless'), 'w', newline='\n', encoding='utf-8') as f:
             f.write('')
         own = {'rust': rust_dir, 'ghidra': ghidra_dir}
         result = own_tools.check_all(own, PINS, 'linux', fake_run)

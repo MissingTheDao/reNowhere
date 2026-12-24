@@ -145,8 +145,7 @@ pub trait OutsideB: Outside {
     }
     /// `memmove(dst, src, n)` / `memcpy` (0x451a90): a plain copy in Mem (overlap-safe); returns dst.
     fn mem_move(&mut self, mem: &mut Mem, dst: u32, src: u32, n: u32) -> u32 {
-        let tmp: Vec<u8> = (0..n).map(|i| mem.u8(src.wrapping_add(i))).collect();
-        for (i, b) in tmp.into_iter().enumerate() { mem.set_u8(dst.wrapping_add(i as u32), b); }
+        mem.move_bytes(dst, src, n);   // byte by byte (the taint copy rule sees each byte's copy)
         dst
     }
     // native boot (2026-11-24, step4/BOOT_GEN.md): the C runtime and Win32 init the boot calls. Defaults: inert.

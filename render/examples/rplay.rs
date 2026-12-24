@@ -1,3 +1,6 @@
+// release builds on Windows are GUI programs (no console window; Coordinator 2026-12-19): started from a terminal they attach to
+// its console (below), started by the launcher they write into the launcher's log (inherited stdio)
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! rplay: real-time native player (step4/REALTIME_HOST.md). Drafted by the local model from
 //! tools/ai_specs/rplay_rs.md.
 use std::cell::RefCell;
@@ -11,41 +14,100 @@ use render::{glhost::GlHost, renderhost::RenderHost};
 /// PRESENTLOG=1 (diagnostic, 2026-12-02): wgpu's own lines about the surface (the present mode it resolved from
 /// AutoVsync / AutoNoVsync, the configuration), which it writes only through the `log` crate
 struct PresentLog;
+/// FRAMECSV (diagnostic, player report P1 2026-12-05): wgpu-core's own api_log lines counted per kind (render pipelines,
+/// textures, texture writes, shader modules), read and reset per presented frame
+/// the game thread's main-loop call count (the recordings' step), for STEPSHOT on the render thread
+static STEP_NOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// STEPSHOT=<dir>:<from>-<to>/<every>[,<from>-<to>/<every>...] (test aid, player report P4/P6 2026-12-05): the BBLIT frame
+/// read back once the game step reaches each target (from, from + every, ... up to to), as <dir>/step_<step>.rgba + .txt
+fn stepshot_due() -> Option<(String, u32)> {
+    let v = sim::env_var!("STEPSHOT").ok()?; let (d, l) = v.split_once(':')?;
+    let k = STEP_NOW.load(std::sync::atomic::Ordering::Relaxed);
+    thread_local! { static NEXT: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    let ranges: Vec<(u32, u32, u32)> = l.split(',').filter_map(|r| { let (a, e) = r.split_once('/')?; let (f, t) = a.split_once('-')?; Some((f.parse().ok()?, t.parse().ok()?, e.parse::<u32>().ok()?.max(1))) }).collect();
+    NEXT.with(|n| { let mut n = n.borrow_mut(); if n.len() != ranges.len() { *n = ranges.iter().map(|r| r.0).collect(); }
+        for (i, r) in ranges.iter().enumerate() { if n[i] <= r.1 && k >= n[i] { while n[i] <= k { n[i] += r.2; } return Some((d.to_string(), k)); } }
+        None })
+}
+static WGPU_EV: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+static PRESENTLOG_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 impl log::Log for PresentLog {
-    fn enabled(&self, m: &log::Metadata) -> bool { m.target().starts_with("wgpu") }
+    // the level-entry summary counts wgpu-core's api_log lines always (device and queue calls only, so the other trace
+    // lines are not formatted); PRESENTLOG takes every wgpu line
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        let t = m.target();
+        t.starts_with("wgpu_core::device::global") || t.starts_with("wgpu_core::device::queue") || (PRESENTLOG_ON.load(std::sync::atomic::Ordering::Relaxed) && t.starts_with("wgpu"))
+    }
     fn log(&self, r: &log::Record) {
         if !self.enabled(r.metadata()) { return; }
         let t = r.args().to_string();
-        if t.contains("present") || t.contains("surface") || t.contains("Surface") { eprintln!("[presentlog] {}: {t}", r.target()); }
+        {
+            let k = if t.starts_with("Device::create_render_pipeline") { Some(0) } else if t.starts_with("Device::create_texture") { Some(1) }
+                else if t.starts_with("Queue::write_texture") { Some(2) } else if t.starts_with("Device::create_shader_module") { Some(3) } else { None };
+            if let Some(k) = k { WGPU_EV[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        }
+        if PRESENTLOG_ON.load(std::sync::atomic::Ordering::Relaxed) && (t.contains("present") || t.contains("surface") || t.contains("Surface")) { eprintln!("[presentlog] {}: {t}", r.target()); }
     }
     fn flush(&self) {}
 }
 static PRESENT_LOG: PresentLog = PresentLog;
 fn main() {
-    if sim::env_var!("PRESENTLOG").is_ok() && log::set_logger(&PRESENT_LOG).is_ok() { log::set_max_level(log::LevelFilter::Trace); }
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        #[link(name = "kernel32")] extern "system" { fn AttachConsole(pid: u32) -> i32; }
+        unsafe { AttachConsole(u32::MAX); }   // ATTACH_PARENT_PROCESS: a terminal's console, if started from one
+    }
+    PRESENTLOG_ON.store(sim::env_var!("PRESENTLOG").is_ok(), std::sync::atomic::Ordering::Relaxed);
+    // NOWGPULOG=1 (diagnostic, for measuring only): no logger, so the wgpu log macros stay off: the logger's cost is measured
+    // against this. It also zeroes the [levelentry] pipelines/textures/texture writes/shaders counters, which come from this logger
+    if sim::env_var!("NOWGPULOG").is_err() && log::set_logger(&PRESENT_LOG).is_ok() { log::set_max_level(log::LevelFilter::Trace); }
     // PLAN 7d: port.cfg in the save folder fills the option variables not set in the environment (first, before threads)
     // the toggles: ENHANCE=0 (tests) keeps the original for everything; otherwise the settings fill them (presets)
     let player = sim::env_var!("ENHANCE").as_deref() != Ok("0");
     sim::features::boot(player);
     let _settings = render::settings::apply_boot();
+    // SETTINGSCHECK=1 (parity preflight, 2026-12-07): the effective features of this pass's saves and recording, then exit
+    // (no window, no game): the menu mask rows need font_texts off
+    if sim::env_var!("SETTINGSCHECK").is_ok() {
+        println!("settings: font_texts={} font_menus={}", sim::features::on(sim::features::Feature::FontTexts) as u8, sim::features::on(sim::features::Feature::FontMenus) as u8);
+        // the window the pass would open (A/B still set's capture guard, perf04 2026-12-17: a capture never goes fullscreen)
+        println!("window: fullscreen={} size={}x{} bbgpu={} preset={}", (sim::env_var!("FULLSCREEN").as_deref() == Ok("1")) as u8,
+            sim::env_var!("WIN_W").unwrap_or_default(), sim::env_var!("WIN_H").unwrap_or_default(), sim::env_var!("BBGPU").unwrap_or_default(), sim::env_var!("PRESET").unwrap_or_default());
+        return;
+    }
     if !player { sim::features::boot(false); }
     render::menuhost::LAYOUT.store(_settings.button_layout & 3, std::sync::atomic::Ordering::Relaxed);   // the button layout (port.cfg)
     render::glhost::PS1.store(sim::env_var!("PRESET").as_deref() == Ok("ps1"), std::sync::atomic::Ordering::Relaxed);   // PLAN 7c
+    render::langscreen::detect(std::path::Path::new(&sim::env_var!("GAMEDIR").unwrap_or("../run/game/bin".into())));
     let a: Vec<String> = std::env::args().collect();
     // review fix (Claude): the documented defaults
     // argv: [<recording.rnsc>] [<command line>]. With a recording the machine profile is its step-0 record (tests,
     // replays: byte-identical boots); without one it is built from this machine (release; advisor 2026-11-27)
     let rec_path = a.get(1).filter(|p| p.ends_with(".rnsc")).cloned();
-    let mut cmdline = a.get(if rec_path.is_some() { 2 } else { 1 }).cloned().unwrap_or("bugs.exe /B04 /OPENGL /no_skip".into());
+    let mut cmdline = a.get(if rec_path.is_some() { 2 } else { 1 }).cloned().unwrap_or_else(|| if render::langscreen::europe() { "bugs.exe /OPENGL".into() } else { "bugs.exe /B04 /OPENGL /no_skip".into() });
+    // the original's developer palette tool (finding 20, 2026-12-07): /PAL, /pal, /PAL:<name> and /? (substring matches, as the
+    // exe's parser 0x408f70 finds them) switch on the non-GL software-palette / inverse-map builder, which the port does not
+    // translate (its generated path panics); the switches are dropped before the game sees them
+    {
+        let keep: Vec<&str> = cmdline.split(' ').filter(|w| !(w.contains("/PAL") || w.contains("/pal") || w.contains("/?"))).collect();
+        if keep.len() != cmdline.split(' ').count() {
+            eprintln!("command line: the palette tool mode (/PAL, /pal, /PAL:<name>, /?) is not supported; switch dropped");
+            cmdline = keep.join(" ");
+        }
+    }
     // the language screen (hand-written 2026-11-30): when it is due (settings: Original never, Modern the first start,
     // the PS1 look every start) and the launcher converted LANGUAGE.BZE from the player's PS1 disc, the game starts
     // without its level argument: the exe then loads level 2, the PS1's language screen, and the title after it
     {
         let game = std::path::PathBuf::from(sim::env_var!("GAMEDIR").unwrap_or("../run/game/bin".into())).parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let saved = render::settings::saves_dir().is_some_and(|d| d.join("config.pc").is_file());
-        if game.join("ps1lang").join("language.bze").is_file() && _settings.language_screen_due(saved) {
+        if game.join("ps1lang").join("language.bze").is_file() && render::langscreen::ps1_screen(&cmdline, render::langscreen::europe(), _settings.language_screen_due(saved)) {
             cmdline = cmdline.split(' ').filter(|w| !(w.len() >= 2 && w[..2].eq_ignore_ascii_case("/b"))).collect::<Vec<_>>().join(" ");
             eprintln!("language screen: {cmdline}");
+        } else {
+            // the Europe edition's start without a level: the port's own screen, then the title (render::langscreen)
+            let (c, show) = render::langscreen::plain_start(&cmdline, render::langscreen::europe(), _settings.start_language_due(saved));
+            cmdline = c; render::langscreen::DUE.store(show, std::sync::atomic::Ordering::Relaxed);
         }
     }
     let pad = vec![];
@@ -77,7 +139,9 @@ fn main() {
     // boot's clock reads (DirectSound cursor, the pacer's first deadline) came from the live clock and every replay began
     // from a slightly different state)
     if sim::env_var!("PADREC").is_ok() { render::sdlwin::clock_record(); }
-    if let Ok(p) = sim::env_var!("PADPLAY") { if let Ok(c) = std::fs::read(format!("{p}.clk")) { eprintln!("clock log {p}.clk: {} bytes", c.len()); render::sdlwin::clock_play(c); } }
+    // PADPLAY + PADREC (lane 2, DM 2026-12-06): the source's inputs replayed on the live clock and recorded as a new
+    // recording; its own clock log is not replayed
+    if let (Ok(p), Err(_)) = (sim::env_var!("PADPLAY"), sim::env_var!("PADREC")) { if let Ok(c) = std::fs::read(format!("{p}.clk")) { eprintln!("clock log {p}.clk: {} bytes", c.len()); render::sdlwin::clock_play(c); } }
     // port.cfg fullscreen (PLAN 7d resolution switch): the saved resolution as the display mode
     if sim::env_var!("FULLSCREEN").as_deref() == Ok("1") { render::sdlwin::with(|win| win.set_resolution(w as u32, h as u32, true)); }
     // VPAD=1 (test aid, hand-written 2026-11-24): an in-process virtual SDL gamepad holding the right stick to the right
@@ -90,14 +154,21 @@ fn main() {
     // two threads (step4/HIRES_HFR.md stage 3, Advisor 2026-11-24; with HFR=1, THREADS=0 = one thread): this thread runs
     // the game and sends its GL output and per-step snapshots; the render thread owns the renderer and draws the
     // in-between frames continuously
-    // default on since 2026-11-24 (user: "smooth"); HFR=0 = the original 30 fps drawing
-    // HFR (threaded in-between frames) is OFF by default since 2026-11-24 (user: single-threaded "much much better"; advisor:
+    // default on since 2026-11-24; HFR=0 = the original 30 fps drawing
+    // HFR (threaded in-between frames) is OFF by default since 2026-11-24 (single-threaded looks better; advisor:
     // the per-display-frame re-prep decides visibility at blended cameras; to be rebuilt as tick-vertex interpolation): HFR=1 on
     let hfr = sim::env_var!("HFR").ok().as_deref() == Some("1") && sim::env_var!("WIDE").ok().as_deref() != Some("0");
     // HFR2=1 (rebuild, 2026-11-24): the game thread draws each step normally with its GL in recorder mode; the render thread
     // replays the newest step and blends matched vertices from the previous one (step4/HIRES_HFR.md "HFR rebuild")
-    let hfr2 = sim::env_var!("HFR2").as_deref() != Ok("0") && !hfr;   // default on since the user's check 2026-11-24 ("very smooth")
-    let threaded = (hfr || hfr2) && sim::env_var!("THREADS").ok().as_deref() != Some("0");
+    // the render thread draws 3D only from BBLIT's snapshots (BBGPU=1): without them it showed the last plain frame for
+    // the whole run (player report P3, 2026-12-05), so HFR2 needs BBGPU (settings::Toggles::effective exports it so)
+    let hfr2 = sim::env_var!("HFR2").as_deref() != Ok("0") && !hfr && render::glhost::BBGPU.load(std::sync::atomic::Ordering::Relaxed);   // default on since the check of 2026-11-24
+    // NORENDER=1 (parity tool, 2026-12-09; DIAG): no renderer and no render thread; the game thread's GL output is
+    // dropped (GlHost without a renderer or sink). A CPU-only port pass for the step hashes, taint and states; frame
+    // captures (FRAMESTEPS) need a renderer and are refused. Use with SDL_VIDEODRIVER=dummy/offscreen.
+    let norender = sim::env_var!("NORENDER").as_deref() == Ok("1");
+    if norender && sim::env_var!("FRAMESTEPS").is_ok() { panic!("NORENDER=1 has no renderer: FRAMESTEPS cannot capture frames"); }
+    let threaded = !norender && (hfr || hfr2) && sim::env_var!("THREADS").ok().as_deref() != Some("0");
     let wide0: Option<(u32, u32, u32)> = match sim::env_var!("WIDE").ok().as_deref() {
         Some("0") => None,
         Some(v) => { let n: Vec<u32> = v.split(',').filter_map(|x| x.parse().ok()).collect(); (n.len() == 3).then(|| (n[0], n[1], n[2])) }
@@ -113,11 +184,15 @@ fn main() {
         let h2 = SendHandles(handles);
         let slots2 = slots.clone();
         let hz = render::sdlwin::with(|win| win.display_hz()).unwrap_or(0);   // the display's rate (the pacer derives its own)
+        RENDER_LIVE.store(true, std::sync::atomic::Ordering::SeqCst);
         render_join = Some(std::thread::spawn(move || render_thread(h2, w as u32, h as u32, slots2, wide0, grx, crx, hz)));
+        GlHost::new(&slots, None)
+    } else if norender {
+        eprintln!("[renderer] none (NORENDER=1)");
         GlHost::new(&slots, None)
     } else {
         let mut r = unsafe { open_renderer(handles, w as u32, h as u32, true) };
-        apply_aa(&mut r);
+        render::bbframe::apply_aa(&mut r);
         GlHost::new(&slots, Some(r))
     };
     gl.capture = false;
@@ -132,7 +207,13 @@ fn main() {
     host.io.win = Some((w as u32, h as u32));
     if sim::env_var!("HUDEDGES").is_ok() { host.io.hud_edges = Some(()); }   // widescreen HUD at the edges (option)
     // speed: the harness hooks of every memory access are not used by the player (MEMHOOKS=1 keeps them)
-    if sim::env_var!("MEMHOOKS").is_err() { sim::mem::MEM_HOOKS.store(false, std::sync::atomic::Ordering::Relaxed); }
+    // TAINTCHECK=1 (parity runner, 2026-12-07): the taint check armed from the boot on (sim::taint: TAINTOUT, STALEOUT,
+    // STALERANGES, TAINTALLOW); it needs the hooks
+    if sim::env_var!("TAINTCHECK").as_deref() == Ok("1") { mem.set_tracked(true); sim::taint::arm_check(); }
+    else if sim::env_var!("MEMHOOKS").is_err() { sim::taint::set_hooks(false); }
+    // STAMPWATCH=<file> (DM 2026-12-15, pin move item 6): stamp-slot reader watch; turns the hooks on after the line above
+    sim::stampwatch::arm();
+    sim::sitehits::arm();   // SITEHITS=<file> SITEHITS_SITES=<tsv>: RT open-site hit counts (diagnostic, off by default)
     if hfr2 && threaded { host.gl.rec_mode = true; }
     host.io.gen_pacer = true;
     host.io.gen_sound = sim::env_var!("NOSOUND").is_err();
@@ -154,6 +235,7 @@ fn main() {
         eprintln!("saves: {}", d.display());
         host.io.save_dir = Some(d);
     }
+    if let Some(c) = ctl_tx.clone() { render::langscreen::RESIZE.with(|f| *f.borrow_mut() = Some(Box::new(move |w, h| { let _ = c.send(Ctl::Surface(w, h)); }))); }
     let r = host.boot(&mut mem, &prof, &cmdline);
     eprintln!("boot -> {r:#x} cow {}", sim::pages::COW_COPIES.load(std::sync::atomic::Ordering::Relaxed));
     if r == 0 {
@@ -165,9 +247,9 @@ fn main() {
         close_window(host);
         std::process::exit(if closed { 0 } else { 1 });
     }
-    // PADREC=<file> / PADPLAY=<file> (2026-11-24, user: "record my inputs and rerun my runs"): the input of every poll is
+    // PADREC=<file> / PADPLAY=<file> (2026-11-24): the input of every poll is
     // recorded / replayed; both seed rand from the profile recording (as rrun SEEDRAND) so a replay takes the same choices
-    // perspective-correct texturing (2026-11-24, user: "textures warp depending on viewport"): on by default, PERSP=0 =
+    // perspective-correct texturing (2026-11-24: textures warped with the view): on by default, PERSP=0 =
     // the original's affine look (its glOrtho draws of CPU-projected vertices)
     retro_gl11::state::PERSP.store(sim::env_var!("PERSP").map_or(true, |v| v != "0"), std::sync::atomic::Ordering::Relaxed);   // default on again: the level-load overflow was the whole-frame-per-draw upload (retro-gl11 3a8f65f)
     // FADEIN=<seconds> (default 1.0 since the user found 0.4 too subtle; 0 = off, the original's instant pop-in): objects that come into view fade in
@@ -187,6 +269,7 @@ fn main() {
     }
     // hand-written (Claude): the scene renders at the game's configured resolution (config.pc: 0x9ca830 x 0x9ca834,
     // which its glViewport uses); the presenter scales it to the window, keeping the 4:3 aspect
+    render::renderhost::picture_size_check(&mut mem);
     let (iw, ih) = host.io.wide.map(|(w, h, _)| (w, h)).unwrap_or((mem.u32(0x9ca830), mem.u32(0x9ca834)));
     // the game's picture size, updated when a resolution switch changes the window's aspect (PLAN 7d)
     let base_wh = std::rc::Rc::new(std::cell::Cell::new((iw, ih)));
@@ -198,14 +281,14 @@ fn main() {
     let hires = sim::env_var!("HIRES").ok().as_deref() != Some("0");
     let fit = move |sw: u32, sh: u32| -> (u32, u32) {
         let (iw, ih) = base_fit.get();
-        // the PS1 resolution option (its own setting, user 2026-11-25): 256 lines (PAL 512x256, Research F15), as wide as
+        // the PS1 resolution option (its own setting, 2026-11-25): 256 lines (PAL 512x256, Research F15), as wide as
         // the game's aspect, then scaled up
         if sim::env_var!("PS1RES").as_deref() == Ok("1") { return (((256u64 * iw as u64) / ih as u64) as u32, 256); }
         if let Some((a, b)) = sim::env_var!("RES").ok().and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))) { return (a, b); }
         if !hires { return (iw, ih); }
         let h = sh.min((sw as u64 * ih as u64 / iw as u64) as u32).max(1);
         let w = ((h as u64 * iw as u64) / ih as u64) as u32;
-        // within 1 % of the window: the window's own size (user 2026-11-26: "our picture is less sharp": the game's 683x384
+        // within 1 % of the window: the window's own size (2026-11-26: the game's 683x384
         // gave 1919x1079 in a 1920x1080 window, and the scale to the window blurred the whole picture by a fraction of a pixel)
         if sw.abs_diff(w) * 100 <= sw && sh.abs_diff(h) * 100 <= sh { return (sw, sh); }
         (w, h)
@@ -264,6 +347,10 @@ fn main() {
     host.io.ds_out = Some((render::dsmix::Sender::default(), tx));
     let started = std::time::Instant::now();
     let mut calls = 0u32;
+    // ENTRIESALL=<file> (perf04 2026-12-18, next-binary item 12): the generated functions' entry counts over the whole run (the
+    // sim::gen::ENTRIES counter armed from the start; it counts in diagnostic runs, memory hooks on), written at the end
+    let entries_all = sim::env_var!("ENTRIESALL").ok().map(str::to_string);
+    if entries_all.is_some() { sim::gen::ENTRIES.with(|e| *e.borrow_mut() = Some(Default::default())); }
     // crash log + freeze watchdog (module 7 harness, Advisor 2026-11-24, hand-written): a panic writes step, message and
     // backtrace to ~/renowhere-dumps/crash_<unix time>.log; a main loop without a new step for WATCHDOG seconds (default
     // 15, 0 = off) is logged to ~/renowhere-dumps/freeze_<unix time>.log (the step it hung in)
@@ -277,6 +364,17 @@ fn main() {
             let p = dumps.join(format!("crash_{t}.log"));
             let msg = format!("step {}\n{info}\n{}\n", render::sdlwin::STEP.load(std::sync::atomic::Ordering::Relaxed), std::backtrace::Backtrace::force_capture());
             if std::fs::write(&p, msg).is_ok() { eprintln!("[crash] log: {}", p.display()); }
+            // the renderer before the window (see PANIC_QUIT); not when the render thread itself panics (its unwinding drops it)
+            // PANICNOWAIT=1 (diagnostic test aid): the old order, for the before/after test of this path
+            if sim::env_var!("PANICNOWAIT").is_err() {
+                PANIC_QUIT.store(true, std::sync::atomic::Ordering::SeqCst);
+                if RENDER_TID.get() != Some(&std::thread::current().id()) && RENDER_LIVE.load(std::sync::atomic::Ordering::SeqCst) {
+                    let t0 = std::time::Instant::now();
+                    while RENDER_LIVE.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < std::time::Duration::from_secs(2) { std::thread::sleep(std::time::Duration::from_millis(10)); }
+                    let live = RENDER_LIVE.load(std::sync::atomic::Ordering::SeqCst);
+                    eprintln!("[panic] render thread {} after {} ms", if live { "still holds its renderer (2 s timeout)" } else { "released its renderer" }, t0.elapsed().as_millis());
+                }
+            }
             prev(info);
         }));
     }
@@ -302,25 +400,38 @@ fn main() {
     }
     // run state 0x13 (the Video menu's Apply, 0x42e050): the original's WinMain recreates the display (0x40dd40) and goes
     // on with run state 1; here the output keeps its size and only Display (0x9ca838: nonzero = fullscreen) is applied
-    // (fix 2026-11-25, user: "selecting some options shuts down game")
+    // (fix 2026-11-25: selecting some options ended the game)
     while matches!(mem.u32(0x45f2b0), 1 | 0x13) {
         if mem.u32(0x45f2b0) == 0x13 {
             let full = mem.u32(0x9ca838) != 0;
             render::sdlwin::with(|w| w.set_fullscreen(full));
             eprintln!("[display] Video menu apply: fullscreen {full}, {}x{} (output size kept)", mem.u32(0x9ca830), mem.u32(0x9ca834));
             // the zone draw distance (0x40cc80, with Fog distance 0x9ca83c) is recomputed only on a zone change (cache
-            // 0x4b1ab0); the original's display rebuild forces it, so does this (user 2026-11-25: fog did nothing)
+            // 0x4b1ab0); the original's display rebuild forces it, so does this (2026-11-25: fog did nothing)
             mem.set_u16(0x4b1ab0, 0xffff);
             mem.set_u32(0x45f2b0, 1);
         }
         sim::gen::f_00405950(&mut mem, &sim, &mut host);
         calls += 1;
+        // PTRSAT=<n> (diagnostic, parity runner 2026-12-05): the allocation pointers of the stepcap regions after iteration n
+        if sim::env_var!("PTRSAT").ok().and_then(|v| v.parse::<u32>().ok()) == Some(calls) {
+            eprintln!("[ptrs] game {:#x} ctx {:#x} draw {:#x} 4b1ca4 {:#x} 4b1d08 {:#x} 4b1cb8 {:#x} 4b1cbc {:#x}", mem.u32(0x52fd00), mem.u32(0x4efac0), mem.u32(0x4e5e44), mem.u32(0x4b1ca4), mem.u32(0x4b1d08), mem.u32(0x4b1cb8), mem.u32(0x4b1cbc)); }
         render::sdlwin::STEP.store(calls, std::sync::atomic::Ordering::Relaxed);
+        // with FRAMESTEPS (test aid): the steps this level left undrawn because a frame came late (0x4b18f8, cleared at the level's
+        // end). Some animations advance on drawn steps only, so a still counts only when this stays 0 up to its step
+        if sim::env_var!("FRAMESTEPS").is_ok() {
+            static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+            let n = mem.u32(0x4b18f8); let was = LAST.swap(n, std::sync::atomic::Ordering::Relaxed);
+            if n != was { eprintln!("[undrawn] step {calls} total {n}"); }
+        }
         // FORCELEVEL=<call>:<level hex> (test aid, 2026-11-25): at that main-loop call, request a level change as a level
         // exit does (0x4384a0: game+0x10000 = level, 0x4b39bc = 1), e.g. to enter Nowhere from a directly booted level
         // (2026-12-01: also a list <call>:<level>,<call>:<level>,... for a scripted tour of several loads)
         if let Ok(v) = sim::env_var!("FORCELEVEL") { for (c, l) in v.split(',').filter_map(|e| e.split_once(':')) { if c.parse::<u32>().ok() == Some(calls) {
             let g = mem.u32(0x52fd00); if g != 0 { mem.set_u32(g + 0x10000, u32::from_str_radix(l, 16).unwrap_or(3)); mem.set_u16(0x4b39bc, 1); eprintln!("[forcelevel] call {calls} -> level {l}"); } } } }
+        // PANICAT=<call> (diagnostic test aid, 2026-12-08): a panic in the main loop at that call, for the panic path's
+        // teardown order (the renderer before the window)
+        if sim::env_var!("PANICAT").ok().and_then(|v| v.parse::<u32>().ok()) == Some(calls) { panic!("PANICAT: test panic at main-loop call {calls}"); }
         // PAUSEAT=<call> (test aid, 2026-12-01): at that main-loop call, the pause request Esc makes (0x4b1908 = 1)
         if sim::env_var!("PAUSEAT").ok().and_then(|v| v.parse::<u32>().ok()) == Some(calls) { mem.set_u32(0x4b1908, 1); eprintln!("[pauseat] call {calls}"); }
         // CLOSEAT=<call>:back|confirm (test aid, 2026-12-01): at that main-loop call, close the port pause menu as Esc / B /
@@ -335,11 +446,24 @@ fn main() {
         if sim::env_var!("MEMHOOKS_AT").ok().and_then(|v| v.parse::<u32>().ok()) == Some(calls) { sim::mem::MEM_HOOKS.store(true, std::sync::atomic::Ordering::Relaxed); eprintln!("[memhooks] on at call {calls}"); }
         // PADREC is also written every 300 steps (10 s), so a killed or crashed run keeps its recording
         if calls % 300 == 0 { if let (Some(p), Some(v)) = (pad_rec_path.as_ref(), host.io.pad_rec.as_ref()) { let _ = std::fs::write(p, v); if let Some(c) = render::sdlwin::clock_bytes() { let _ = std::fs::write(format!("{p}.clk"), c); } if let Some(l) = host.io.pad_lv.as_ref() { let _ = std::fs::write(format!("{p}.lv"), l); } } }
+        // MEMDUMP=<dir>:<call>[,<call>...] (test aid, 2026-12-04 L03A2 freeze): every mapped region at the start of those
+        // main-loop calls to <dir>/mem_<call>.dump (statediff.py format: base u32, length u32, bytes), with the level word
+        if let Ok(v) = sim::env_var!("MEMDUMP") { if let Some((dir, list)) = v.split_once(':') {
+            if list.split(',').any(|c| c.trim().parse::<u32>().ok() == Some(calls)) {
+                let mut o = Vec::new();
+                for (b, p) in mem.regions() { let d = p.to_vec(); o.extend_from_slice(&b.to_le_bytes()); o.extend_from_slice(&(d.len() as u32).to_le_bytes()); o.extend_from_slice(&d); }
+                let f = format!("{dir}/mem_{calls}.dump"); let _ = std::fs::write(&f, o);
+                let g = mem.u32(0x52fd00); eprintln!("[memdump] call {calls} level {:#x} -> {f}", if g != 0 { mem.u32(g + 0x10000) } else { 0 });
+            } } }
         // FNSTEP=<step> (test aid): the generated functions entered during that one main-loop call, with counts
         if let Some(fs) = sim::env_var!("FNSTEP").ok().and_then(|v| v.parse::<u32>().ok()) {
             if calls == fs { sim::gen::ENTRIES.with(|e| *e.borrow_mut() = Some(Default::default())); }
             if calls == fs + 1 { if let Some(m) = sim::gen::ENTRIES.with(|e| e.borrow_mut().take()) { let mut v: Vec<_> = m.into_iter().collect(); v.sort(); eprintln!("FNSTEP {fs}: 4b3e48 {} 45f2ac {} 4b3232 {} 4b39b0 {} 4e5e40 {} level {:#x} # {}", mem.u8(0x4b3e48), mem.u32(0x45f2ac), mem.u8(0x4b3232) as i8, mem.i32(0x4b39b0), mem.i32(0x4e5e40), mem.u32(mem.u32(0x52fd00) + 0x10000), v.iter().map(|(f, n)| format!("{f:x}:{n}")).collect::<Vec<_>>().join(" ")); } }
         }
+        // AUDIOLOG=<file> (audio gate, 2026-12-02): the audio state (sim::audiolog::BUGS) every poll, one JSON line per poll
+        if let Ok(f) = sim::env_var!("AUDIOLOG") { use std::io::Write;
+            if let Ok(mut o) = std::fs::OpenOptions::new().create(true).append(true).open(&f) { let _ = writeln!(o, "{}", sim::audiolog::record(&mem, &sim::audiolog::BUGS, calls)); } }
+        STEP_NOW.store(calls, std::sync::atomic::Ordering::Relaxed);   // STEPSHOT (render thread)
         // SHOTSTEPS=<dir>:<step>,<step>... (test aid): a screenshot of the active window (spectacle) at those steps
         if let Ok(v) = sim::env_var!("SHOTSTEPS") { if let Some((d, l)) = v.split_once(':') { if l.split(',').any(|x| x.parse::<u32>().ok() == Some(calls)) {
             let _ = std::process::Command::new("spectacle").args(["-b", "-n", "-a", "-o", &format!("{d}/shot_{calls:05}.png")]).spawn(); } } }
@@ -381,6 +505,14 @@ fn main() {
         }
         if render::sdlwin::with(|w| w.quit()).unwrap_or(true) { break; }
         if render::sdlwin::REPLAY_DONE.load(std::sync::atomic::Ordering::Relaxed) { eprintln!("[replay] recording ended: quitting"); break; }
+        // STOP_ON_DIVERGE (parity runner, DM 2026-12-05): a replay that left its recording ends here, never runs on the live clock
+        if sim::env_var!("STOP_ON_DIVERGE").is_ok() && render::sdlwin::diverged().is_some() { eprintln!("[replay] diverged: stopping (STOP_ON_DIVERGE)"); break; }
+        // STEPHASH_CAP=<n> (parity runner, 2026-12-06): stop once the step hash has recorded step n-1 (the original pass's cap)
+        if let Some(cap) = sim::env_var!("STEPHASH_CAP").ok().and_then(|v| v.parse::<u32>().ok()) {
+            let cur = sim::stephash_port::CURRENT.load(std::sync::atomic::Ordering::Relaxed);
+            if cur != u32::MAX && cur + 1 >= cap { eprintln!("[replay] step cap {cap} reached: stopping (STEPHASH_CAP)"); break; }
+        }
+        render::loadio::game_prof(started.elapsed().as_secs_f64(), false);   // GAMEPROF (diagnostic)
         // SECS=<n> (2026-11-24): quit after n seconds (scripted A/B runs)
         if sim::env_var!("SECS").ok().and_then(|v| v.parse::<f32>().ok()).map_or(false, |n| started.elapsed().as_secs_f32() >= n) { break; }
         if let Some((sw, sh)) = render::sdlwin::with(|w| w.take_resize()).flatten() {
@@ -398,6 +530,17 @@ fn main() {
             host.io.win = Some((sw, sh)); if let Some(c) = ctl_tx.as_ref() { let _ = c.send(Ctl::Surface(sw, sh)); let (fw, fh) = fit(sw, sh); let _ = c.send(Ctl::Size(fw, fh)); }
         }
     }
+    if sim::sitehits::armed() && !sim::sitehits::finish() { eprintln!("[sitehits] could not write the report"); }
+    if let Some(p) = entries_all.as_ref() { if let Some(m) = sim::gen::ENTRIES.with(|e| e.borrow_mut().take()) {
+        let mut v: Vec<_> = m.into_iter().collect(); v.sort();
+        let _ = std::fs::write(p, v.iter().map(|(f, n)| format!("{f:08x} {n}\n")).collect::<String>());
+        eprintln!("[entriesall] {} functions entered, written to {p}", v.len()); } }
+    sim::stephash_port::finish();   // parity runner: flush the per-step hash stream
+    render::menuhost::title_menu_write();   // a recording's <pad>.menu with the whole fed-input stream
+    if !render::menuhost::title_events_ok() { eprintln!("[replay] FAILED: menu decisions differ from the recording's events; exit code 6"); std::process::exit(6); }
+    sim::taint::finish();   // TAINTCHECK: the last step's uses, the files flushed
+    let stampwatch_collect_fail = sim::stampwatch::armed() && !sim::stampwatch::finish() && sim::stampwatch::collect();
+    if sim::mem::MEM_HOOKS.load(std::sync::atomic::Ordering::Relaxed) { eprintln!("[callseq] CALL_SEQ/CALLS length mismatches: {}", sim::gen::CALLSEQ_MISMATCH.load(std::sync::atomic::Ordering::Relaxed)); }   // DM 2026-12-15: must be 0   // STAMPWATCH: summary file (the runner reads its last line)
     audio_quit.store(true, std::sync::atomic::Ordering::Relaxed);
     let dump = audio_join.and_then(|j| j.join().ok()).unwrap_or_default();
     if let Ok(p) = sim::env_var!("AUDIODUMP") {
@@ -422,8 +565,23 @@ fn main() {
     // swaps": the game's wglSwapBuffers calls, which in the threaded path are snapshot sends, not presents (DM 2026-12-02)
     let pr: [u64; 3] = std::array::from_fn(|i| render::glhost::PRESENTS[i].load(std::sync::atomic::Ordering::Relaxed));
     let secs = elapsed.as_secs_f64().max(1e-9);
+    render::loadio::game_prof(started.elapsed().as_secs_f64(), true);
+    sim::mem::stack_report();   // STACKLOW (diagnostic)
+    if sim::env_var!("MEMREGIONS").is_ok() {   // diagnostic (2026-12-03): the Mem region list at the end of a run
+        eprintln!("[memregions] {} regions", mem.regions().len());
+        for (i, (b, d)) in mem.regions().iter().enumerate() { eprintln!("[memregions] {i} {b:#010x} +{:#x}", d.len()); }
+    }
     eprintln!("main loop iterations: {calls}, presents: {} ({:.1}/s, call avg {:.2} ms, max {:.1} ms), game swaps: {}, elapsed: {:.3}s, game run flag 0x45f2b0 = {}, window quit = {:?}",
         pr[0], pr[0] as f64 / secs, pr[1] as f64 / pr[0].max(1) as f64 / 1e6, pr[2] as f64 / 1e6, host.gl.swaps, secs, mem.u32(0x45f2b0), render::sdlwin::with(|w| w.quit()));
+    // a replay that left its recording fails, however the caller reads the log (DM 2026-12-03: the live-clock fallback
+    // is for watching only)
+    if let Some((step, rec, now)) = render::sdlwin::diverged() {
+        eprintln!("[replay] FAILED: left the recording at step {step} (recorded {rec}, read site {now}); exit code 3");
+        close_window(host);   // the renderer, then the window, then exit (the order every exit path keeps)
+        std::process::exit(3);
+    }
+    // STAMPWATCH_COLLECT=1: a diagnostic run with unlisted (or no) stamp readers fails at its end (DM 2026-12-15)
+    if stampwatch_collect_fail { eprintln!("[stampwatch] collect mode: unlisted readers or no reads; exit code 6"); std::process::exit(6); }
     // the renderer, then the window, then exit (close_window; N150 run3b: exit 0 once the window is dropped first)
     close_window(host);
 }
@@ -437,30 +595,17 @@ fn close_window<T>(host: T) {
     render::sdlwin::uninstall();
 }
 
+/// The panic path's teardown order (DM 2026-12-08, the Wayland crash class another port hit): a panicking thread asks the
+/// render thread to drop its renderer (the wgpu surface) and waits for it (at most 2 s) before unwinding ends in the process
+/// exit, where the window's thread-local (sdlwin WIN) is destroyed. Without this the render thread kept presenting into a
+/// window SDL had already destroyed (its control channel only disconnects; try_iter never sees Ctl::Quit).
+static PANIC_QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// the render thread holds its renderer (set before the thread is spawned, cleared after it dropped the renderer)
+static RENDER_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RENDER_TID: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+
 /// render-thread control messages (two-thread rplay)
 enum Ctl { Size(u32, u32), Surface(u32, u32), Base(u32, u32), Wide(u32, u32, u32), Quit }
-/// the window handles move to the render thread once (the surface is created there)
-/// anti-aliasing (presentation only, never in the frame gate, which runs rrun): MSAA=<samples> (default 4, 1 = off;
-/// clamped to what the device supports), SSAA=<factor> (default 1), POSTAA=fxaa|smaa (default none). Scaling stays
-/// Stretch as before (set_output's own default would be Fit).
-fn apply_aa(r: &mut retro_gl11::render::GlRenderer) {
-    use retro_gl11::render::{OutputConfig, PostAa};
-    let num = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(d).max(1);
-    let post = match sim::env_var!("POSTAA").unwrap_or_default().to_ascii_lowercase().as_str() {
-        "fxaa" => PostAa::Fxaa, "smaa" => PostAa::Smaa, _ => PostAa::None };
-    // widescreen off (Original): the 4:3 picture keeps its shape with bars at the sides (2026-11-30: it was stretched)
-    let scale = if sim::env_var!("WIDE").as_deref() == Ok("0") { retro_wgpu::ScaleMode::Fit } else { retro_wgpu::ScaleMode::Stretch };
-    #[allow(unused_mut)]
-    let mut cfg = OutputConfig { scale, msaa: num("MSAA", 4), supersample: num("SSAA", 1), post, dither15: render::glhost::PS1.load(std::sync::atomic::Ordering::Relaxed) && sim::env_var!("DITHER").as_deref() != Ok("0"), ..Default::default() };   // PS1 preset: 15-bit + dither (PLAN 7c)
-    // FSR=<render scale %> (experiment, local retro-gl11/retro-wgpu only): the scene renders smaller, FSR 1 upscales it
-    #[cfg(feature = "a2c")]
-    if let Some(p) = std::env::var("FSR").ok().and_then(|v| v.parse::<u32>().ok()).filter(|p| (25..=100).contains(p)) {
-        cfg.render_scale = p as f32 / 100.0;
-        cfg.fsr = true;
-    }
-    r.set_output(cfg, &mut None);
-    eprintln!("[aa] msaa {} ssaa {} post {:?}", cfg.msaa, cfg.supersample, cfg.post);
-}
 
 struct SendHandles(retro_wgpu::present::WindowHandles);
 unsafe impl Send for SendHandles {}
@@ -539,125 +684,6 @@ impl VbGrid {
 }
 
 
-/// BBGPU=1, once per new snapshot: BBLIT's prepare_pair on the snapshots (match, jumps, spin_snap, repair, half_rate,
-/// reproject), its list scans (dc_scan, hud_scan, title_scan, fd_scan) and gpu_upload, then the buffers to the GPU.
-/// spin_hide rewrites B's effect vertices in the snapshot itself (the next pair takes them as A), as BBLIT
-#[allow(clippy::too_many_arguments)]
-fn bb_prepare(a: &Option<Box<render::bbsnap::Snapshot>>, b: &mut render::bbsnap::Snapshot, pair: &mut render::bblend::Blend, lists: &mut render::bbgpu::Lists,
-              fadein: &mut render::bbgpu::FadeIn, half: &mut render::bblend::HalfRate, spin: &mut render::spin::SpinHide, up: &mut render::bbgpu::Upload,
-              cfg: &render::bbgpu::BbCfg, gl: &mut render::glhost::GlHost, draw: &mut render::bbdraw::BbDraw) -> (f32, f32) {
-    let to = |s: &render::bbsnap::Snapshot| render::bblend::Snap { verts: s.verts.iter().map(|v| render::bblend::BVert { x: v.x, y: v.y, z: v.z, obj: v.obj, local: v.local, tag: v.tag }).collect(), build: s.build };
-    let pt0 = std::time::Instant::now(); let mut pts: Vec<(&str, f32)> = Vec::new();
-    let mut mark = |n: &'static str| pts.push((n, pt0.elapsed().as_secs_f32() * 1000.0));
-    let mut sb = to(b);
-    let sa = a.as_deref().map(to);
-    mark("conv");
-    let ih = 1.0 / 400.0;
-    let kb = b.cam8.and_then(|w| render::spin::Cam::from_words(&w));
-    let ka = a.as_deref().and_then(|a| a.cam8).and_then(|w| render::spin::Cam::from_words(&w));
-    // BBLIT pacer: no pair across a level load (the build gap rules are the frame's alpha)
-    let sa = sa.filter(|_| a.as_deref().is_some_and(|a| a.level_gen == b.level_gen));
-    let vm0 = b.variants.clone();
-    let vmf = |t: u32| vm0.get(t as usize).copied().unwrap_or(-1);
-    // BBLIT fx_mark: the vertices of translucent world primitives (spin_hide / spin_snap's effects)
-    let mut fx = vec![false; b.verts.len()];
-    for p in &b.prims {
-        if render::bbgpu::is_world(&b.verts[p.first as usize]) && render::bbgpu::is_translucent(b, p, cfg.trans_mode, &vmf) {
-            for k in 0..p.nverts as usize { fx[p.first as usize + k] = true; }
-        }
-    }
-    if let Some(sa) = sa.as_ref() {
-        pair.prepare_match(sa, &sb);
-        mark("match");
-        // BBLIT spin_hide (between the match and the jump test): effects that spin turn at their own steady speed; B's
-        // vertices are turned in place
-        if let (Some(ka), Some(kb)) = (&ka, &kb) {
-            let idx: Vec<usize> = (0..sb.verts.len()).filter(|&i| fx[i] && sb.verts[i].obj != 0).collect();
-            let mut fv: Vec<render::spin::FxVert> = idx.iter().map(|&i| {
-                let v = sb.verts[i]; let j = pair.match_idx[i];
-                render::spin::FxVert { obj: v.obj as u64, b: [v.x, v.y, v.z], a: (j >= 0).then(|| { let u = sa.verts[j as usize]; [u.x, u.y, u.z] }) }
-            }).collect();
-            if !fv.is_empty() {
-                spin.apply(b.build, ka, kb, ih, &mut fv);
-                for (&i, f) in idx.iter().zip(fv) {
-                    sb.verts[i].x = f.b[0]; sb.verts[i].y = f.b[1]; sb.verts[i].z = f.b[2];
-                    b.verts[i].x = f.b[0]; b.verts[i].y = f.b[1]; b.verts[i].z = f.b[2];
-                }
-            }
-        }
-        mark("spin");
-        pair.prepare_jumps(sa, &sb, ih, 1.0);
-        mark("jumps");
-        // BBLIT spin_snap: an effect object that turned too far this step is drawn from B as a whole
-        let mut sv = Vec::new();
-        for i in 0..sb.verts.len() {
-            let v = sb.verts[i]; let j = pair.match_idx[i];
-            if v.obj == 0 || j < 0 || pair.vjump[i] || !fx[i] { continue; }
-            let u = sa.verts[j as usize];
-            sv.push((v.obj as u64, render::hfrcam::to_view(u.x, u.y, u.z), render::hfrcam::to_view(v.x, v.y, v.z)));
-        }
-        let snapped = render::spin::snap(&sv);
-        if !snapped.is_empty() { pair.mark_snapped(&sb, &fx, &snapped); }
-        mark("snap");
-        pair.repair_objects(sa, &sb, ih, 1.0);
-        mark("repair");
-        match (&ka, &kb) { (Some(ka), Some(kb)) => pair.half_rate(half, sa, &sb, ka, kb, ih, true), _ => half.off(sb.verts.len()) }
-        mark("half");
-        pair.reproject(sa, &sb, ka.as_ref(), kb.as_ref(), ih);
-        mark("reproj");
-    } else { half.off(sb.verts.len()); pair.cam_cut = true; }
-    let vm = |t: u32| b.variants.get(t as usize).copied().unwrap_or(-1);
-    let ra = a.as_deref();
-    // the pause screens keep the gameplay HUD anchors (user 2026-11-26: "they should be consistent in position"; BBLIT
-    // hud_gameplay drops them while paused)
-    let gameplay = b.level.is_some_and(|l| render::bbgpu::hud_gameplay(l, false));
-    let (cw, ch) = gl.r.as_ref().map_or((1, 1), |r| r.internal_size());
-    let vw = (ch * 4 / 3).min(cw).max(1);
-    let hud_k = vw as f64 / cw.max(1) as f64;
-    let frame = render::bbgpu::hud_frame(cfg.hud_aspect, hud_k);
-    lists.hud_scan(b, gameplay, cfg.hud_edges != 0, frame, hud_k);
-    if sim::env_var!("HUDLOG").is_ok() { let n1 = lists.hud_anchor.iter().filter(|&&x| x == 1).count(); let n2 = lists.hud_anchor.iter().filter(|&&x| x == 2).count(); eprintln!("[hud] gameplay {gameplay} level {:?} paused {} edges {} frame {frame:.3} k {hud_k:.3} anchors L {n1} R {n2}", b.level, b.paused, cfg.hud_edges); }
-    mark("hud");
-    lists.title_scan(b, b.level);
-    mark("title");
-    lists.dc_scan(b, b.build, kb.as_ref(), cfg.decals != 0 && sim::features::on(sim::features::Feature::Decals));   // the Decals toggle
-    fadein.scan(b, b.build, b.level_gen, sa.is_some(), pair.cam_cut, ka.as_ref().zip(kb.as_ref()), 1.0 / b.fcull.max(1e-6) * hud_k);
-    mark("dc+fade");
-    let has_a = sa.is_some();
-    let vhalf = half.vhalf.clone(); let hrp = half.hr_pos.clone();
-    let pair_fn = |i: usize| -> (Option<[f32; 3]>, [f32; 3]) {
-        if !has_a { let v = sb.verts[i]; return (None, [v.x, v.y, v.z]); }
-        let u = pair.pair_a_half(sa.as_ref(), &sb, i, &vhalf, &hrp);
-        (u, render::bblend::Blend::pair_b_half(&sb, i, &vhalf, &hrp))
-    };
-    let inp = render::bbgpu::UploadIn { pair: &pair_fn, ka: ka.as_ref(), kb: kb.as_ref(), cam_cut: pair.cam_cut, ghost_on: cfg.ghost != 0,
-        trans_mode: cfg.trans_mode, fade_in: cfg.fade_in != 0, title_logo: cfg.title_logo, hud_k, frame, variant_mode: &vm };
-    lists.build(ra.filter(|_| has_a), b, fadein, &inp, up);
-    // PARTLOG=1 (diagnostics, 2026-11-30 "sinking" check): every 60th build, the player's primitives with their list,
-    // tag, flags, state, depth and fade, to see whether the feet reach the lists
-    if sim::env_var!("PARTLOG").is_ok() && b.build % 60 == 0 {
-        for (i, p) in b.prims.iter().enumerate() {
-            let v0 = &b.verts[p.first as usize];
-            let near_feet = !b.pu_parts.contains(&v0.obj) && b.verts[p.first as usize..p.first as usize + p.nverts as usize].iter()
-                .any(|v| v.z < -1450.0 && v.z > -1650.0 && v.y > -40.0 && v.y < 40.0);
-            if !b.pu_parts.contains(&v0.obj) && !near_feet { continue; }
-            let vs = &b.verts[p.first as usize..p.first as usize + p.nverts as usize];
-            let (ylo, yhi) = vs.iter().fold((f32::MAX, f32::MIN), |(a, c), v| (a.min(v.y), c.max(v.y)));
-            let (zlo, zhi) = vs.iter().fold((f32::MAX, f32::MIN), |(a, c), v| (a.min(v.z), c.max(v.z)));
-            let st = &b.states[p.state as usize];
-            eprintln!("[part] build {} prim {i} obj {:#x} tag {} fl {} state {} caps {:#x} dfunc {:#x} list {} nv {} y {:.1}..{:.1} z {:.2}..{:.2} fade {:.2}",
-                b.build, v0.obj, v0.tag, v0.fl, p.state, st.caps, st.dfunc, lists.prim_list(b, i, cfg.trans_mode, &vm), p.nverts, ylo, yhi, zlo, zhi,
-                fadein.fade(b.build, v0, cfg.fade_in != 0));
-        }
-    }
-    mark("build");
-    if let Some(r) = gl.r.as_mut() { let (gpu, rr, _, _, _) = r.host_draw(); draw.upload(gpu, rr, up); }
-    mark("upload");
-    if sim::env_var!("PREPLOG").is_ok() && pt0.elapsed().as_secs_f32() > 0.001 { let mut last = 0.0; eprintln!("[prepparts] {}", pts.iter().map(|(n, t)| { let d = t - last; last = *t; format!("{n} {d:.2}") }).collect::<Vec<_>>().join(" ")); }
-    let n = pts.len(); let up = if n >= 2 { pts[n - 1].1 - pts[n - 2].1 } else { 0.0 };
-    (pt0.elapsed().as_secs_f32() * 1e6 - up * 1000.0, up * 1000.0)
-}
-
 thread_local! { static WORK: std::cell::RefCell<Vec<(f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) }; }
 // RTLOG: per frame the ms of the position step (blend) and of the GL replay (state machine, vertex build, GPU submit)
 thread_local! { static SPLIT: std::cell::RefCell<Vec<(f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) }; }
@@ -681,11 +707,13 @@ fn pacer_hz(fps: i32, display: i32) -> i32 {
 fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u32, u32, u32)>,
                  grx: std::sync::mpsc::Receiver<render::glhost::GlOut>,
                  crx: std::sync::mpsc::Receiver<Ctl>, display: i32) {
+    let _ = RENDER_TID.set(std::thread::current().id());
     // frame rate (port.cfg fps / vsync -> FPS / VSYNC; the pause menu's Frame rate row changes them live via RATE_REQ)
     let fps0: i32 = sim::env_var!("FPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
     let mut vsync = sim::env_var!("VSYNC").as_deref() != Ok("0") && sim::env_var!("NOVSYNC").is_err();
     let mut r = unsafe { open_renderer(h.0, w, hh, vsync) };
-    apply_aa(&mut r);
+    render::sdlwin::VSYNC_WANT.store(vsync, std::sync::atomic::Ordering::Relaxed);   // glhost applies it while the window is in front
+    render::bbframe::apply_aa(&mut r);
     // plan item 11: BBLIT presents with one queued frame. FRAMELAT=<n> / NOVSYNC=1 (diagnostics, N150 Vulkan at ~30/s)
     r.set_frame_latency(sim::env_var!("FRAMELAT").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
     render::bigcores::pin("render thread");   // BBLIT big_cores (plan item 16)
@@ -696,11 +724,21 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
     host.io.wide = wide;
     host.io.win = Some((w, hh));
     let rt0 = render::glhost::t0();   // HFRLOG2 time base; shared with the game thread (snapshot publish times)
-    // deterministic benchmark (2026-11-26, user: the input replays desync, so A/B runs measured different scenes):
+    // deterministic benchmark (2026-11-26: the input replays desync, so A/B runs measured different scenes):
     // BBSNAPREC=<file> records the render thread's textures and step snapshots with their arrival times; BBBENCH=<file>
     // plays such a recording on the same clock instead of the game's messages (which are dropped), then prints the frame
     // statistics and quits. Every run draws the same frames.
     let mut snaprec = sim::env_var!("BBSNAPREC").ok().and_then(|p| render::bbrec::Writer::create(&p).ok());
+    // BBSTEPLOCK=1 (A/B still set, BBLIT path, perf04 2026-12-17): step-locked test mode: messages are taken up to the next
+    // snapshot, that snapshot is prepared and drawn exactly once at alpha 1 (no interpolation), the haze smoothing advances one
+    // tick per frame (haze::FIXED_DT). BBSHOT=<dir>:<build>,<build>... | all: those snapshots' frames read back as
+    // <dir>/bb_<build>.rgba (+ .txt "w h"). The offline player (examples/rbbplay) runs the same code in the same mode.
+    let steplock = sim::env_var!("BBSTEPLOCK").as_deref() == Ok("1");
+    if steplock { render::haze::FIXED_DT.store(true, std::sync::atomic::Ordering::Relaxed); }
+    let bbshot: Option<(String, Option<Vec<u32>>)> = sim::env_var!("BBSHOT").ok().and_then(|v| { let (d, l) = v.split_once(':')?;
+        Some((d.to_string(), if l == "all" { None } else { Some(l.split(',').filter_map(|x| x.parse().ok()).collect()) })) });
+    let mut pending: std::collections::VecDeque<render::glhost::GlOut> = std::collections::VecDeque::new();
+    let mut bbshot_done: std::collections::HashSet<u32> = std::collections::HashSet::new();   // BBSHOT: the first frame of each build only
     let mut bench: Option<(Vec<render::bbrec::Msg>, usize)> = sim::env_var!("BBBENCH").ok().map(|p| (render::bbrec::read_all(&p).expect("BBBENCH file"), 0));
     let bench_t0 = bench.as_ref().and_then(|b| b.0.iter().find_map(|m| if let render::bbrec::Msg::Rec { t, .. } = m { Some(*t) } else { None })).unwrap_or(0.0);
     let bench_start = rt0.elapsed().as_secs_f64();
@@ -738,7 +776,7 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
     let mut rec_hz = (0u32, 0i32, 0u32);
     let (mut stat, mut stat_t) = ((0u32, 0u32, 0u32), std::time::Instant::now());
     let (mut last_draw, mut gaps): (Option<std::time::Instant>, Vec<f32>) = (None, Vec::new());   // RTDUMP=<path>: the 2000th in-between frame as raw RGBA (test aid)
-    // the pacer period; None = Unlimited (fps 0 without vsync: no pacer, user-decided 2026-11-27, beyond BBLIT's 500 cap)
+    // the pacer period; None = Unlimited (fps 0 without vsync: no pacer, decided 2026-11-27, beyond BBLIT's 500 cap)
     let rate = |fps: i32, vsync: bool| -> Option<std::time::Duration> {
         if fps == 0 && !vsync { None } else { Some(std::time::Duration::from_secs_f64(1.0 / pacer_hz(fps, display) as f64)) } };
     let mut period = rate(fps0, vsync);
@@ -755,7 +793,7 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
         // a Frame rate change from the pause menu: present mode, pacer period, and the vblank grid starts over (advisor)
         if let Some((f, v)) = render::settings::RATE_REQ.lock().unwrap().take() {
             vsync = v; period = rate(f, v); vbg = VbGrid::default();
-            if let Some(r) = host.gl.r.as_mut() { r.set_vsync(v); }
+            render::sdlwin::VSYNC_WANT.store(v, std::sync::atomic::Ordering::Relaxed);   // applied at the next present (present_splash)
             eprintln!("[pacer] {} vsync {vsync}", period.map_or("unlimited".to_string(), |p| format!("{:.0} Hz", 1.0 / p.as_secs_f64())));
         }
         let frame_t0 = std::time::Instant::now();   // BBLIT pacer: t0 at the top of the frame
@@ -769,7 +807,7 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
                 Ctl::Quit => quit = true,
             }
         }
-        if quit { break; }
+        if quit || PANIC_QUIT.load(std::sync::atomic::Ordering::SeqCst) { break; }
         // textures in order; of the plain frames only the newest (the boot's progress bar sends thousands)
         let mut plain = false;
         let mut latest = None;
@@ -793,7 +831,18 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
                 break;
             }
             v
+        } else if steplock {
+            // up to and including the next message with a snapshot (one frame per snapshot)
+            pending.extend(grx.try_iter());
+            let mut v = Vec::new();
+            while let Some(m) = pending.pop_front() {
+                let snap = matches!(&m, render::glhost::GlOut::Rec { snap: Some(_), .. });
+                v.push(m);
+                if snap { break; }
+            }
+            v
         } else { grx.try_iter().collect() };
+        let mut new_snap = false;
         for o in incoming {
             // STEPLOG=1 (diagnostics): game steps that arrive over 100 ms after the previous one (freezes)
             if let render::glhost::GlOut::Rec { build, .. } = &o { if sim::env_var!("STEPLOG").is_ok() {
@@ -833,7 +882,8 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
                     let snap_t = snap.as_ref().map(|s| s.t).filter(|&t| t > 0.0);
                     if let Some(s) = snap.as_ref() { if sim::env_var!("BBSNAPLOG").is_ok() { eprintln!("[bbsnap] verts {} prims {} states {} overflow {}", s.verts.len(), s.prims.len(), s.states.len(), s.overflow); } }
                     // BBLIT prepare_pair + gpu_upload, once per step
-                    if let Some(sn) = snap { plain_newer = false; let t0 = std::time::Instant::now(); bs_a = bs_b.take(); bs_b = Some(sn); let pu = bb_prepare(&bs_a, bs_b.as_deref_mut().unwrap(), &mut bb_pair, &mut bb_lists, &mut bb_fadein, &mut bb_half, &mut bb_spin, &mut bb_up, &bb_cfg, &mut host.gl, &mut bb_draw); P27.with(|p| { let mut p = p.borrow_mut(); p.add(0, pu.0); p.add(1, pu.1); }); if sim::env_var!("PREPLOG").is_ok() { let ms = t0.elapsed().as_secs_f32() * 1000.0; if ms > 1.0 { eprintln!("[prep] {ms:.2} ms verts {}", bs_b.as_ref().map_or(0, |b| b.verts.len())); } } }
+                    if snap.is_some() { new_snap = true; }
+                    if let Some(sn) = snap { plain_newer = false; let t0 = std::time::Instant::now(); bs_a = bs_b.take(); bs_b = Some(sn); let pu = render::bbframe::bb_prepare(&bs_a, bs_b.as_deref_mut().unwrap(), &mut bb_pair, &mut bb_lists, &mut bb_fadein, &mut bb_half, &mut bb_spin, &mut bb_up, &bb_cfg, &mut host.gl, &mut bb_draw); P27.with(|p| { let mut p = p.borrow_mut(); p.add(0, pu.0); p.add(1, pu.1); }); if sim::env_var!("PREPLOG").is_ok() { let ms = t0.elapsed().as_secs_f32() * 1000.0; if ms > 1.0 { eprintln!("[prep] {ms:.2} ms verts {}", bs_b.as_ref().map_or(0, |b| b.verts.len())); } } }
                     rec_hz = hz;
                     host.gl.splash_done = true;
                     rec_cur = Some((cam, base, xs, cam8)); rec_t = std::time::Instant::now();
@@ -855,7 +905,8 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
             }
         }
         // BBLIT render_common: nothing is drawn without a snapshot, or with an empty or overflowed one (plan item 12)
-        if let (Some((_cam, base, xs, _cam8)), true) = (rec_cur.as_ref(), !plain_newer && bs_b.as_deref().is_some_and(|b| !b.prims.is_empty() && !b.overflow) && host.gl.r.is_some()) {
+        // the background pause (finding 12): the game presents nothing while paused, the render thread neither
+        if let (Some((_cam, base, xs, _cam8)), true) = (rec_cur.as_ref(), !plain_newer && (!steplock || new_snap) && !render::sdlwin::bg_paused() && bs_b.as_deref().is_some_and(|b| !b.prims.is_empty() && !b.overflow) && host.gl.r.is_some()) {
             let work_t0 = std::time::Instant::now();   // RTLOG: the CPU time of this frame's blend + draw (2026-11-25)
             // blend factor: time since the newest step x 30 (one step of latency); a camera cut (position or target jump
             // over 1500 units) or no previous step = the newest step as it is
@@ -886,30 +937,26 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
                 }
                 shown_last = Some((b.build, alpha));
             } else if !pair_ok { shown_last = None; }
+            if steplock { alpha = 1.0; }   // BBSTEPLOCK: snapshot B as it is (no interpolation)
             host.gl.base = *base; host.gl.state.xscale3d = *xs;
             let blend_ms = work_t0.elapsed().as_secs_f32() * 1000.0;
             {
                 // BBLIT's frame: its passes into the frame being recorded, then the present
                 let b = bs_b.as_deref().unwrap();
-                let lvl = rec_hz.0;
-                let hz = render::haze::strength(lvl);
-                let top = bb_haze.top(b.level_gen, -b.ply[1] - (-800.0));
-                let r = host.gl.r.as_mut().unwrap();
-                let (gpu, rr, texs, _fog, size) = r.host_draw();
-                let ft0 = std::time::Instant::now();
-                let col = bb_haze.colour(if sim::env_var!("NOHZREAD").is_ok() { None } else { bb_draw.horizon_mean(gpu, rr, bs_a.as_deref(), b, alpha as f64, size) });
-                let ft1 = ft0.elapsed().as_secs_f32() * 1000.0;
-                let tex = |n: u32| texs.get(&n).map(|t| t.0);
-                let fi = render::bbdraw::FrameIn { a: bs_a.as_deref(), b, up: &bb_up, alpha: alpha as f64, cfg: &bb_cfg, tex: &tex, size, haze: hz, hz_top: top as f32, hz_col: col };
-                bb_draw.frame(gpu, rr, &fi);
-                let ft2 = ft0.elapsed().as_secs_f32() * 1000.0;
+                let (ft0, ft1, ft2) = render::bbframe::draw_frame(&mut host.gl, bs_a.as_deref(), b, alpha, rec_hz.0, &mut bb_haze, &mut bb_draw, &bb_up, &bb_cfg);
                 // FRAMESHOT=<dir>:<s>,<s>... (test aid 2026-11-27): the game's own frame (menu overlay included) read back at
                 // those seconds as <dir>/frame_<s>.rgba + .txt (w h), independent of window focus and screenshot tools
                 let shot = sim::env_var!("FRAMESHOT").ok().and_then(|v| { let (d, l) = v.split_once(':')?; let t = rt0.elapsed().as_secs_f64();
                     thread_local! { static DONE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
                     l.split(',').find(|x| x.parse::<f64>().is_ok_and(|s| t >= s) && !DONE.with(|dn| dn.borrow().iter().any(|y| y == x))).map(|x| { DONE.with(|dn| dn.borrow_mut().push(x.to_string())); (d.to_string(), x.to_string()) }) });
-                if shot.is_some() { host.gl.capture = true; }
+                let sshot = stepshot_due();
+                // BBSHOT in either mode (normal mode: the first frame drawn for that snapshot, at whatever alpha; the tie check)
+                let bshot = bbshot.as_ref().filter(|(_, l)| !bbshot_done.contains(&b.build) && l.as_ref().is_none_or(|l| l.contains(&b.build))).map(|(d, _)| (d.clone(), b.build));
+                if let Some((_, k)) = bshot.as_ref() { bbshot_done.insert(*k); }
+                if shot.is_some() || sshot.is_some() || bshot.is_some() { host.gl.capture = true; }
                 host.gl.present_frame(&[], &[]);
+                if let Some((d, k)) = bshot { host.gl.capture = false; if let Some((w, h, px)) = host.gl.last_frame.as_ref() { let _ = std::fs::write(format!("{d}/bb_{k:06}.rgba"), px); let _ = std::fs::write(format!("{d}/bb_{k:06}.txt"), format!("{w} {h}\n")); } }
+                if let Some((d, k)) = sshot { host.gl.capture = false; if let Some((w, h, px)) = host.gl.last_frame.as_ref() { let _ = std::fs::write(format!("{d}/step_{k:06}.rgba"), px); let _ = std::fs::write(format!("{d}/step_{k:06}.txt"), format!("{w} {h}")); } }
                 if let Some((d, x)) = shot { host.gl.capture = false; if let Some((w, h, px)) = host.gl.last_frame.as_ref() { let _ = std::fs::write(format!("{d}/frame_{x}.rgba"), px); let _ = std::fs::write(format!("{d}/frame_{x}.txt"), format!("{w} {h}")); eprintln!("[frameshot] {d}/frame_{x} {w}x{h}"); } }
                 if let Some(p) = period { pace_until(frame_t0 + p); }
                 // BBLIT P27 (render.c 3805-3868; plan item 3): per second, pair preparation and upload, frame draw and present
@@ -945,6 +992,31 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
                 }
                 // FRAMELOG=1 (diagnostics): frames whose present-to-present gap passes 5 ms, with the parts (haze readback,
                 // + draw recording, + present)
+                // FRAMECSV=<path> (diagnostic, player report P1 2026-12-05): one row per BBLIT frame: time since the render
+                // thread's start, gap to the previous frame, haze / draw / present ms, the snapshot's level_gen and build,
+                // and the wgpu-core events of this frame (render pipelines created, textures created, texture writes, shaders)
+                // the level-entry summary (always on, player report P1): the wgpu events of this frame, read and reset here
+                let ev: [u32; 4] = std::array::from_fn(|k| WGPU_EV[k].swap(0, std::sync::atomic::Ordering::Relaxed));
+                {
+                    thread_local! { static LE: std::cell::RefCell<(render::levelentry::LevelEntry, Option<std::time::Instant>, u32)> = std::cell::RefCell::new(Default::default()); }
+                    LE.with(|le| { let mut le = le.borrow_mut(); let now = std::time::Instant::now();
+                        let gap = le.1.map_or(0.0, |l| now.duration_since(l).as_secs_f64() * 1000.0); le.1 = Some(now);
+                        // a gap spanning a background-pause wait is paused time, not a stall
+                        let bw = render::renderhost::BG_WAITS.load(std::sync::atomic::Ordering::Relaxed); let gap = if bw != le.2 { le.2 = bw; 0.0 } else { gap };
+                        let tp = (render::menudraw::TP_TOTAL.0.load(std::sync::atomic::Ordering::Relaxed), render::menudraw::TP_TOTAL.1.load(std::sync::atomic::Ordering::Relaxed));
+                        if let Some(l) = le.0.frame(b.level_gen, render::renderhost::LEVEL_ID.load(std::sync::atomic::Ordering::Relaxed), rt0.elapsed().as_secs_f64(), gap,
+                            (ft2 - ft1) as f64, (ft0.elapsed().as_secs_f32() * 1000.0 - ft2) as f64, ev, tp) { eprintln!("{l}"); } });
+                }
+                if let Ok(p) = sim::env_var!("FRAMECSV") { use std::io::Write;
+                    thread_local! { static W: std::cell::RefCell<Option<(std::io::BufWriter<std::fs::File>, Option<std::time::Instant>, u32)>> = const { std::cell::RefCell::new(None) }; }
+                    let (lg, bd) = (b.level_gen, b.build);
+                    W.with(|w| { let mut w = w.borrow_mut();
+                        if w.is_none() { if let Ok(f) = std::fs::File::create(&p) { let mut bw = std::io::BufWriter::new(f); let _ = writeln!(bw, "t,gap_ms,haze_ms,draw_ms,present_ms,level_gen,build,pipelines,textures,tex_writes,shaders"); *w = Some((bw, None, 0)); } }
+                        if let Some((bw, last, n)) = w.as_mut() { let now = std::time::Instant::now();
+                            let gap = last.map_or(0.0, |l| now.duration_since(l).as_secs_f64() * 1000.0); *last = Some(now);
+                            let _ = writeln!(bw, "{:.4},{gap:.3},{ft1:.3},{:.3},{:.3},{lg},{bd},{},{},{},{}", rt0.elapsed().as_secs_f64(), ft2 - ft1, ft0.elapsed().as_secs_f32() * 1000.0 - ft2, ev[0], ev[1], ev[2], ev[3]);
+                            *n += 1; if *n % 256 == 0 { let _ = bw.flush(); } } });
+                }
                 if sim::env_var!("FRAMELOG").is_ok() {
                     thread_local! { static LP: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) }; static T0: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) }; }
                     let now = std::time::Instant::now();
@@ -954,7 +1026,7 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
                 }
             }
             // without vsync the swap does not return on a vblank: no grid, the shown time is the frame's own clock (advisor)
-            if vsync { vbg.swapped(rt0.elapsed().as_secs_f64()); }
+            if vsync && render::sdlwin::present_vsync() { vbg.swapped(rt0.elapsed().as_secs_f64()); }   // no vblank grid from a present without vsync (window not in front)
             WORK.with(|w| w.borrow_mut().push((blend_ms, work_t0.elapsed().as_secs_f32() * 1000.0)));
             plain = true;   // drawn this loop
             stat.1 += 1;
@@ -993,6 +1065,9 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
         if !plain && !drew { std::thread::sleep(std::time::Duration::from_millis(1)); }
         if let (Some(p), true) = (dump.as_ref(), nframes == 300) { if let Some((fw, fh, px)) = host.gl.last_frame.take() { let _ = std::fs::write(format!("{p}_{fw}x{fh}.rgba"), &px); eprintln!("RTDUMP {p} {fw}x{fh}"); } host.gl.capture = false; }
     }
+    // the renderer (wgpu surface) goes before the window; the main thread's panic path waits for this (PANIC_QUIT)
+    drop(host);
+    RENDER_LIVE.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// the SDL3 audio output, started (N150 2026-12-01: "audio output did not start" with WASAPI and DirectSound, SDL's

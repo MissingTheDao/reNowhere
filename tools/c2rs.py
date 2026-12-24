@@ -10,6 +10,8 @@ Usage: c2rs.py <func.c> [options] > out.rs
                              'return ctype' or None)
   --scratch BASE             address of the scratch block for locals whose address is taken (default SCRATCH const)
   --signature 'ctype,ctype'  override parameter C types (default: as declared)
+  --x87-ext 1                float10 values as a2m_x87::X80 under the port's control word crate::x87::CW (see the
+                             --x87-ext block above Gen); default off
 
 Semantics (C on 32-bit x86, as MSVC 6 compiled it):
 - integer promotion: char/short/byte/ushort operands become int (sign- or zero-extended) before arithmetic;
@@ -22,10 +24,12 @@ Semantics (C on 32-bit x86, as MSVC 6 compiled it):
 Control flow is translated 1:1 (if/while/do/for/break/continue/return); gotos are rejected (remove them in the input
 first). Extensions in the input: a loop may carry a label `'name: do {` / `'name: while` and `break 'name;`.
 """
-import re, sys, ast, struct
+import re, sys, ast, struct, hashlib, copy
 # the decompile's dec2 (RENOWHERE_DECOMP: build_game.py keeps the decompile in its cache)
 import os as _os
 DEC2 = _os.path.join(_os.environ.get('RENOWHERE_DECOMP', '../decomp'), 'dec2')
+sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))   # the embeddable Python adds no script folder (N150 rc0 2026-12-19: ModuleNotFoundError genio)
+import genio   # path labels, LF output (tools/genio.py)
 sys.stdout.reconfigure(newline='\n', encoding='utf-8')   # LF output on every OS (Windows translates to CRLF)
 
 VERSION = 'c2rs 0.1'
@@ -41,7 +45,7 @@ class T:
     def rust(s):
         # C float / double values are computed as f64 (x87 at 53-bit precision, control word 0x027f, STATE_CAPTURE.md);
         # rounding to f32 happens only when a float is stored to memory (read_lv / write_lv)
-        if s.kind == 'float': return 'f64'
+        if s.kind == 'float': return 'a2m_x87::X80' if s.size == 10 else 'f64'   # size 10: float10 under --x87-ext
         if s.kind == 'ptr': return 'u32'
         if s.kind == 'bool': return 'bool'
         if s.kind == 'void': return '()'
@@ -120,6 +124,18 @@ TOK = re.compile(r"""\s*(?:
 )""", re.S | re.X)
 
 REL_OPS = ('<', '>', '<=', '>=', '==', '!=')
+
+
+class GlobalTok(str):
+    """a `DAT_x` / `_DAT_x` token with its position `site` = (address, physical line, rank among the tokens of that
+    global on the line): the key of its site facts v6 width row (--width-facts)"""
+    site = None
+
+
+class SiteReject(SyntaxError):
+    """--site-facts: the function is rejected; `reason` is one of the spec's reasons (SITE-FACTS.md, rule 8)"""
+    def __init__(s, reason, msg):
+        SyntaxError.__init__(s, 'site facts (%s): %s' % (reason, msg)); s.reason = reason
 
 
 class RelOp(str):
@@ -211,6 +227,10 @@ class P:
         s.relord = {}                                   # token index -> ordinal of a relational operator (NaN classes)
         for n, (k, v, _) in enumerate(toks):
             if k == 'op' and v in REL_OPS: s.relord[n] = len(s.relord)
+        s.gsite, per = {}, {}                            # token index -> (address, line, rank among that global's tokens of the line) (v6 width)
+        for n, (k, v, ln) in enumerate(toks):
+            mg = re.fullmatch(r'_?DAT_([0-9a-f]{8})', v) if k == 'id' else None
+            if mg: a = int(mg.group(1), 16); s.gsite[n] = (a, ln, per.get((ln, a), 0)); per[(ln, a)] = per.get((ln, a), 0) + 1
     def peek(s, k=0): return s.t[s.i + k]
     def nx(s): x = s.t[s.i]; s.i += 1; return x
     def eat(s, v):
@@ -347,7 +367,12 @@ class P:
         x = s.peek()
         if x[1] == '(' and s.is_type_start(1):
             # cast (type *)expr ; also `(code *)` function pointer casts are rejected later
-            s.nx(); t = s.ctype(); s.eat(')'); return ('cast', t, s.unary())
+            ln, k0 = x[2], s.i
+            s.nx(); t = s.ctype(); s.eat(')')
+            if t.kind == 'float':   # a float cast's own copy of its type carries the line and token index of its `(` (the
+                # tree passes rebuild the tuples; float types are compared by kind and size only): --narrow-report
+                t = T('float', t.size); t.pos = (ln, k0)
+            return ('cast', t, s.unary())
         if x[0] == 'op' and x[1] in ('-', '!', '~', '*', '&'):
             s.nx(); return ('un', x[1], s.unary())
         if x[1] in ('++', '--'):
@@ -376,12 +401,43 @@ class P:
         x = s.nx()
         if x[0] == 'num': return ('num', x[1])
         if x[0] == 'fnum': return ('fnum', x[1])
-        if x[0] == 'id': return ('id', x[1])
+        if x[0] == 'id':
+            if s.i - 1 in s.gsite: g = GlobalTok(x[1]); g.site = s.gsite[s.i - 1]; return ('id', g)
+            return ('id', x[1])
         if x[1] == '(':
             e = s.expr(); s.eat(')'); return e
         raise SyntaxError('unexpected %r' % (x,))
 
 # ---------------- code generation ----------------
+# ---------------- --x87-ext (opt-in, default off; a2m 2026-12-07, reNowhere finding 19) ----------------
+# Ghidra's float10 is an x87 register value at 80 bits. Without the flag c2rs computes it as f64 (rounded at every step).
+# With `--x87-ext 1` the function keeps its float10 values as a2m_x87::X80 and computes with them as the x87 does:
+# - float10 values (locals, temporaries, casts to float10, results of calls whose call-table form returns float10) are X80;
+# - + - * / with a float10 operand: X80 operations under the program's control word X87_CW (a constant the port defines,
+#   e.g. 0x027f); the other operand is converted exactly first (fld m64 / m32, fild);
+# - (float10) of a double / float / integer: exact (X80::from_f64 / from_i32);
+# - a float10 value leaves the register rounded once, X80::to_f64 / to_f32 under X87_CW, where it is stored: a store to
+#   memory, an assignment to a double / float variable, a double / float call parameter (a stack argument), a return.
+# - an explicit (float) / (double) cast of a float10 is decided per site by the site check (DM 2026-12-07): it rounds
+#   (to_f32 / to_f64) where the cast's p-code op is an fst / fstp m32 / m64 whose slot is read back (a store-and-reload),
+#   and keeps the X80 where it is not (e.g. `(float)pow(..) * K` compiled as an fmul of the 80-bit ST0). (float) casts
+#   are --narrow-casts sites (the same ordinals); (double) casts of a float10 are a second sequence, numbered the same
+#   way, reported with --x87-cast-report and allowed with --x87-casts. narrowcheck.py --x87 makes both allow lists from
+#   FloatCastSites rows (cast with reload, cast80). Without the function's list (--narrow-casts / --x87-casts, '' for
+#   none) the translation stops at such a cast instead of guessing;
+# - a compare with a float10 operand compares the exact 80-bit values (X80::fcmp; the NaN class as for f64 compares);
+#   unary minus is fchs (exact);
+# - a call-table row may carry a 4th element, its x87-ext form (template, parameter ctypes, return ctype), used instead of
+#   the row when the flag is on: helpers that take their arguments on the x87 stack and return ST0 at 80 bits (fcos, fsin,
+#   fpatan, CRT routines translated by x87gen.py) take and return float10. Rows without one are used as they are (a float10
+#   argument to a double parameter is rounded: a stack argument is an fstp qword);
+# - not supported (the translation stops): a float10 in memory, a float10 -> integer conversion, float10 operands of ?: .
+# double / float arithmetic without a float10 operand stays f64 (exact under the 53-bit precision control for + - * / sqrt).
+X87_CW = 'crate::x87::CW'
+X87_T = 'a2m_x87::X80'
+F80 = T('float', 10)
+
+
 class Gen:
     def __init__(s, name, rt, params, decls, opts):
         s.rt = rt; s.opts = opts
@@ -411,6 +467,7 @@ class Gen:
         e, t = v
         if to.kind == 'bool': return s.truth(v)
         if t.kind == 'bool': e, t = '((%s) as i32)' % e, I32
+        if (to.kind == 'float' and to.size == 10) or (t.kind == 'float' and t.size == 10): return s.x87_conv((e, t), to)
         if to.kind == 'float':
             if t.kind == 'float': return (e, to)             # stays in the x87 register: no rounding
             return ('((%s) as f64)' % e, to)                  # fild: exact for 32-bit integers
@@ -423,6 +480,47 @@ class Gen:
         ft = t.rust() if t.kind != 'ptr' else 'u32'
         if rt == ft: return (e, to)
         return ('(%s as %s)' % (e, rt), to)
+
+    def x87_conv(s, v, to):
+        """conv() when either side is float10 (--x87-ext, see the block above Gen)"""
+        e, t = v
+        if to.kind == 'float' and to.size == 10:
+            if t.kind == 'float' and t.size == 10: return (e, to)
+            if t.kind == 'float': return ('%s::from_f64(%s)' % (X87_T, e), to)   # fld m64 / m32: exact
+            if t.kind == 'int' and t.size == 4 and t.signed: return ('%s::from_i32(%s)' % (X87_T, e), to)   # fild m32
+            if t.kind == 'int' and t.size < 8: return ('%s::from_f64((%s) as f64)' % (X87_T, e), to)   # fild of the widened value: exact
+            raise SyntaxError('--x87-ext: (float10) of %r (%s) is not supported' % (t, e))
+        if to.kind == 'float' and to.size == 8: return ('(%s).to_f64(%s)' % (e, X87_CW), to)   # fstp m64 (store rounding)
+        if to.kind == 'float': return ('((%s).to_f32(%s) as f64)' % (e, X87_CW), to)          # fstp m32
+        raise SyntaxError('--x87-ext: float10 to %r (%s) is not supported' % (to, e))
+
+    def x87_cast(s, e, t, v):
+        """an explicit (float) / (double) cast of a float10 (--x87-ext): the site check decides (see the block above Gen)"""
+        seq, allow = ('narrow', '--narrow-casts') if t.size == 4 else ('x87c', '--x87-casts')
+        if seq not in s.opts:
+            raise SyntaxError('--x87-ext: (%s) of a float10 needs the site check: give %s (the allowed ordinals, or \'\' for none)'
+                              % ('float' if t.size == 4 else 'double', allow))
+        ids = s.__dict__.setdefault(seq + '_ids', {})
+        k_site = ids.setdefault(id(e), len(ids))   # one ordinal sequence with the f64 narrowing casts (narrow_ids)
+        fire = s.opts[seq] == 'all' or k_site in s.opts[seq]
+        if k_site == len(ids) - 1 and k_site not in s.opts.setdefault(seq + '_seen', set()):
+            s.opts[seq + '_seen'].add(k_site)
+            s.opts.setdefault(seq + '_rows', []).append((k_site,) + getattr(t, 'pos', (0, 0)) + (int(fire),))
+            s.opts.setdefault(seq + '_f80', set()).add(k_site)
+        if not fire: return v   # no store-and-reload: the register keeps 80 bits
+        return s.x87_conv(v, t)   # fst / fstp m32 / m64, then the reload
+
+    def x87_bin(s, op, va, vb):
+        """a binary operator with a float10 operand (--x87-ext): X80 operations, exact compares"""
+        fa, fb = s.conv(va, F80)[0], s.conv(vb, F80)[0]
+        if op in REL_OPS:
+            cls = s.opts.get('nancls', {}).get(getattr(op, 'idx', None))
+            if cls not in ('T', 'F'):
+                raise SyntaxError('float compare %r (operator %s) has no x87 NaN class: give --nan, or a --nanclass override' % (op, getattr(op, 'idx', None)))
+            return ('(%s).fcmp(%s, %d, %s)' % (fa, fb, REL_OPS.index(op), 'true' if cls == 'T' else 'false'), BOOL)
+        if op in ('+', '-', '*', '/'):
+            return ('(%s).%s(%s, %s)' % (fa, {'+': 'add', '-': 'sub', '*': 'mul', '/': 'div'}[op], fb, X87_CW), F80)
+        raise SyntaxError('float10 operator ' + op)
 
     def truth(s, v):
         e, t = v
@@ -461,6 +559,15 @@ class Gen:
         if name in s.globals: return s.globals[name]
         return I32
 
+    def site_type(s, name):
+        """(--width-facts, site facts v6) the type of this token's access: a mixed-width global's token takes the width
+        of the instruction its row cites (width_audit checked it against the asm); every other token its global's type"""
+        ws = s.opts.get('width_site')
+        f = ws.get(getattr(name, 'site', None)) if ws else None
+        t = s.global_type(name)
+        if f is None or f[0] == 'width-kept' or f[2] == t.size: return t
+        return {(1, 'sx'): I8, (1, 'zx'): U8, (2, 'sx'): I16, (2, 'zx'): U16, (1, '-'): U8, (2, '-'): U16, (4, 'sx'): I32, (4, 'zx'): U32, (4, '-'): I32}[(f[2], f[3])]
+
     def global_addr(s, name):
         m = re.match(r'_?(?:DAT|PTR_DAT|PTR)_([0-9a-f]{8})(?:_(\d+))?$', name)
         if not m:   # Ghidra's PTR_<pointee label>_<address> (2026-11-24: PTR_s_..._004ad380, a pointer to a string)
@@ -478,7 +585,7 @@ class Gen:
             n = e[1]
             if n in s.mem_locals: a, t = s.mem_locals[n]; return ('mem', a, t)
             if n in s.vars: return ('var', n, s.vars[n])
-            if re.match(r'_?(DAT|PTR_DAT)_', n) or re.match(r'_?PTR_\w*_[0-9a-f]{8}$', n): return ('mem', '0x%xu32' % s.global_addr(n), s.global_type(n))
+            if re.match(r'_?(DAT|PTR_DAT)_', n) or re.match(r'_?PTR_\w*_[0-9a-f]{8}$', n): return ('mem', '0x%xu32' % s.global_addr(n), s.site_type(n))
             ms = re.match(r's_\w*_([0-9a-f]{8})$', n)   # a string constant's bytes (pieces of it, 2026-11-24)
             if ms: return ('mem', '0x%xu32' % int(ms.group(1), 16), U8)
             raise SyntaxError('unknown variable ' + n)
@@ -523,6 +630,7 @@ class Gen:
             t = lv[2]
             if t.kind == 'ptr': return ('mem.u32(%s)' % lv[1], t)
             if t.kind == 'void': raise SyntaxError('void read')
+            if t.kind == 'float' and t.size == 10: raise SyntaxError('--x87-ext: a float10 in memory (%s) is not supported' % lv[1])
             if t.kind == 'float': return ('(mem.f%d(%s) as f64)' % (8 * t.size, lv[1]), t)
             if t.rust() == 'i8': return ('(mem.u8(%s) as i8)' % lv[1], t)
             return ('mem.%s(%s)' % (t.rust(), lv[1]), t)
@@ -571,6 +679,7 @@ class Gen:
             return '%s = %s;' % (lv[1], s.conv(v, lv[2])[0])
         if lv[0] == 'mem':
             t = lv[2]
+            if t.kind == 'float' and t.size == 10: raise SyntaxError('--x87-ext: a float10 in memory (%s) is not supported' % lv[1])
             if t.kind == 'float':   # fstp to memory: rounded to the stored width (RC = nearest)
                 fv = s.conv(v, t)[0]
                 if re.search(r'\(mem[,)]', fv):
@@ -590,6 +699,8 @@ class Gen:
                 # an uncast f32 global stored to a dword slot: Ghidra prints every float->int conversion as a cast,
                 # so this is a plain dword copy (`mov ecx,[G]; mov [D],ecx`), bits kept (Claude, 2026-11-18)
                 return 'mem.set_%s(%s, mem.%s(%s));' % (tt.rust(), lv[1], tt.rust(), mf.group(1))
+            if v[1].kind == 'float' and v[1].size == 10 and tt.kind == 'int' and tt.size == 4:   # --x87-ext: fstp DWORD of a float10
+                return 'mem.set_%s(%s, (%s).to_f32(%s).to_bits() as %s);' % (tt.rust(), lv[1], v[0], X87_CW, tt.rust())
             if v[1].kind == 'float' and tt.kind == 'int' and tt.size == 4:
                 # any uncast float stored to a dword slot is an `fstp DWORD`: the f32 bits (generalised 2026-11-23, module 4
                 # `<global>[k] = <float>` into an undefined4 array; Ghidra prints numeric conversions as casts)
@@ -648,6 +759,11 @@ class Gen:
                 except SyntaxError: lv = None
                 if lv and lv[0] == 'mem' and lv[2].kind == 'int' and lv[2].size > t.size:
                     return s.read_lv(('mem', lv[1], t))
+            # class fix (2026-12-06, parity finding 16, 0x40f510 / 0x40f8f0): `(uint)p[3]` of a float field at a displacement
+            # no x87 float instruction of the function uses is a read of the field's bits (asm: test byte [ecx+0xc],1), not a
+            # numeric conversion: converting a float needs an fld of it. As fieldbits, from the other side.
+            if t.kind == 'int' and t.size == 4 and e[2][0] in ('idx', 'un') and s.floatbits(e[2]):
+                return s.conv((('mem.u32(%s)' % s.lvalue(e[2])[1]), U32), t)
             # class fix (2026-11-23, 0x40fc00, found by fnsweep): `(float)((uint)F | K)` with a float F is a bit operation on
             # the stored float word (asm: mov eax,[x]; or al,K; mov [x],eax), not a float -> int -> float conversion
             x = e[2]
@@ -671,6 +787,22 @@ class Gen:
             v = s.ex(e[2])
             if t.kind == 'ptr': return (s.conv(v, U32)[0], t)
             if t.kind == 'void': return v
+            if t.kind == 'float' and v[1].kind == 'float' and t.size == 10: return s.conv(v, t)   # --x87-ext: (float10) of a value
+            if t.kind == 'float' and v[1].kind == 'float' and v[1].size == 10: return s.x87_cast(e, t, v)   # --x87-ext: site check
+            # --narrow-casts (opt-in, default off; another port, 2026-12-06, DM + advisor): an EXPLICIT narrowing cast in the
+            # text, (float) of a double / float10 value, is a real f32 rounding where the original goes through a 4-byte
+            # slot (fst/fstp m32 then reload; the x87 oracle showed it). Implicit conversions keep the x87-register rule.
+            # Sites are numbered in parse order per function (0, 1, ...); 'all' or a comma list of the allowed ordinals,
+            # which a port takes from the site check (a store to a 4-byte operand at the cast's defining op).
+            if t.kind == 'float' and t.size == 4 and v[1].kind == 'float' and v[1].size > 4 and 'narrow' in s.opts:
+                ids = s.__dict__.setdefault('narrow_ids', {})
+                k_site = ids.setdefault(id(e), len(ids))   # stable when an expression is translated more than once
+                fire = s.opts['narrow'] == 'all' or k_site in s.opts['narrow']
+                if k_site == len(ids) - 1 and k_site not in s.opts.setdefault('narrow_seen', set()):
+                    s.opts['narrow_seen'].add(k_site)
+                    s.opts.setdefault('narrow_rows', []).append((k_site,) + getattr(t, 'pos', (0, 0)) + (int(fire),))
+                if fire:
+                    return ('((%s) as f32 as f64)' % v[0], t)
             return s.conv(v, t)
         if k == 'un':
             op = e[1]
@@ -689,6 +821,7 @@ class Gen:
             v = s.ex(e[2])
             if op == '!': return ('(!%s)' % s.truth(v)[0], BOOL)
             v = s.promote(v)
+            if v[1].kind == 'float' and v[1].size == 10 and op == '-': return ('(%s).fchs(%s)' % (v[0], X87_CW), v[1])   # --x87-ext
             if v[1].kind == 'float' and op == '-': return ('(-%s)' % v[0], v[1])
             if op == '-': return ('%s.wrapping_neg()' % v[0], v[1])
             if op == '~': return ('(!%s)' % v[0], v[1])   # parenthesised: a following .method() must not bind first (2026-11-23, 0x407970 ~x + 1)
@@ -697,6 +830,7 @@ class Gen:
             if op in ('&&', '||'):
                 return ('(%s %s %s)' % (s.truth(s.ex(a))[0], op, s.truth(s.ex(b))[0]), BOOL)
             va, vb = s.ex(a), s.ex(b)
+            if (va[1].kind == 'float' and va[1].size == 10) or (vb[1].kind == 'float' and vb[1].size == 10): return s.x87_bin(op, va, vb)   # --x87-ext
             if va[1].kind == 'float' or vb[1].kind == 'float':   # x87 arithmetic: f64 (53-bit precision)
                 F = T('float', 8); fa, fb = s.conv(va, F)[0], s.conv(vb, F)[0]
                 if op in ('==', '!=', '<', '>', '<=', '>='):
@@ -757,6 +891,7 @@ class Gen:
             raise SyntaxError('op ' + op)
         if k == '?:':
             c = s.truth(s.ex(e[1]))[0]; a = s.ex(e[2]); b = s.ex(e[3])
+            if any(x[1].kind == 'float' and x[1].size == 10 for x in (a, b)): raise SyntaxError('--x87-ext: float10 operands of ?: are not supported')
             pa, pb, t = s.arith_pair(a, b)
             return ('(if %s { %s } else { %s })' % (c, pa[0], pb[0]), t)
         if k == 'asg':
@@ -861,7 +996,9 @@ class Gen:
             x = s.conv(s.as_int(s.ex(e[2][0])), U32)[0]; t = {1: U8, 2: U16, 4: U32}[mm]
             return ('((%s >> %d) as %s)' % (x, 8 * k2[1], t.rust()), t)
         if name not in s.calls: raise SyntaxError('no call table entry for ' + name)
-        tmpl, ptypes, rtype = s.calls[name]
+        ent = s.calls[name]
+        if s.opts.get('x87ext') and len(ent) > 3: ent = ent[3]   # --x87-ext: the row's x87 form (float10 arguments / result)
+        tmpl, ptypes, rtype = ent[:3]
         args = []
         # class fix (2026-11-24, module 4 0x424ef0(double, double) called as (x, 0x9ca890, 0x9ca894) and
         # (0, 0, 0x9999999a, 0x3ff19999)): when a call has more arguments than the callee's parameters, a double parameter
@@ -901,6 +1038,21 @@ class Gen:
         try: code = tmpl.format(*args)
         except IndexError: raise SyntaxError('call %s: %d argument(s) for the template %r (Ghidra dropped arguments?)' % (name, len(args), tmpl))
         return (code, parse_ctype(rtype) if rtype else VOID)
+
+    def floatbits(s, x):
+        """x is a 4-byte float memory load at a constant displacement that no x87 float instruction uses (finding 16)"""
+        fl = s.opts.get('fl_disps')
+        if fl is None: return False
+        try: lv = s.lvalue(x)
+        except SyntaxError: return False
+        if lv[0] != 'mem' or lv[2].kind != 'float' or lv[2].size != 4: return False
+        d = None
+        if x[0] == 'idx' and x[2][0] == 'num': d = 4 * x[2][1]
+        elif x[0] == 'un' and x[1] == '*':
+            y = x[2]
+            while y[0] == 'cast': y = y[2]
+            if y[0] == 'bin' and y[1] == '+' and y[3][0] == 'num': d = y[3][1]
+        return d is not None and d not in fl
 
     def fieldbits(s, x, store=False):
         """x is a 4-byte integer memory load at a constant displacement that no fi* instruction uses (asm_fi_disps)"""
@@ -1066,7 +1218,7 @@ class Gen:
                 s.mem_locals[n] = ('__f.0.wrapping_add(0x%x)' % off, t); off += (sz(t, arr) + 3) & ~3; framed = True
             else:
                 s.vars[n] = t
-                lines.append('    let mut %s: %s = %s;' % (n, t.rust(), 'false' if t.kind == 'bool' else '0.0' if t.kind == 'float' else '0'))
+                lines.append('    let mut %s: %s = %s;' % (n, t.rust(), 'false' if t.kind == 'bool' else (X87_T + '::zero()' if t.size == 10 else '0.0') if t.kind == 'float' else '0'))
         # class fix (2026-11-23, module 4: 0x414590 / 0x414b40 take &param_N): when a parameter's address is taken, all
         # parameters get a block in the frame laid out as on the caller's stack (4 bytes each, 8 for double), filled on
         # entry; the code then reads and writes them there (the address of a parameter is often used as a vector of parameters)
@@ -1198,6 +1350,21 @@ def asm_global_types(exe, func_addr, dec_dir):
             mn, sz, a = m.group(1), m.group(2), int(m.group(3), 16)
         d = seen.setdefault(a, {'size': set(), 'sx': False, 'zx': False})
         d['size'].add({'BYTE': 1, 'WORD': 2, 'DWORD': 4, 'QWORD': 8}[sz])
+        # (--width-facts, site facts v6, 2026-12-10) every access instruction: address, bytes, sign of a narrow read,
+        # read / write, direct (ds:) or indexed; the width audit matches the facts' instructions against these
+        mi = re.match(r'\s*([0-9a-f]+):', line)
+        if mi:
+            ops = line.split('\t')[-1].split(None, 1); dst = ops[1].split(',')[0] if len(ops) > 1 else ''
+            memdst = 'ds:0x' in dst or ('PTR [' in dst and '+0x' in dst)
+            wr = memdst and mn not in ('cmp', 'test', 'push')
+            rd = not memdst or mn not in ('mov',)
+            # the instruction's own sign: movsx / imul / idiv read the operand signed, movzx / mul / div unsigned
+            sgn = 'sx' if mn in ('movsx', 'imul', 'idiv') else 'zx' if mn in ('movzx', 'mul', 'div') else '-'
+            if mn == 'mov' and sz in ('BYTE', 'WORD') and not memdst:
+                mreg = re.search(r'\tmov\s+([a-d][xlh]|[sd]i|bp),', line)
+                fs = follow_sign(k, mreg.group(1)) if mreg else None
+                sgn = 'sx' if fs == 'movsx' else 'zx' if fs == 'movzx' else '-'
+            d.setdefault('ins', []).append((int(mi.group(1), 16), {'BYTE': 1, 'WORD': 2, 'DWORD': 4, 'QWORD': 8}[sz], sgn, wr, rd, 'ds:0x' in line))
         if mn == 'movsx': d['sx'] = True
         if mn == 'movzx': d['zx'] = True
         if mn.startswith('f') and not mn.startswith('fi') and mn not in ('fnstcw', 'fldcw', 'fnstsw', 'fstcw', 'fstsw'):
@@ -1216,6 +1383,7 @@ def asm_global_types(exe, func_addr, dec_dir):
                 if fs == 'movsx': d['sx'] = True
                 if fs == 'movzx': d['zx'] = True
     types, notes = {}, []
+    asm_global_types.ins = {a: d.get('ins', []) for a, d in seen.items()}   # (--width-facts) the access instructions per global
     for a, d in sorted(seen.items()):
         if len(d['size']) != 1: notes.append('0x%x accessed with sizes %s: left to the default/--global' % (a, sorted(d['size']))); continue
         sz = d['size'].pop()
@@ -1246,6 +1414,15 @@ def asm_fi_disps(exe, func_addr, dec_dir):
         fs.add((int(m.group(2), 16) * (1 if m.group(1) == '+' else -1)) if m else 0)
     global _FILD_QWORD
     _FILD_QWORD = bool(re.search(r'\tfild\s+QWORD PTR', out))
+    # parity finding 16 (2026-12-06): every displacement an x87 float instruction (fld, fst, fadd, fcom ...) reads or writes;
+    # a float field none of them uses is never converted numerically (that needs an fld of it): see Gen.floatbits
+    global _FL_DISPS
+    _FL_DISPS = set()
+    for op in re.findall(r':\t[0-9a-f ]+\tf(?!i)\w+\s+(?:DWORD|QWORD) PTR (\S+)', out):
+        m = re.match(r'ds:0x([0-9a-f]+)$', op)
+        if m: _FL_DISPS.add(int(m.group(1), 16)); continue
+        m = re.search(r'([+-])0x([0-9a-f]+)\]$', op)
+        _FL_DISPS.add((int(m.group(2), 16) * (1 if m.group(1) == '+' else -1)) if m else 0)
     # a field copied through a register into a stack temporary that an fi* instruction then reads (`mov eax,[ebx+0x8];
     # mov [esp+0x10],eax; ... fimul DWORD PTR [esp+0x10]`, 2026-11-24 module 5 0x401000): the field's displacement counts
     # as converted too (followed within the function's linear code: register -> last field load, stack temp -> field)
@@ -1263,6 +1440,65 @@ def asm_fi_disps(exe, func_addr, dec_dir):
         m = re.search(r'([+-])0x([0-9a-f]+)\]$', op)
         ds.add((int(m.group(2), 16) * (1 if m.group(1) == '+' else -1)) if m else 0)
     return ds | via, fs
+
+def prologue_depth(lines):
+    """(depth, ebp) of the body: register pushes, `sub esp`, `mov ebp,esp`, plus a callee-saved push MSVC deferred into
+    the code (seen in another game: `push esi` at instruction 23, 2026-12-05): the first push of ebx/ebp/esi/edi not
+    saved yet counts when the register is restored in an epilogue, i.e. it is in a run of pops that ends with
+    `[add esp,N;] ret` (MSVC pops the deferred one first: `pop esi; pop edi; pop ebp; pop ebx; add esp,0x2d4; ret`)."""
+    ops = [(m.group(1), m.group(2).strip()) for m in lines]
+    epi = set()
+    for i, (mn, o) in enumerate(ops):
+        if mn != 'ret': continue
+        j = i - 1
+        if j >= 0 and ops[j][0] == 'add' and ops[j][1].startswith('esp,'): j -= 1
+        while j >= 0 and ops[j][0] == 'pop': epi.add(ops[j][1]); j -= 1
+    delta, ebp, saved, body_done = 0, None, set(), False
+    for mn, o in ops:
+        if mn == 'push' and o in ('ebx', 'ebp', 'esi', 'edi') and o not in saved and (not body_done or o in epi):
+            saved.add(o); delta += 4; continue
+        if body_done: continue
+        if mn == 'sub' and o.startswith('esp,') and o.split(',')[1].startswith('0x'): delta += int(o.split(',')[1], 16); continue
+        if mn == 'mov' and o == 'ebp,esp': ebp = -delta; continue
+        body_done = True
+    return delta, ebp
+
+
+def asm_local_signs(exe, func_addr, dec_dir, names=frozenset()):
+    """Class fix (2026-12-05, parity finding 5: a level-loader `(int)CONCAT11(hi, lo)` of two stack bytes is a
+    MOVSX in the original, c2rs zero-extended it): {(entry-relative offset, size): True signed | False} of every
+    `movsx|movzx r, BYTE|WORD PTR [esp+d]` (or [ebp+d]) at the body's steady stack depth - after the prologue's
+    register pushes and `sub esp`. (A running esp count in address order miscounts around early-return epilogues and
+    deferred cdecl `add esp`; a load inside a call's argument pushes then finds no local and changes nothing.) A slot
+    loaded both ways is left out. `names`: the entry-relative offsets of the decompile's named locals (they correct
+    the depth, see below). Hand-written (Claude), the sweep tools/signsweep.py uses the same rule."""
+    out = fn_disasm(exe, func_addr, dec_dir)
+    lines = [m for m in (re.search(r':\t[0-9a-f ]+\t(\w+)\s*(.*)$', l) for l in out.split('\n')) if m]
+    delta, ebp = prologue_depth(lines)
+    body, seen = delta, {}
+    for m in lines:
+        mn, ops = m.group(1), m.group(2).strip()
+        mm = re.match(r'(?:BYTE|WORD) PTR \[(esp|ebp)([+-]0x[0-9a-f]+)?\]$', ops.split(',', 1)[1].strip()) if mn in ('movsx', 'movzx') and ',' in ops else None
+        if mm:
+            d = int(mm.group(2) or '0', 16)
+            off = d - body if mm.group(1) == 'esp' else (d + ebp if ebp is not None else None)
+            if off is not None: seen.setdefault((off, 1 if 'BYTE' in ops else 2), set()).add(mn == 'movsx')
+    return {k: v.pop() for k, v in seen.items() if len(v) == 1}
+
+
+def signed_concats(csrc, signs, notes):
+    """`(int|uint)CONCAT11(hi, lo)` with lo a stack local (local_X / xStack_X, or element [i] of one) whose 2-byte
+    slot the original loads with MOVSX becomes `(int)(short)CONCAT11(hi, lo)`: Ghidra prints both loads the same way
+    (asm_local_signs). Same line count."""
+    def rep(m):
+        off = -int(m.group(3), 16) + int(m.group(4) or 0)
+        if signs.get((off, 2)) is True:
+            notes.append('CONCAT11 at stack %d sign-extended (movsx)' % off)
+            return '(int)(short)CONCAT11(%s' % m.group(2)
+        return m.group(0)
+    # (2026-12-09, CC3A 0x4b237c: the low byte of a stack local printed with a byte cast escaped the pattern)
+    return re.sub(r'\((int|uint)\)CONCAT11\(((?:[^,()]|\([^()]*\))+,\s*(?:\((?:byte|char|uchar|undefined1)\)\s*)?(?:local|[a-z]{1,3}Stack)_([0-9a-f]+)(?:\[(\d+)\])?\s*\))', rep, csrc)
+
 
 def asm_param_signs(exe, func_addr, dec_dir):
     """Class fix (2026-11-24, a shadow-corner function's `(int)<param>._2_2_`): Ghidra's pieces of a parameter
@@ -1295,6 +1531,139 @@ def asm_param_signs(exe, func_addr, dec_dir):
             if v.startswith('0x'): delta -= int(v, 16)
         elif mn == 'mov' and ops == 'ebp,esp': ebp = -delta   # [ebp+d] = entry esp + d + ebp
     return {k: v.pop() for k, v in seen.items() if len(v) == 1}
+
+def load_width_facts(opts, path):
+    """--width-facts <tsv> (site facts v6, family width; independent of --site-facts, whose families stay off unless
+    given): opts['wf'] = {'width': {(address, token line, rank): (kind, instruction, bytes, sign)}, 'unsure': {address:
+    reason}, 'fams'}. Fail closed: a file older than v6, a malformed row, no text row for this input's hash."""
+    fid = opts.get('fid', '0'); sha = hashlib.sha256(open(path, 'rb').read()).hexdigest()
+    wf = {'width': {}, 'unsure': {}, 'fams': set()}; hashes = set()
+    with open(opts['width_facts'], encoding='utf-8') as f:
+        first = f.readline().rstrip('\n')
+        if first != '#site-facts v6': raise SiteReject('format', 'header %r: --width-facts needs `#site-facts v6`' % first[:30])
+        for l in f:
+            if l.startswith('#') or not l.strip(): continue
+            r = l.rstrip('\n').split('\t')
+            if r[0] not in ('text', 'fact'): raise SiteReject('format', 'unknown row type %r' % r[0][:20])
+            if len(r) < 2 or r[1] != fid: continue
+            if r[0] == 'text':
+                if len(r) < 5: raise SiteReject('format', 'a text row with %d fields' % len(r))
+                if r[3] == 'width': wf['fams'].add('width'); hashes.add(r[2])
+                continue
+            if len(r) < 8: raise SiteReject('format', 'a fact row with %d fields' % len(r))
+            kind, addr, src, det = r[2], r[3], r[6], r[7].split()
+            if kind == 'unsure':
+                if r[7].startswith('width ') and len(det) > 1: wf['unsure'][int(det[1], 16)] = r[7]
+                continue
+            if kind not in ('width-read', 'width-write', 'width-kept'): continue
+            if src not in ('pcode', 'hand') or len(det) < 5 or det[2] not in ('sx', 'zx', '-'): raise SiteReject('format', 'a %s row with the detail %r' % (kind, r[7][:40]))
+            pos = (int(det[0], 16), int(det[3]), int(det[4]))
+            if pos in wf['width']: raise SiteReject('position', 'two width rows for the token %d of 0x%x on line %d' % (pos[2], pos[0], pos[1]))
+            wf['width'][pos] = (kind, int(addr, 16), int(det[1]), det[2])
+    wb = opts.get('width_base')   # (DM 2026-12-10, narrow line-preserving carry, 0043a880 only) explicit, never discovered
+    if wb:
+        bsha = hashlib.sha256(open(wb, 'rb').read()).hexdigest()
+        if wf['fams'] and hashes != {bsha}: raise SiteReject('hash', 'the width text row is for another text than the base %s (%s...)' % (wb, bsha[:12]))
+        bl, il = open(wb, 'rb').read().split(b'\n'), open(path, 'rb').read().split(b'\n')
+        if len(bl) != len(il): raise SiteReject('carry', 'the input has %d lines, the base %s %d: not line-preserving' % (len(il), wb, len(bl)))
+        wf['difflines'] = [k + 1 for k in range(len(il)) if il[k] != bl[k]]
+        print('// c2rs width base: %s sha256 %s; input sha256 %s; refpatch row: %s; differing lines: %s' % (wb, bsha, sha, opts.get('width_base_row', '-'), ','.join(map(str, wf['difflines'])) or 'none'))
+    elif wf['fams'] and hashes != {sha}: raise SiteReject('hash', 'the width text row is for another text than this input (%s...)' % sha[:12])
+    opts['wf'] = wf
+
+
+def width_audit(opts, csrc):
+    """(--width-facts, site facts v6, DM 2026-12-10, reNowhere P3) Per global the asm pass sees accessed with more than
+    one size: every token of it in the text has a width row; each row's instruction accesses it with the row's size (a
+    narrow read with the row's sx/zx; none or unclear is a reject) and direction; every access instruction of it is
+    cited by a row; a narrow store is only the printed `G = CONCATxy((cast)H, lo)` whose H = G + bytes is a width-kept
+    row of that line. A global failing any of these is rejected together with every mixed-width global whose byte range
+    (address .. address + widest access) overlaps its own (an overlap cluster): rejected globals keep exactly today's
+    emission and are listed (stderr `c2rs width REJECT ...` and an output comment), never silently. Sets
+    opts['width_site'] = {(address, line, rank): row} for the accepted globals' tokens."""
+    if not opts.get('width_facts'): return
+    sf = opts['wf']; ins = getattr(asm_global_types, 'ins', {})
+    mixed = {a for a, l in ins.items() if len({x[1] for x in l}) > 1}
+    per, pos = {}, []
+    for k, v, ln in lex(csrc):
+        mg = re.fullmatch(r'_?DAT_([0-9a-f]{8})', v) if k == 'id' else None
+        if not mg: continue
+        a = int(mg.group(1), 16); r = per.get((ln, a), 0); per[(ln, a)] = r + 1
+        if a in mixed: pos.append((a, ln, r, v))
+    if pos and 'width' not in sf['fams']: raise SiteReject('no text row', 'no text row of this function lists the family `width` (mixed-width globals: %s)' % ', '.join('0x%x' % a for a in sorted(mixed)))
+    if sf.get('difflines'):
+        # the carry rule: no differing line holds a v6 fact row of the base or a token of an audited global (a mixed-width
+        # global of this function or one whose byte range meets one); else the function rejects
+        aud = set(mixed)
+        rngs = [(a, a + max(x[1] for x in ins[a])) for a in mixed]
+        aud |= {g for g, l in ins.items() for (lo, hi) in rngs if g < hi and lo < g + max(x[1] for x in l)}
+        tok = {}
+        for k, v, ln in lex(csrc):
+            mg = re.fullmatch(r'_?DAT_([0-9a-f]{8})', v) if k == 'id' else None
+            if mg: tok.setdefault(ln, set()).add(int(mg.group(1), 16))
+        # (DM 2026-12-10, CORRECT_COURSE) differing lines carry NOTHING: no fact row keyed to a differing line is applied
+        # (an explicit per-line exemption driven by the differing-line set: the rows are removed before any use and
+        # listed), and the emitted text of every differing line must equal the flag-off text (checked after translation)
+        for ln in sf['difflines']:
+            hit = tok.get(ln, set()) & aud
+            if hit: raise SiteReject('carry', 'the differing line %d holds the audited global(s) %s' % (ln, ', '.join('0x%x' % g for g in sorted(hit))))
+        dl = set(sf['difflines'])
+        for k in sorted(k for k in sf['width'] if k[1] in dl):
+            f = sf['width'].pop(k)
+            print('// c2rs width carry: not applied (differing line): line %d, 0x%x token %d, %s %d bytes at 0x%x' % (k[1], k[0], k[2], f[0][6:], f[2], f[1]))
+        opts['width_carry_lines'] = sorted(dl)
+    def kept_ok(a, ia):   # the instruction stores the bytes just below a and touches nothing of a
+        return not [x for x in ins.get(a, []) if x[0] == ia] and any(x[0] == ia and x[3] and g + x[1] == a for g, l in ins.items() for x in l)
+    site, bad = {}, {}
+    def no(a, msg): bad.setdefault(a, []).append(msg)
+    for a, ln, r, v in pos:
+        f = sf['width'].get((a, ln, r))
+        if f is None:
+            no(a, '(unsure) ' + sf['unsure'][a] if a in sf['unsure'] else '(position) no width row for the token %d of %s on line %d' % (r, v, ln)); continue
+        kind, ia, b, sg = f
+        if kind == 'width-kept':
+            if not kept_ok(a, ia): no(a, '(disagreement) the width-kept row of %s line %d cites 0x%x, which does not store the bytes below it' % (v, ln, ia))
+            else: site[(a, ln, r)] = f
+            continue
+        acc = [x for x in ins.get(a, []) if x[0] == ia]
+        if not acc: no(a, '(disagreement) the %s row of %s line %d cites 0x%x, which does not access 0x%x' % (kind, v, ln, ia, a)); continue
+        x = acc[0]
+        if x[1] != b: no(a, '(disagreement) the %s row of %s line %d says %d bytes, the instruction at 0x%x %d' % (kind, v, ln, b, ia, x[1])); continue
+        if (kind == 'width-write' and not x[3]) or (kind == 'width-read' and not x[4]): no(a, '(disagreement) the %s row of %s line %d: the instruction at 0x%x does not %s it' % (kind, v, ln, ia, 'write' if kind == 'width-write' else 'read')); continue
+        if kind == 'width-read' and b < 4:
+            if sg == '-' or x[2] == '-': no(a, '(sign) the %d-byte read of %s line %d (0x%x) has no sign (row %s, asm %s)' % (b, v, ln, ia, sg, x[2])); continue
+            if sg != x[2]: no(a, '(disagreement) the %d-byte read of %s line %d: row %s, asm %s at 0x%x' % (b, v, ln, sg, x[2], ia)); continue
+        site[(a, ln, r)] = f
+    printed = {p[0] for p in pos}
+    for a in sorted(printed):
+        cited = {f[1] for (g, _, _), f in sf['width'].items() if g == a}
+        for x in ins[a]:
+            if x[0] not in cited: no(a, '(uncited) the instruction at 0x%x (%d bytes) accesses 0x%x; no width row cites it' % (x[0], x[1], a))
+    lines = csrc.split('\n')
+    for (a, ln, r), f in sorted(site.items()):
+        if f[0] != 'width-write': continue
+        t = opts['globals'].get('DAT_%08x' % a, I32)
+        if f[2] >= t.size: continue
+        m = re.match(r'\s*_?DAT_%08x\s*=\s*CONCAT(\d)(\d)\(\s*(?:\(\w+\)\s*)?_?DAT_%08x\s*,' % (a, a + f[2]), lines[ln - 1])
+        kf = sf['width'].get((a + f[2], ln, 0))
+        if not (m and int(m.group(2)) == f[2] and int(m.group(1)) + int(m.group(2)) == t.size and kf and kf[0] == 'width-kept' and kf[1] == f[1] and kept_ok(a + f[2], f[1])):
+            no(a, '(store-width) line %d stores %d bytes of 0x%x (instruction 0x%x) where the text prints %d, not as the unchanged upper bytes plus a new low part' % (ln, f[2], a, f[1], t.size))
+    # overlap clusters: a rejected global rejects every printed mixed-width global whose byte range meets its own
+    rng = {a: (a, a + max(x[1] for x in ins[a])) for a in printed}
+    rej = set(bad); grow = True
+    while grow:
+        grow = False
+        for a in printed - rej:
+            if any(rng[a][0] < rng[b][1] and rng[b][0] < rng[a][1] for b in rej):
+                no(a, '(overlap) its bytes 0x%x..0x%x meet a rejected global' % rng[a]); rej.add(a); grow = True
+    opts['width_site'] = {k: f for k, f in site.items() if k[0] not in rej}
+    opts['width_rej'] = {a: bad[a] for a in sorted(rej)}
+    for a in sorted(rej):
+        msg = 'c2rs width REJECT %s 0x%x: %s' % (opts.get('fid'), a, ' | '.join(dict.fromkeys(bad[a]))[:600])
+        sys.stderr.write(msg + '\n'); print('// ' + msg)
+    for (a, ln, r), f in sorted(opts['width_site'].items()):
+        print('// c2rs width: 0x%x line %d token %d: %s %d bytes %s at 0x%x' % (a, ln, r, f[0][6:], f[2], f[3], f[1]))
+
 
 def asm_float_consts(exe, func_addr, dec_dir):
     """Values of the f32 / f64 constants this function's x87 instructions read from the exe's data (fld / fmul / fadd /
@@ -1688,7 +2057,16 @@ impl Drop for Frame { fn drop(&mut self) { SP.with(|s| s.set(s.get().wrapping_ad
 /// Call stack of generated functions (diagnostics: names the innermost running function for MEMWATCH, WRITELOG and
 /// the reader check; hand-written prelude).
 thread_local! { pub static CALLS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) }; }
+/// per CALLS entry: TR_SEQ at the call's entry (a trace entry newer than it was made by this call; the taint check)
+thread_local! { pub static CALL_SEQ: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) }; }
 pub struct Enter;
+/// per CALLS entry under the memory hooks: a unique call-instance id (stampwatch: "own store in this call"; TR_SEQ does not
+/// advance in functions generated without trace lines). Hand-written, 2026-12-15.
+thread_local! { pub static CALL_ID: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) }; }
+thread_local! { static NEXT_CALL_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) }; }
+/// CALL_SEQ / CALLS length mismatches seen under the memory hooks (DM 2026-12-15: must stay 0 in a parity pass; rplay
+/// prints it at the end, non-zero = STOP). Hand-written (FINDINGS P7 hand edit in the generated tree's prelude).
+pub static CALLSEQ_MISMATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Harness aid: when Some, the number of entries of each generated function.
 thread_local! { pub static ENTRIES: std::cell::RefCell<Option<std::collections::HashMap<u32, u32>>> = const { std::cell::RefCell::new(None) }; }
 /// the innermost running generated function of the game thread, for a watchdog thread (BBLIT probe.c WATCH; 0 = none)
@@ -1704,17 +2082,23 @@ pub static PACER_FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// nanoseconds since the first call (the marks' clock)
 pub fn mark_ns() -> u64 { static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new(); T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 }
 impl Enter { #[inline] pub fn new(f: u32) -> Enter {
-    CALLS.with(|c| c.borrow_mut().push(f)); ENTRIES.with(|e| if let Some(m) = e.borrow_mut().as_mut() { *m.entry(f).or_insert(0) += 1; });
+    CALLS.with(|c| c.borrow_mut().push(f)); if crate::mem::MEM_HOOKS.load(std::sync::atomic::Ordering::Relaxed) { let n = CALLS.with(|c| c.borrow().len()); CALL_SEQ.with(|c| { let mut c = c.borrow_mut(); c.push(TR_SEQ.load(std::sync::atomic::Ordering::Relaxed)); if c.len() != n { CALLSEQ_MISMATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed); } }); if crate::stampwatch::armed() { CALL_ID.with(|c| c.borrow_mut().push(NEXT_CALL_ID.with(|x| { let v = x.get(); x.set(v + 1); v }))); } }   // taint check only (DIAG; advisor 2026-12-09: no per-call work in a player build)
+    // the per-function entry counter (ENTRIES; next-binary item 12, perf04 2026-12-18): until now this call sat inside the comment
+    // above, so the counter never counted; diagnostic runs only (memory hooks on), no per-call work in a player build
+    if crate::mem::MEM_HOOKS.load(std::sync::atomic::Ordering::Relaxed) { ENTRIES.with(|e| if let Some(m) = e.borrow_mut().as_mut() { *m.entry(f).or_insert(0) += 1; }); }
     NOW_FN.store(f, std::sync::atomic::Ordering::Relaxed);
     // BBLIT's marks: the logic tick as the main loop 0x405950 calls it (not its nested calls during a load); the pacer's
     // entry runs the STALL check (PACER_HOOK)
     if f == 0x4065e0 && CALLS.with(|c| { let c = c.borrow(); c.len() >= 2 && c[c.len() - 2] == 0x405950 }) { FT0.store(mark_ns(), std::sync::atomic::Ordering::Relaxed); }
     if f == 0x406ee0 { PACER_FRESH.store(true, std::sync::atomic::Ordering::Relaxed); if let Some(h) = PACER_HOOK.get() { h(); } }
     Enter } }
-impl Drop for Enter { #[inline] fn drop(&mut self) { CALLS.with(|c| { let mut c = c.borrow_mut(); let f = c.pop();
+impl Drop for Enter { #[inline] fn drop(&mut self) { if crate::mem::MEM_HOOKS.load(std::sync::atomic::Ordering::Relaxed) { let n = CALLS.with(|c| c.borrow().len()); CALL_SEQ.with(|c| { let mut c = c.borrow_mut(); if c.len() == n { c.pop(); } else { CALLSEQ_MISMATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed); } }); if crate::stampwatch::armed() { CALL_ID.with(|c| { let mut c = c.borrow_mut(); if c.len() == n { c.pop(); } }); } } CALLS.with(|c| { let mut c = c.borrow_mut(); let f = c.pop();
     if f == Some(0x4065e0) && c.last() == Some(&0x405950) { FT1.store(mark_ns(), std::sync::atomic::Ordering::Relaxed); }
     if f == Some(0x406ee0) { PACER_EXIT.store(mark_ns(), std::sync::atomic::Ordering::Relaxed); }
     NOW_FN.store(c.last().copied().unwrap_or(0), std::sync::atomic::Ordering::Relaxed); }); } }
+/// the innermost running generated function of this thread, lock-free (thread-local CALLS only; stampwatch hot path,
+/// DM 2026-12-15). where_now() adds the traced line under the TRACE mutex.
+#[inline] pub fn current_fn() -> u32 { CALLS.with(|c| c.borrow().last().copied().unwrap_or(0)) }
 /// (innermost running generated function, its C line if that function is built with --trace 1, else 0).
 pub fn where_now() -> (u32, u32) {
     let f = CALLS.with(|c| c.borrow().last().copied().unwrap_or(0));
@@ -1724,14 +2108,24 @@ pub fn where_now() -> (u32, u32) {
 /// Path trace of generated code built with `--trace 1` (debugging only): (function address, C input line).
 pub static TRACE: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
 /// A new frame: zeroed (the port's defined value for locals the C code reads before writing); with stale tracking on,
-/// its bytes count as uninitialised until written (crate::mem::UNINIT; see Mem's stale-copy rule).
+/// its bytes count as uninitialised until written (crate::taint::UNINIT; the fill itself is quiet: not a copy).
 pub fn frame_enter(mem: &mut Mem, base: u32, size: u32) {
-    for i in 0..size { mem.set_u8(base + i, 0); }
-    crate::mem::UNINIT.with(|u| if let Some(set) = u.borrow_mut().as_mut() { for i in 0..size { set.insert(base + i); } });
+    let v = frame_fill();
+    { let _q = crate::taint::Quiet::new(); for i in 0..size { mem.set_u8(base + i, v); } }
+    crate::taint::frame_entered(base, size);
+}
+/// FRAMEFILL=<hex byte> (parity differential fill pass, 2026-12-07; DIAG): the value new frames are filled with instead of
+/// 0. A port run with another fill that hashes differently has read an uninitialised frame byte into game state.
+#[inline] pub fn frame_fill() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::env_var!("FRAMEFILL").ok().and_then(|s| u8::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0))
 }
 /// Coverage: every (function, C line) executed so far (functions generated with `--trace 1`).
 pub static COVER: std::sync::Mutex<Option<std::collections::HashSet<(u32, u32)>>> = std::sync::Mutex::new(None);
+/// the number of trace entries ever made (TRACE itself is cut back; the taint check keys a line execution by this)
+pub static TR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[inline] pub fn tr(f: u32, l: u32) {
+    TR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut t) = TRACE.lock() { if t.len() > 1 << 22 { let k = t.len() - 1024; t.drain(..k); } t.push((f, l)); }
     if let Ok(mut c) = COVER.lock() { c.get_or_insert_with(Default::default).insert((f, l)); }
 }
@@ -1769,13 +2163,22 @@ def ghidra_name(n, kind):
 def main():
     a = sys.argv[1:]
     if not a or a[0] == '--prelude': print(PRELUDE); return
-    opts = {'globals': {}, 'calls': {}, 'scratch': 'SCRATCH', 'src': re.split(r'[\\/]', a[0])[-1]}   # the file name on every OS (Windows paths use \)
+    opts = {'globals': {}, 'calls': {}, 'scratch': 'SCRATCH', 'src': genio.path_label(a[0])}   # the file name on every OS (Windows paths use \)
     i = 1
     while i < len(a):
         o = a[i]; v = a[i + 1] if i + 1 < len(a) else None
         if o == '--name': opts['name'] = v
         elif o == '--global': n, t = v.split('=', 1); opts['globals'][ghidra_name(n, 'DAT_')] = parse_ctype(t)
         elif o == '--f32vars': opts['f32vars'] = set(v.split(','))
+        elif o == '--narrow-report': opts['narrow_report'] = v   # TSV of every narrowing-cast site: ordinal line rank fired
+        elif o == '--narrow-casts':   # see the cast branch; the allowed ordinals come from the site check (narrowcheck.py)
+            if v == 'all' and '--narrow-casts-all-unchecked' not in a:
+                # (DM 2026-12-06) 'all' also rounds casts that never round in the original: another port's site check found
+                # 15 `(float)<double constant>` compares (FCOMP qword) among 54 sites. Only the allow-list mode is supported
+                raise SystemExit('--narrow-casts all is unchecked (it rounds compares that never round): give the site check\'s '
+                                 'ordinals, or add --narrow-casts-all-unchecked 1 for an experiment')
+            opts['narrow'] = 'all' if v == 'all' else {int(x) for x in v.split(',') if x}
+        elif o == '--narrow-casts-all-unchecked': pass   # the experiment override, read above
         elif o == '--glslots': opts['glslots'] = v
         elif o == '--glprotos': opts['glprotos'] = v
         elif o == '--localtypes':   # name=type,... : declared types of locals overridden per function (0x40d910: undefined8 = double)
@@ -1784,11 +2187,18 @@ def main():
         elif o == '--scratch': opts['scratch'] = v
         elif o == '--signature': opts['signature'] = v.split(',')
         elif o == '--asm-types': opts['asm'] = v
+        elif o == '--width-base': opts['width_base'] = v   # the dec2 text a line-preserving refpatched input was made from (narrow carry, 0043a880 only)
+        elif o == '--width-base-row': opts['width_base_row'] = v   # its refpatches/MANIFEST.tsv row, recorded in the output
+        elif o == '--width-facts': opts['width_facts'] = v   # site facts v6 file: per-site access widths of mixed-width globals (needs --asm-types); default off
         elif o == '--nan': opts['nan'] = v           # the decompile with the NaN terms kept (NanDecomp.java / RenderDecomp.java)
         elif o == '--nanbase': opts['nanbase'] = v   # the unpatched decompile the input was made from (reference patches)
         elif o == '--nanclass': opts['nanclass'] = v   # N=C,...: class of operator N that the decompile does not give (patch-added)
         elif o == '--ghidra-types': opts['gtypes'] = v   # decomp/globaltypes.tsv (GlobalTypes.java): the decompiler's type per global per function
         elif o == '--trace': opts['trace'] = v == '1'
+        elif o == '--x87-ext':   # 1: float10 values as a2m_x87::X80 (see the --x87-ext block above Gen); default off
+            if v == '1': opts['x87ext'] = True; BASE['float10'] = F80
+        elif o == '--x87-casts': opts['x87c'] = {int(x) for x in v.split(',') if x}   # allowed (double)-of-float10 ordinals
+        elif o == '--x87-cast-report': opts['x87c_report'] = v   # TSV of every (double)-of-float10 site (as --narrow-report)
         elif o == '--gen':   # comma-separated addresses of functions that are generated too: call entries from their signatures
             for addr in v.split(','):
                 opts['calls']['FUN_' + addr] = gen_call_entry(addr, opts.get('decdir', DEC2))
@@ -1827,6 +2237,7 @@ def main():
         opts['fconsts'] = asm_float_consts(opts['asm'], fa, opts.get('decdir', DEC2))
         opts['fi_disps'], opts['fst_disps'] = asm_fi_disps(opts['asm'], fa, opts.get('decdir', DEC2))
         opts['fild_qword'] = _FILD_QWORD
+        opts['fl_disps'] = _FL_DISPS
         opts['param_signs'] = asm_param_signs(opts['asm'], fa, opts.get('decdir', DEC2))
         opts['sign_unknown'] = {('DAT_%08x' % int(m, 16)) for m in re.findall(r'0x([0-9a-f]+) \d-byte, sign not seen', '; '.join(notes))}
         if opts.get('gtypes'):
@@ -1873,12 +2284,48 @@ def main():
     opts['fid'] = re.search(r'([0-9a-f]{8})\.c$', a[0]).group(1) if re.search(r'([0-9a-f]{8})\.c$', a[0]) else '0'
     mnotes = []
     raw = open(a[0]).read()
+    if opts.get('width_facts'): load_width_facts(opts, a[0])
     csrc = merge_split_locals(raw, mnotes)   # first: locals a callee fills through an array are not stale
+    if opts.get('asm') and opts.get('fid', '0') != '0':   # stack-local CONCAT11 widenings take the original's sign (2026-12-05)
+        names = frozenset(int(x, 16) for x in re.findall(r'\b(?:local|[a-z]{1,3}Stack)_([0-9a-f]+)\b', csrc))
+        csrc = signed_concats(csrc, asm_local_signs(opts['asm'], int(opts['fid'], 16), opts.get('decdir', DEC2), names), mnotes)
     st = stale_stores(csrc)
     opts['stale_lines'] = {ln for ln, _, _ in st}
     for ln, lo, hi in st: print('// c2rs stale store: line %d bytes %d..%d' % (ln, lo, hi))
     if mnotes: print('// c2rs locals notes: ' + '; '.join(mnotes))
-    print(translate(csrc, opts))
+    if opts.get('width_facts'):
+        if csrc.count('\n') != raw.count('\n'): raise SiteReject('format', 'a text rewrite before parsing changed the line count: rows keyed by line cannot be matched')
+        if not opts.get('asm'): raise SyntaxError('--width-facts needs --asm-types')
+        width_audit(opts, csrc)
+    out = translate(csrc, opts)
+    if opts.get('width_carry_lines'):
+        # the differing lines' emitted text is byte-identical with and without the width sites (traced runs: the statement
+        # segment holding the line; key 0 = the text before the first statement, the declarations)
+        def segs(o):
+            o = copy.deepcopy(o); o['trace'] = True; d, key = {0: []}, 0
+            for l in translate(csrc, o).split('\n'):
+                m = re.search(r'crate::gen::tr\(0x%s, (\d+)\);' % re.escape(o['fid']), l)
+                if m: key = int(m.group(1)); d.setdefault(key, []); continue
+                d[key].append(l)
+            return d
+        on = segs(opts); off = segs(dict(opts, width_site={}))
+        for ln in opts['width_carry_lines']:
+            k = max(x for x in on if x <= ln)
+            if on.get(k) != off.get(k): raise SiteReject('carry', 'the differing line %d: its emitted text (statement at line %d) differs from the flag-off text' % (ln, k))
+        print('// c2rs width carry: %d differing lines emitted as flag-off (byte-identical): %s' % (len(opts['width_carry_lines']), ','.join(map(str, opts['width_carry_lines']))))
+    print(out)
+    for seq, rep in (('narrow', opts.get('narrow_report')), ('x87c', opts.get('x87c_report'))):
+        if not rep: continue
+        # one row per explicit narrowing cast (float of a double / float10), for the site check (narrowcheck.py): the
+        # ordinal --narrow-casts takes, the line in the input text and the site's rank among such casts on that line
+        # (x87c: the (double) casts of a float10, --x87-casts); with --x87-ext a 5th column f80 marks float10 operands
+        rows = sorted(opts.get(seq + '_rows', []), key=lambda r: (r[1], r[2]))
+        rank, out = {}, []
+        f80 = opts.get(seq + '_f80', set()) if opts.get('x87ext') else None
+        for k, ln, ti, fired in rows:
+            rank[ln] = rank.get(ln, -1) + 1
+            out.append('%d\t%d\t%d\t%d' % (k, ln, rank[ln], fired) + ('' if f80 is None else '\t%d' % (k in f80)))
+        open(rep, 'w', newline='\n', encoding='utf-8').write('ordinal\tline\trank\tfired' + ('' if f80 is None else '\tf80') + '\n' + ''.join(l + '\n' for l in sorted(out, key=lambda l: int(l.split()[0]))))
 
 if __name__ == '__main__':
     main()

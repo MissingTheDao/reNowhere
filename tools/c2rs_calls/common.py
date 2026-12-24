@@ -46,7 +46,7 @@
  'HOST_TEXT_FIX': ('out.text_fix(mem, {0}, {1})', ['int', 'int'], 'int'),   # 0x4470e0's re-layout string (default: the table address)   # 0x44e310's string of an id (port ids: the settings menu)
  '00449080': ('out.pad_status(mem)', [], None),
  '0040cc10': ('out.render_40cc10(mem, {0}, {1}, {2})', ['uint', 'uint', 'uint'], None),
- 'fpatan': ('crate::helpers::fpatan({0}, {1})', ['double', 'double'], 'double'),
+ 'fpatan': ('crate::helpers::fpatan({0}, {1})', ['double', 'double'], 'double', ('a2m_x87::X80::fpatan({0}, {1}, crate::x87::CW)', ['float10', 'float10'], 'float10')),
  '0044cfa0': ('out.render_text(mem, {0})', ['uint'], None),
  '0041edb0': ('out.sound_update(mem, {0})', ['uint'], None),
  '0041f450': ('out.stream_update(mem)', [], None),
@@ -75,13 +75,13 @@
  '0041f7f0': ('{{ out.sound_call(mem, 0x41f7f0u32, &[]); }}', [], None),   # 2026-11-24: generated (was a no-op host hook)
  '0041e2b0': ('out.music_update(mem)', [], None),
  '00436b60': ('crate::gen::f_00436b60(mem, sim, out, {0}, {1})', ['int *', 'short'], 'ushort *'),
- '00451530': ('({0}).acos()', ['double'], 'double'),   # CRT acos (fpatan/fsqrt); its ST0 argument is visible only in decomp/dec3/004253d0.c (St0Decomp.java); HUD colours
+ '00451530': ('({0}).acos()', ['double'], 'double', ('crate::x87::acos(mem, {0})', ['float10'], 'float10')),   # CRT acos (fpatan/fsqrt); its ST0 argument is visible only in decomp/dec3/004253d0.c (St0Decomp.java); HUD colours
  'FST32': ('((({0}) as f32) as f64)', ['double'], 'double'),   # fstp dword: a float kept in a stack slot is rounded to f32 on every store (prepared inputs, e.g. make_00420d10.py)
  'SQRT': ('({0}).sqrt()', ['double'], 'double'),   # x87 fsqrt: correctly rounded, equal to f64 sqrt at the 53-bit precision control (CW 0x027f)
  '00450e20': ('()', [], None),   # CRT _chkstk / __alloca_probe (stack probe for a large frame): nothing to do in the port (module 4, 0x4124b0)
- '__ftol': ('({{ let x: f64 = {0}; if x.is_nan() || x >= 9.223372036854775807e18 || x < -9.223372036854775808e18 {{ i64::MIN }} else {{ x.trunc() as i64 }} }})', ['double'], 'longlong'),   # CRT __ftol (0x44fd40): fistp qword, truncation; argument from the ST0-aware re-decompile (decomp/dec3)
- '00451310': ('({0}).powf({1})', ['double', 'double'], 'double'),   # CRT pow front end (ST1 base, ST0 exponent; RenderDecomp.java); module 4 texture / colour scaling
- 'fcos': ('({0}).cos()', ['double'], 'double'),   # x87 fcos (0x4250f0 HSV -> RGB, HUD colours; f64 cos, not bit-exact: frame-gate tolerance)
+ '__ftol': ('({{ let x: f64 = {0}; if x.is_nan() || x >= 9.223372036854775807e18 || x < -9.223372036854775808e18 {{ i64::MIN }} else {{ x.trunc() as i64 }} }})', ['double'], 'longlong', ('({0}).to_i64(a2m_x87::Cw(crate::x87::CW.0 | 0x0c00))', ['float10'], 'longlong')),   # CRT __ftol (0x44fd40): fistp qword, truncation; argument from the ST0-aware re-decompile (decomp/dec3)
+ '00451310': ('({0}).powf({1})', ['double', 'double'], 'double', ('crate::x87::pow(mem, {0}, {1})', ['float10', 'float10'], 'float10')),   # CRT pow front end (ST1 base, ST0 exponent; RenderDecomp.java); module 4 texture / colour scaling
+ 'fcos': ('({0}).cos()', ['double'], 'double', ('({0}).fcos(crate::x87::CW)', ['float10'], 'float10')),   # x87 fcos (0x4250f0 HSV -> RGB, HUD colours; f64 cos, not bit-exact: frame-gate tolerance)
  '0042a7d0': ('crate::script::cond(mem, out, {0}, {1})', ['uint', 'uint'], 'uint'),
  '0042c6d0': ('crate::script::act(mem, out, {0}, {1})', ['uint', 'uint'], None),
  '0041f5d0': ('{{ out.sound_call(mem, 0x41f5d0u32, &[{0}]); }}', ['uint'], None),   # 2026-11-24: generated (was a no-op host hook: voices of removed objects never stopped)

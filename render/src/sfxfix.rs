@@ -175,6 +175,23 @@ pub fn pre_tick(m: &mut Mem, vol: &mut dyn FnMut(&mut Mem, u32, u32) -> u16) {
     }
 }
 
+/// The level's track that got lost (part of "Sound fixes"): while a level loads, its track is noted as the wanted one
+/// (0x4b39d4), but the player refuses it during a speech, so the last level's track stays the loaded one (0x4abf94).
+/// A speech that runs out leaves the music stopped, and the next step's check (0x41edb0) starts the wanted track. A
+/// skipped speech goes straight on to the music update, which starts the loaded track; the area selection (0x41d900)
+/// compares the wanted track only, so the old music plays on until a pause (Elmer's fight after the hub's Stone Age
+/// area). This makes that check in front of the music update: the wanted track, when it must be started now.
+pub fn lost_track(m: &Mem) -> Option<u32> {
+    // the level is ending (0x4065e0 cuts a speech off there too): the next level picks its own track
+    if m.u16(0x4b39bc) != 0 { return None; }
+    // the player's own conditions (0x41d630): sound there, music volume on, no fade or load, no speech
+    if m.u32(0x4b1c74) == 0 || m.i32(0x9ca854) < 0x32 || m.u8(0x4b3232) != 0 || m.u8(0x4b2277) != 0 { return None; }
+    // the check's: a music buffer that is stopped, and a track table entry in use
+    if m.u32(0x55338c) == 0 || m.u32(0x553394) != 0 || m.u32(0x54efc4) == 0 { return None; }
+    let (loaded, wanted) = (m.u32(0x4abf94), m.u8(0x4b39d4) as u32);
+    (loaded != 0 && wanted != 0 && wanted != loaded).then_some(wanted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +233,26 @@ mod tests {
         let mut m = setup();
         assert_eq!(on_keyoff(&mut m, 0x4b3260, 5, M_OFF, &mut |_, _| panic!()), 2);
         assert_eq!(m.u32(0x4b1c84), 1);
+    }
+    /// the state after a skipped speech: music stopped, last level's track 2 loaded, track 3 wanted
+    #[test]
+    fn lost_track_only_when_stopped_and_different() {
+        let state = || { let mut m = Mem::default();
+            m.add(0x4ab000, vec![0; 0x1000]); m.add(0x4b1800, vec![0; 0x2800]); m.add(0x54a000, vec![0; 0x9400]); m.add(0x9ca800, vec![0; 0x100]);
+            m.set_u32(0x4b1c74, 1); m.set_u32(0x9ca854, 100); m.set_u32(0x55338c, 1); m.set_u32(0x54efc4, 0x4b3a20);
+            m.set_u32(0x4abf94, 2); m.set_u8(0x4b39d4, 3); m };
+        assert_eq!(lost_track(&state()), Some(3));
+        let none = |what: &str, f: &dyn Fn(&mut Mem)| { let mut m = state(); f(&mut m); assert_eq!(lost_track(&m), None, "{what}"); };
+        none("the wanted track is loaded", &|m| m.set_u32(0x4abf94, 3));
+        none("music plays", &|m| m.set_u32(0x553394, 1));
+        none("no wanted track", &|m| m.set_u8(0x4b39d4, 0));
+        none("nothing loaded yet", &|m| m.set_u32(0x4abf94, 0));
+        none("a speech", &|m| m.set_u8(0x4b2277, 4));
+        none("a fade or load", &|m| m.set_u8(0x4b3232, 1));
+        none("music off", &|m| m.set_u32(0x9ca854, 0));
+        none("no table entry", &|m| m.set_u32(0x54efc4, 0));
+        none("the level ends", &|m| m.set_u16(0x4b39bc, 1));
+        none("the game goes back", &|m| m.set_u16(0x4b39bc, 2));
+        none("no sound device", &|m| m.set_u32(0x4b1c74, 0));
     }
 }

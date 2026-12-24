@@ -1,4 +1,4 @@
-//! The port's feature toggles (docs PRESETS-DESIGN.md, user 2026-11-30: presets Original / Modern / Custom, every feature
+//! The port's feature toggles (docs PRESETS-DESIGN.md, 2026-11-30: presets Original / Modern / Custom, every feature
 //! its own toggle above the original). Each site that does something the original does not reads `on(Feature::X)`.
 //! The state is filled at boot: the playable build from its settings, harnesses and gates with the original. Drafted by
 //! the local model from a spec; reviewed.
@@ -9,20 +9,36 @@ pub enum Feature {
     TexturePack, PartPool, DrawDistance, SoundFixes, LoadingHold, ShadowOverBugs, GroundDepth, Ps1Hud, Ps1Sounds, Ps1Speech,
     /// voices in English, texts and loading screens in the game language (eu10-gating step 3)
     EnglishSpeech,
-    /// the title menus' letters in the port font (BowlbyOne SC) instead of the game's sprite font (user 2026-12-01)
+    /// the title menus' letters in the port font (BowlbyOne SC) instead of the game's sprite font (2026-12-01)
     FontMenus,
-    /// the texts in the levels in the port font (user 2026-11-25 restyle, own toggle 2026-12-01)
+    /// the texts in the levels in the port font (2026-11-25 restyle, own toggle 2026-12-01)
     FontTexts,
+    KeepLayout,
+    /// the port's own pause menu (Modern); off = the game's own pause menu with the port's Settings hint (Original, 2026-12-18)
+    PortPauseMenu,
+    /// phase A title input (2026-12-18): the game gets only the port's decisions on the port's title rows; off = the input before
+    TitleInputV2,
+    PauseInputV2,
     /// the PlayStation's texture colours: no PC colour grading of texture uploads (0x420960, OpenGL path only; hub item 2026-12-02)
     Ps1TexColours,
+    /// BBLIT's wider actor activation (M5-AR): far actors run their logic up to 4x the original range (game state)
+    WiderActivation,
+    /// the PlayStation's draw order (ordering tables, no depth test) for the frame's primitives (draw-order work,
+    /// sim::otlog / render perf::ot; Modern's GPU path draws in the same stream order)
+    Ps1Order,
+    /// with the PlayStation's draw order: an opaque room polygon does not cover a nearer opaque room polygon (sim::otlog::room_depth)
+    RoomDepth,
+    /// the original's background pause: no game step and no present while the window is not the foreground window
+    /// (0x405950: GetForegroundWindow() == its window, or a music change in progress [0x4b2277]; finding 12, 2026-12-05)
+    PauseInBackground,
 }
 
-pub const ALL: [Feature; 23] = [
+pub const ALL: [Feature; 31] = [
     Feature::Port, Feature::Decals, Feature::TransLayers, Feature::TitleLogoDepth, Feature::Ps1Light,
     Feature::Ps1Blend, Feature::ButtonIcons, Feature::RestyledMenus, Feature::ReplacedTextures,
     Feature::TexturePack, Feature::PartPool, Feature::DrawDistance, Feature::SoundFixes,
     Feature::LoadingHold, Feature::ShadowOverBugs, Feature::GroundDepth, Feature::Ps1Hud, Feature::Ps1Sounds, Feature::Ps1Speech, Feature::EnglishSpeech,
-    Feature::FontMenus, Feature::FontTexts, Feature::Ps1TexColours,
+    Feature::FontMenus, Feature::FontTexts, Feature::KeepLayout, Feature::PortPauseMenu, Feature::TitleInputV2, Feature::PauseInputV2, Feature::Ps1TexColours, Feature::WiderActivation, Feature::Ps1Order, Feature::RoomDepth, Feature::PauseInBackground,
 ];
 
 impl Feature {
@@ -42,6 +58,7 @@ impl Feature {
             Feature::TexturePack => "texture_pack",
             Feature::PartPool => "part_pool",
             Feature::DrawDistance => "draw_distance",
+            Feature::WiderActivation => "wider_activation",
             Feature::SoundFixes => "sound_fixes",
             Feature::LoadingHold => "loading_hold",
             Feature::ShadowOverBugs => "shadow_over_bugs",
@@ -52,6 +69,13 @@ impl Feature {
             Feature::EnglishSpeech => "english_speech",
             Feature::FontMenus => "font_menus",
             Feature::FontTexts => "font_texts",
+            Feature::KeepLayout => "keep_layout",
+            Feature::PortPauseMenu => "port_pause_menu",
+            Feature::TitleInputV2 => "title_input_v2",
+            Feature::PauseInputV2 => "pause_input_v2",
+            Feature::Ps1Order => "ps1_order",
+            Feature::RoomDepth => "room_depth",
+            Feature::PauseInBackground => "pause_in_background",
         }
     }
 
@@ -70,6 +94,7 @@ impl Feature {
             "texture_pack" => Some(Feature::TexturePack),
             "part_pool" => Some(Feature::PartPool),
             "draw_distance" => Some(Feature::DrawDistance),
+            "wider_activation" => Some(Feature::WiderActivation),
             "sound_fixes" => Some(Feature::SoundFixes),
             "loading_hold" => Some(Feature::LoadingHold),
             "shadow_over_bugs" => Some(Feature::ShadowOverBugs),
@@ -80,6 +105,13 @@ impl Feature {
             "english_speech" => Some(Feature::EnglishSpeech),
             "font_menus" => Some(Feature::FontMenus),
             "font_texts" => Some(Feature::FontTexts),
+            "keep_layout" => Some(Feature::KeepLayout),
+            "port_pause_menu" => Some(Feature::PortPauseMenu),
+            "title_input_v2" => Some(Feature::TitleInputV2),
+            "pause_input_v2" => Some(Feature::PauseInputV2),
+            "ps1_order" => Some(Feature::Ps1Order),
+            "room_depth" => Some(Feature::RoomDepth),
+            "pause_in_background" => Some(Feature::PauseInBackground),
             _ => None,
         }
     }
@@ -113,9 +145,10 @@ pub fn set(f: Feature, v: bool) {
 
 pub fn defaults_legacy(player: bool) -> [bool; ALL.len()] {
     // review 2026-12-01: sized from ALL (was 17 for 19 features, so boot() left the last two as they were); the PS1
-    // extras are never on by default, whatever `player` says (user 2026-12-01: not released without extensive testing)
+    // extras are never on by default, whatever `player` says (2026-12-01: not released without extensive testing)
     let mut defaults = [player; ALL.len()];
     defaults[Feature::LoadingHold as usize] = true;
+    defaults[Feature::PauseInBackground as usize] = true;   // the original's behaviour
     defaults[Feature::ShadowOverBugs as usize] = true;
     for f in [Feature::Ps1Hud, Feature::Ps1Sounds, Feature::Ps1Speech, Feature::EnglishSpeech] { defaults[f as usize] = false; }
     defaults

@@ -1,0 +1,12 @@
+[package]
+name = "a2m-x87"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "x87 80-bit values and operations, run on the x87 itself (parity backend) or in software (fallback)"
+
+[features]
+# force the software backend on x86 too (selectable mode; never the parity mode)
+soft = []
+
+[dependencies]
