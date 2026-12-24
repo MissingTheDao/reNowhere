@@ -82,6 +82,13 @@ Nothing from the game is downloaded, and nothing from the game is in this reposi
 - For the first build: about **1 GB** of downloads, and about **4 GB** of disk space on Linux or **5 to 7 GB** on Windows.
   Most of it is the build cache, which can be deleted afterwards. Sharper textures take about 1 GB more.
 
+**Linux: what must be installed.** The first build needs a C compiler, SDL3 (3.2 or newer) with its development files, Python 3, curl, CMake and pkg-config. The launcher itself needs SDL3 and glibc 2.39 or newer.
+- Arch: `sudo pacman -S --needed gcc sdl3 python curl cmake pkgconf`
+- Fedora: `sudo dnf install gcc SDL3-devel python3 curl cmake pkgconf-pkg-config`
+- Debian 13 / Ubuntu 26.04 or newer: `sudo apt install gcc libc6-dev libsdl3-dev python3 curl cmake pkg-config`
+
+Steam Deck: SteamOS comes without a compiler and its system is read-only, so the build does not work there out of the box.
+
 ## Down the hole in four hops
 
 1. Download the launcher from the [releases](../../releases):
