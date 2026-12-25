@@ -15,7 +15,7 @@ llvm-mingw, cmake. tools/own_tools.py checks each; a version other than the pin 
 file in CACHE/downloads whose sha256 matches the pin is used without downloading.
 Drafted by the local model from a spec (stage list, protocol, keys); rewritten in review (tool names / roots, keys
 chained to their inputs, env carried between stages, exec bits, logs appended, build id kept on skip)."""
-import argparse, hashlib, json, os, shutil, subprocess, sys, tarfile, time, zipfile
+import argparse, hashlib, json, os, shlex, shutil, subprocess, sys, tarfile, time, zipfile
 
 # the example folder of the messages that ask for a plain data folder (per system; launcher build::PLAIN_EXAMPLE)
 PLAIN_EXAMPLE = 'C:\\Games\\reNowhere' if os.name == 'nt' else '~/Games/reNowhere'
@@ -49,6 +49,31 @@ def plain_user_base(env=None):
 OS = 'windows' if WIN else 'linux'
 EXT = '.exe' if WIN else ''
 HOST = 'x86_64-pc-windows-gnullvm' if WIN else 'x86_64-unknown-linux-gnu'
+
+
+# Linux (0.4.1): game, launcher and SDL3 are linked for this C library version, so they run on every distribution from
+# 2020 on. Never below 2.29: older targets bind the old pow / exp / log, whose last bit can differ.
+GLIBC = '2.31'
+SDL_LIB = 'libSDL3.so.0'
+
+
+def install_hint(what, release='/etc/os-release'):
+    """`what` ('cc', 'curl') as an install command for this distribution, '' when it is not a known one"""
+    cmds = {'arch': 'sudo pacman -S --needed ', 'fedora': 'sudo dnf install ', 'debian': 'sudo apt install '}
+    pkgs = {'curl': 'curl', 'cc': {'debian': 'gcc libc6-dev'}.get}
+    try:
+        with open(release, encoding='utf-8', errors='replace') as f:
+            v = dict(l.strip().split('=', 1) for l in f if '=' in l)
+    except OSError:
+        return ''
+    ids = ' '.join(v.get(k, '').strip('"\'') for k in ('ID', 'ID_LIKE')).split()
+    if 'steamos' in ids:   # Arch below, but its system is read-only and an update removes what was installed
+        return ''
+    for d in ('arch', 'fedora', 'debian'):
+        if d in ids or d == 'debian' and 'ubuntu' in ids:
+            p = pkgs[what] if isinstance(pkgs[what], str) else pkgs[what](d, 'gcc')
+            return ' (%s%s)' % (cmds[d], p)
+    return ''
 
 
 # downloads over HTTPS only, redirects included (QA S4, 2026-12-02; every file is sha256-checked as well)
@@ -203,6 +228,11 @@ class Build:
         self.rust = cfg['rust_toolchain']
         self.tools = {n: t for n, t in cfg['tools'].items() if OS in t['os']}
         self.toolchain = '%s-%s' % (self.rust, HOST)
+        # Linux: the package's own SDL3 (--sdl). With it the game is linked by the pinned Zig and needs no compiler and no
+        # SDL3 on the system; without it (a build from the bare source tree) by the system's cc against the system's SDL3
+        self.sdl = os.path.abspath(a.sdl) if a.sdl and not WIN else None
+        if not self.sdl:
+            self.tools.pop('zig-linux', None)
         try:
             self.own_paths = own_tools.parse(a.tool, os.environ, OS)
         except ValueError as e:
@@ -239,6 +269,47 @@ class Build:
     def own_rust(self):
         r = self.own.get(own_tools.LOGICAL['rust'][OS])
         return r.root if r else None
+
+    def own_cc(self):
+        """the C compiler of the player's own linker folder, None when there is none or it is a Zig"""
+        r = self.own.get('zig-linux')
+        return own_tools.cc_in(r.root) if r and not os.path.isfile(os.path.join(r.root, 'zig')) else None
+
+    def linker(self):
+        """Linux: the program that links the game: the player's own cc, the (own or pinned) Zig through a small script for
+        our C library version, or None = Rust's default, the system's cc"""
+        if WIN:
+            return None
+        if self.own_cc():
+            return self.own_cc()
+        if not self.sdl or not self.has('zig-linux'):   # the system's SDL3 needs the system's C library: no Zig for it
+            return None
+        sh = os.path.join(self.cache, 'zcc')   # the name matters: rustc takes a program not named like a C compiler for a bare ld
+        text = '#!/bin/sh\nexec %s cc -target x86_64-linux-gnu.%s "$@"\n' % (shlex.quote(os.path.join(self.root('zig-linux'), 'zig')), GLIBC)
+        if not os.path.isfile(sh) or open(sh, encoding='utf-8').read() != text:
+            with open(sh + '.new', 'w', newline='\n', encoding='utf-8') as f:
+                f.write(text)
+            os.chmod(sh + '.new', 0o755)
+            os.replace(sh + '.new', sh)
+        return sh
+
+    def link_env(self, e):
+        """env() on Linux: the linker, and the package's SDL3 for linking and (rpath) beside the installed game"""
+        ld = self.linker()
+        if ld:
+            e['CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER'] = ld
+            e['ZIG_GLOBAL_CACHE_DIR'] = e['ZIG_LOCAL_CACHE_DIR'] = os.path.join(self.cache, 'zig-cache')
+        if self.sdl:
+            e['SDL3_NO_PKG_CONFIG'] = '1'   # the system's SDL3, if there is one, stays out of it
+            flags = [f for f in e.get('CARGO_ENCODED_RUSTFLAGS', '').split('\x1f') if f]
+            flags += ['-Lnative=' + os.path.join(self.cache, 'sdl'), '-Clink-arg=-Wl,-rpath,$ORIGIN/lib']
+            e['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(flags)
+
+    def link_id(self):
+        """what the cargo stage key records of the linking (nothing on Windows and in a build with the system's tools)"""
+        if WIN or not (self.sdl or self.own_cc()):
+            return []
+        return [self.tool_id('linker') if self.linker() else 'cc', GLIBC, sha_file(self.sdl) if self.sdl else '']
 
     def tool_id(self, logical):
         """what a stage key records of a tool: the pin's sha256, or the own tool's folder and version"""
@@ -286,6 +357,8 @@ class Build:
         prefixes += [(e['CARGO_TARGET_DIR'], 'target'), (PORT4, 'renowhere')]
         e['CARGO_ENCODED_RUSTFLAGS'] = remap_rustflags(e, prefixes)
         e.pop('RUSTFLAGS', None)
+        if not WIN:
+            self.link_env(e)
         jdk = 'jdk-windows' if WIN else 'jdk-linux'
         if self.has(jdk):
             e['JAVA_HOME'] = self.root(jdk)
@@ -371,10 +444,12 @@ class Build:
                 if os.path.isfile(marker):
                     os.remove(marker)
                 raise Fail('the source files are damaged or changed (%d files, first: %s); start reNowhere again to repair them, or reinstall it' % (len(bad), bad[0]))
-        need = [] if WIN else ['cc', 'tar', 'cmake', 'pkg-config']   # curl: only when something is downloaded (fetch)
-        missing = [p for p in need if not shutil.which(p)]
-        if missing:
-            raise Fail('missing programs: %s; install them with your package manager' % ', '.join(missing))
+        if self.sdl and not os.path.isfile(self.sdl):
+            raise Fail('SDL3 is missing from the package (%s); download reNowhere again' % self.sdl)
+        # Linux without the package's SDL3 and without an own linker: the system's cc links. curl: only when something is
+        # downloaded (fetch). Nothing else of the system is used but Python (0.4.0 also asked for tar, cmake, pkg-config)
+        if not WIN and not self.sdl and not self.own_cc() and not shutil.which('cc'):
+            raise Fail('missing program: cc, a C compiler; install it%s, or use the AppImage, which needs none' % install_hint('cc'))
 
     def fetch(self):
         dl = os.path.join(self.cache, 'downloads')
@@ -389,9 +464,13 @@ class Build:
             # and this script started by hand
             own = os.environ.get('RENOWHERE_FETCH') if WIN else None
             if not own and not shutil.which('curl'):
-                self.offline(dl, '%s: no curl to download it' % name)
+                if self.without_zig(name):
+                    continue
+                self.offline(dl, '%s: no curl to download it%s' % (name, '' if WIN else install_hint('curl')))
             cmd = [own, '--download', t['url'], part] if own else \
                 ['curl', '-L', *CURL_HTTPS, '--fail', '--retry', '3', '-C', '-', '-s', '-S', '-o', part, t['url']]
+            if name == 'zig-linux':   # there may be a way without it (without_zig): a dead connection is given up soon
+                cmd[1:1] = ['--connect-timeout', '15', '--speed-limit', '1000', '--speed-time', '30']
             for attempt in range(3 if own else 1):   # curl retries by itself
                 p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 while p.poll() is None:
@@ -402,11 +481,22 @@ class Build:
                 if not p.returncode:
                     break
             if p.returncode:
+                if self.without_zig(name):
+                    continue
                 self.offline(dl, '%s: download failed (exit %d: %s)' % (name, p.returncode, err))
             if sha_file(part) != t['sha256']:
                 os.remove(part)
                 self.offline(dl, '%s: the download does not match its checksum' % name)
             os.replace(part, target)
+
+    def without_zig(self, name):
+        """Zig could not be downloaded: the system's cc, when there is one, links the game instead (with the package's SDL3).
+        Everyone who built 0.4.0 has a cc and every other tool already, so their update also works without a network. Only for a failed download: a file with a wrong checksum stops the build"""
+        if name != 'zig-linux' or not shutil.which('cc'):
+            return False
+        del self.tools[name]
+        say('TOOL linker warn cc Zig could not be downloaded, so your system\'s C compiler links the game instead.')
+        return True
 
     def offline(self, dl, why):
         """a download failed: list every pinned file still missing (MISSING lines and downloads/MISSING.txt: name,
@@ -442,8 +532,12 @@ class Build:
                         mode = (m.external_attr >> 16) & 0o777
                         if mode & 0o111 and not WIN:
                             os.chmod(os.path.join(dest, m.filename), mode)
-            elif t['unpack'] == 'tar.gz':
-                with tarfile.open(src) as tf:
+            elif t['unpack'] in ('tar.gz', 'tar.xz'):
+                try:
+                    tf = tarfile.open(src)
+                except (tarfile.ReadError, tarfile.CompressionError) as e:   # e.g. a Python built without lzma
+                    raise Fail('%s: this Python cannot unpack %s (%s)' % (name, os.path.basename(src), e))
+                with tf:
                     try:
                         tf.extractall(dest, filter='data')
                     except TypeError:   # Python without extraction filters (before 3.12 / 3.11.4 / 3.10.12 / 3.9.17)
@@ -514,6 +608,12 @@ class Build:
         self.state['build_id'] = self.build_id
 
     def cargo(self):
+        if self.sdl:   # the folder the linker finds SDL3 in, under both of its names
+            d = os.path.join(self.cache, 'sdl')
+            rmtree_rw(d, ignore_errors=True)
+            os.makedirs(d)
+            for n in (SDL_LIB, 'libSDL3.so'):
+                shutil.copyfile(self.sdl, os.path.join(d, n))
         rust = self.own_rust()
         cargo = os.path.join(rust or os.path.join(self.cache, 'cargo'), 'bin', 'cargo' + EXT)
         feat = cargo_flags()
@@ -533,6 +633,11 @@ class Build:
             dst = os.path.join(self.out, name)
             shutil.copy2(src, dst + '.new')
             os.replace(dst + '.new', dst)
+        if self.sdl:   # beside the game (its rpath): the AppImage's own copy is gone when the game starts without it
+            os.makedirs(os.path.join(self.out, 'lib'), exist_ok=True)
+            dst = os.path.join(self.out, 'lib', SDL_LIB)
+            shutil.copyfile(self.sdl, dst + '.new')
+            os.replace(dst + '.new', dst)
         # the source this game was built from (the package's tree manifest): the launcher rebuilds when its source differs
         tree = os.path.join(PORT4, 'tree.sha256')
         open(os.path.join(self.out, 'source-id.txt'), 'w', newline='\n', encoding='utf-8').write((sha_file(tree) if os.path.isfile(tree) else '') + '\n')
@@ -540,7 +645,7 @@ class Build:
 
     def cleanup(self):
         if self.a.delete_cache:   # cache folders only: the player's own tools are never touched
-            for d in ('tools', 'downloads', 'rustup', 'cargo', 'target'):
+            for d in ('tools', 'downloads', 'rustup', 'cargo', 'target', 'sdl', 'zig-cache'):
                 rmtree_rw(os.path.join(self.cache, d), ignore_errors=True)
             rmtree_rw(self.target_dir(), ignore_errors=True)
             self.state = {'build_id': self.build_id}
@@ -603,7 +708,7 @@ class Build:
                         self.staged('decompile', k_dec, self.decompile, have_dec)
         # cargo follows what it compiles: the generated sources (their manifest) and the port's own sources; cargo itself
         # then recompiles only the crates whose files changed (the source sync keeps unchanged files' times)
-        k_cargo = key_of('cargo', sha_file(manifest), k_rust, sha_file(os.path.join(PORT4, 'Cargo.lock')), ' '.join(cargo_flags()), source_key())
+        k_cargo = key_of('cargo', sha_file(manifest), k_rust, sha_file(os.path.join(PORT4, 'Cargo.lock')), ' '.join(cargo_flags()), source_key(), *self.link_id())
         rplay = os.path.join(self.target_dir(), 'release', 'examples', 'rplay' + EXT)
         if on('cargo'): self.staged('cargo', k_cargo, self.cargo, lambda: os.path.isfile(rplay))
         if on('install'): self.staged('install', None, self.install)
@@ -628,6 +733,7 @@ def main():
     ap.add_argument('--jobs', type=int, default=os.cpu_count() or 1)
     ap.add_argument('--only', nargs='*')
     ap.add_argument('--tool', action='append', metavar='NAME=DIR', help='use your own tool folder instead of the pinned download')
+    ap.add_argument('--sdl', metavar='FILE', help="Linux: the package's own libSDL3.so.0; the game is then linked by the pinned Zig")
     ap.add_argument('--check-tools', action='store_true', help='check the --tool folders (TOOL lines) and exit')
     a = ap.parse_args()
     if a.check_tools:   # the launcher's "Test" button: no build, nothing written

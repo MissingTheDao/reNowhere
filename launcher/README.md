@@ -61,7 +61,8 @@ The game is built on this computer by `tools/build_game.py`, which downloads pin
   version found and *Test*. Linux: Ghidra (the install folder with `Ghidra/application.properties`), Java (a JDK
   folder with `bin/java`, Java 25 or newer), Rust (a toolchain folder with `bin/rustc` and `bin/cargo`, host
   `x86_64-unknown-linux-gnu`, e.g. `~/.rustup/toolchains/<name>`); Windows also Python (the folder with
-  `python.exe`), llvm-mingw and CMake (their install folders). Kept in `launcher.cfg` as `tool.<name>=<folder>` and
+  `python.exe`), llvm-mingw and CMake (their install folders); on Linux also `linker`: a Zig
+  folder, or a folder with a C compiler (`/usr` for the system's cc). Kept in `launcher.cfg` as `tool.<name>=<folder>` and
   `tool.<name>.use=yes|no`. A version other than the pinned one is used with a warning: a different Ghidra or Java
   can decompile differently, which the build detects by comparing the decompile with the release's manifest
   (`tools/ghidra/decomp.sha256`). The driver alone: `build_game.py ... --tool ghidra=<dir>` or

@@ -207,6 +207,142 @@ class T(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(self.t, 'downloads', 'g.zip')))
             self.assertTrue(os.path.isfile(os.path.join(self.t, 'downloads', 'MISSING.txt')))
 
+    def linux_build(self, sdl=True, tool=(), pinned=True):
+        """a Build with a stand-in SDL3 and (pinned) an unpacked Zig, in a folder whose name has a space and a quote"""
+        import argparse
+        cache = os.path.join(self.t, "it's a cache")
+        lib = os.path.join(self.t, 'libSDL3.so.0')
+        with open(lib, 'wb') as f: f.write(b'sdl')
+        b = build_game.Build(argparse.Namespace(cache=cache, out=os.path.join(self.t, 'out'), exe='x', tool=list(tool), sdl=lib if sdl else None))
+        z = os.path.join(cache, 'tools', 'zig-linux', 'zig-x')
+        if pinned:
+            os.makedirs(z)
+            with open(os.path.join(z, 'zig'), 'w', newline='\n', encoding='utf-8') as f: f.write('#!/bin/sh\nprintf "%s|" "$@"\n')
+            os.chmod(os.path.join(z, 'zig'), 0o755)
+        return b
+
+    @unittest.skipIf(os.name == 'nt', 'Linux only')
+    def test_linux_links_with_zig_and_the_packages_sdl(self):
+        import subprocess
+        b = self.linux_build()
+        self.assertIn('zig-linux', b.fetched())
+        e = b.env()
+        out = subprocess.run([e['CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER'], '-o', 'a b'], capture_output=True, text=True).stdout
+        self.assertEqual(out, 'cc|-target|x86_64-linux-gnu.%s|-o|a b|' % build_game.GLIBC)
+        flags = e['CARGO_ENCODED_RUSTFLAGS'].split('\x1f')
+        self.assertEqual(flags[-2:], ['-Lnative=' + os.path.join(b.cache, 'sdl'), '-Clink-arg=-Wl,-rpath,$ORIGIN/lib'])
+        self.assertTrue(e['CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER'].endswith('cc'))   # else rustc talks to it as to ld
+        self.assertEqual(e['SDL3_NO_PKG_CONFIG'], '1')
+        self.assertEqual(len(b.link_id()), 3)
+
+    @unittest.skipIf(os.name == 'nt', 'Linux only')
+    def test_linux_source_build_keeps_the_systems_cc(self):
+        b = self.linux_build(sdl=False)
+        self.assertNotIn('zig-linux', b.fetched())
+        e = b.env()
+        for k in ('CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER', 'SDL3_NO_PKG_CONFIG'): self.assertEqual(e.get(k), os.environ.get(k))
+        self.assertNotIn('rpath', e['CARGO_ENCODED_RUSTFLAGS'])
+        self.assertEqual(b.link_id(), [])
+
+    @unittest.skipIf(os.name == 'nt', 'Linux only')
+    def test_linux_own_cc_links_with_the_packages_sdl(self):
+        d = os.path.join(self.t, 'mine', 'bin')
+        os.makedirs(d)
+        with open(os.path.join(d, 'cc'), 'w', newline='\n', encoding='utf-8') as f: f.write('#!/bin/sh\necho "cc (GCC) 14.2.0"\n')
+        os.chmod(os.path.join(d, 'cc'), 0o755)
+        b = self.linux_build(tool=['linker=' + os.path.dirname(d)], pinned=False)
+        with contextlib.redirect_stdout(io.StringIO()) as out: b.check_own()
+        self.assertIn('TOOL linker warn 14.2.0', out.getvalue())
+        self.assertNotIn('zig-linux', b.fetched())
+        e = b.env()
+        self.assertEqual(e['CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER'], os.path.join(d, 'cc'))
+        self.assertIn('rpath', e['CARGO_ENCODED_RUSTFLAGS'])
+
+    @unittest.skipIf(os.name == 'nt', 'Linux only')
+    def test_linux_without_the_zig_download(self):
+        # curl fails: with a cc on the system it links the game, without one the build stops and names the missing file
+        for cc in (True, False):
+            self.t = tempfile.mkdtemp(dir=self.t)
+            b = self.linux_build(pinned=False)
+            b.tools = {'zig-linux': b.tools['zig-linux']}
+            path = os.path.join(self.t, 'path')
+            os.makedirs(path)
+            for n in ['curl'] + ['cc'] * cc:
+                with open(os.path.join(path, n), 'w', newline='\n', encoding='utf-8') as f: f.write('#!/bin/sh\nexit 6\n')
+                os.chmod(os.path.join(path, n), 0o755)
+            with unittest.mock.patch.dict(os.environ, {'PATH': path}), unittest.mock.patch.object(build_game.time, 'sleep', lambda s: None), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                if cc:
+                    b.fetch()
+                    self.assertIn('TOOL linker warn cc', out.getvalue())
+                    self.assertIsNone(b.linker())
+                    self.assertEqual(b.fetched(), {})
+                    self.assertEqual(b.link_id()[0], 'cc')
+                    without, self.t = b.link_id(), tempfile.mkdtemp(dir=self.t)
+                    self.assertNotEqual(self.linux_build().link_id(), without)   # a later build with Zig links again
+                    self.assertIn('rpath', b.env()['CARGO_ENCODED_RUSTFLAGS'])
+                else:
+                    with self.assertRaises(build_game.Fail): b.fetch()
+                    self.assertIn('MISSING zig-x86_64', out.getvalue())
+
+    @unittest.skipIf(os.name == 'nt', 'Linux only')
+    def test_linux_zig_with_a_wrong_checksum_or_another_tool_missing(self):
+        # never the cc: a downloaded file that is not the pinned one, and any other tool that cannot be downloaded
+        path = os.path.join(self.t, 'path')
+        os.makedirs(path)
+        for curl, tool, text in (('for a; do o=$p; p=$a; [ "$o" = -o ] && echo other > "$a"; done; exit 0', 'zig-linux', 'checksum'), ('exit 6', 'jdk-linux', 'download failed')):
+            self.t = tempfile.mkdtemp(dir=self.t)
+            b = self.linux_build(pinned=False)
+            b.tools = {tool: b.tools[tool]}
+            for n, body in (('curl', curl), ('cc', 'exit 0')):
+                with open(os.path.join(path, n), 'w', newline='\n', encoding='utf-8') as f: f.write('#!/bin/sh\n%s\n' % body)
+                os.chmod(os.path.join(path, n), 0o755)
+            with unittest.mock.patch.dict(os.environ, {'PATH': path}), unittest.mock.patch.object(build_game.time, 'sleep', lambda s: None), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(build_game.Fail) as e:
+                b.fetch()
+            self.assertIn(text, str(e.exception))
+            self.assertNotIn('TOOL', out.getvalue())
+            self.assertEqual([f for f in os.listdir(os.path.join(b.cache, 'downloads')) if f != 'MISSING.txt'], [])
+
+    def test_crate_licences_refuses(self):
+        import crate_licences as c
+        self.assertEqual(c.choose('Apache-2.0 OR MIT', 'x'), 'MIT')
+        self.assertEqual(c.choose('Zlib', 'x'), 'Zlib')
+        for bad in ('GPL-3.0-only', 'MIT AND GPL-2.0', 'LGPL-2.1 OR MPL-2.0', '', None):
+            with self.assertRaises(c.Fail): c.choose(bad, 'x')
+        with self.assertRaises(c.Fail): c.text_of(self.t, 'MIT', 'x')              # no file
+        with open(os.path.join(self.t, 'LICENSE-MIT'), 'w', newline='\n', encoding='utf-8') as f: f.write('')
+        with self.assertRaises(c.Fail): c.text_of(self.t, 'MIT', 'x')              # an empty one
+        with open(os.path.join(self.t, 'LICENSE-MIT'), 'w', newline='\n', encoding='utf-8') as f: f.write('Permission ' * 40)
+        self.assertTrue(c.text_of(self.t, 'MIT', 'x').startswith('Permission'))
+        with self.assertRaises(c.Fail): c.text_of(self.t, 'Zlib', 'x')             # only the other licence's text
+
+    def test_glibc_floor(self):
+        # below 2.29 the old pow / exp / log are linked, whose last bit can differ
+        self.assertGreaterEqual(tuple(int(x) for x in build_game.GLIBC.split('.')), (2, 29))
+
+    def test_install_hints(self):
+        f = os.path.join(self.t, 'os-release')
+        for text, what, want in (('ID=arch\n', 'cc', ' (sudo pacman -S --needed gcc)'), ('ID="nobara"\nID_LIKE="rhel fedora"\n', 'curl', ' (sudo dnf install curl)'),
+                                 ('ID=ubuntu\nID_LIKE=debian\n', 'cc', ' (sudo apt install gcc libc6-dev)'), ('ID=steamos\nID_LIKE=arch\n', 'cc', ''), ('ID=other\n', 'cc', ''), ('', 'curl', '')):
+            with open(f, 'w', newline='\n', encoding='utf-8') as h: h.write(text)
+            self.assertEqual(build_game.install_hint(what, f), want, text)
+        self.assertEqual(build_game.install_hint('cc', f + '-none'), '')
+
+    def test_unpacks_tar_xz(self):
+        import tarfile
+        b = build_game.Build.__new__(build_game.Build)
+        b.cache, b.own = self.t, {}
+        b.tools = {'zig-linux': {'url': 'https://example.invalid/z.tar.xz', 'unpack': 'tar.xz'}}
+        os.makedirs(os.path.join(self.t, 'downloads'))
+        with tarfile.open(os.path.join(self.t, 'downloads', 'z.tar.xz'), 'w:xz') as tf:
+            i = tarfile.TarInfo('zig-x/zig'); i.size, i.mode = 3, 0o755
+            tf.addfile(i, io.BytesIO(b'zig'))
+        with contextlib.redirect_stdout(io.StringIO()): b.unpack()
+        self.assertTrue(os.access(os.path.join(b.root('zig-linux'), 'zig'), os.X_OK))
+        with open(os.path.join(self.t, 'downloads', 'z.tar.xz'), 'wb') as f: f.write(b'')
+        with self.assertRaises(build_game.Fail), contextlib.redirect_stdout(io.StringIO()): b.unpack()
+
     def setUp(self):
         self.t = tempfile.mkdtemp(prefix='renowhere-buildfiles-')
         self.addCleanup(lambda: build_game.rmtree_rw(self.t, ignore_errors=True))

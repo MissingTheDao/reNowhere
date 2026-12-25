@@ -24,11 +24,11 @@ ALLOW_SYNTAX = ['tools/c2rs.py', 'tools/c2rs_split.py', 'tools/c2rs_script.py', 
 # binary files that may be exported (everything else that is not UTF-8 text stops the export)
 BINARY_OK = ['launcher/assets/*.png', 'render/assets/*.rgba', 'render/assets/*.png', 'render/assets/*.ttf', 'render/assets/*.otf', 'render/assets/*.ico']
 # the public tree: an explicit allow-list (fnmatch; '*' also matches '/'), minus the generated files
-PUBLIC = ['Cargo.toml', 'Cargo.lock', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'audio/*', 'formats/Cargo.toml', 'formats/src/*', 'sim/Cargo.toml', 'sim/src/*',
+PUBLIC = ['Cargo.toml', 'Cargo.lock', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'LICENSES-SDL3-ZIG.txt', 'LICENSES-RUST.txt', 'audio/*', 'formats/Cargo.toml', 'formats/src/*', 'sim/Cargo.toml', 'sim/src/*',
           'render/Cargo.toml', 'render/src/*', 'render/assets/*', 'render/examples/rplay.rs', 'launcher/*', 'upscale/*',
           'texdump/*', 'tools/c2rs.py', 'tools/c2rs_calls/*', 'tools/c2rs_split.py', 'tools/c2rs_script.py',
           'tools/fnindex.py', 'tools/make_button_icons.py', 'tools/objdump_compat.py', 'tools/refpatch.py', 'tools/refpatch_mkall.py', 'tools/refpatches/*', 'tools/gen_game.py',
-          'tools/decompile_game.py', 'tools/build_game.py', 'tools/own_tools.py', 'tools/test_own_tools.py', 'tools/test_build_files.py', 'tools/build_tools.json', 'tools/make_appimage.sh', 'tools/release_linux.sh', 'tools/export_public.py', 'tools/ghidra/*', 'tools/c2rs_in/glslots.tsv',
+          'tools/decompile_game.py', 'tools/build_game.py', 'tools/own_tools.py', 'tools/test_own_tools.py', 'tools/test_build_files.py', 'tools/build_tools.json', 'tools/make_appimage.sh', 'tools/release_linux.sh', 'tools/build_sdl.sh', 'tools/check_elf.sh', 'tools/crate_licences.py', 'tools/export_public.py', 'tools/ghidra/*', 'tools/c2rs_in/glslots.tsv',
           'tools/c2rs_tests/*', 'tools/edition.py', 'tools/edition_map.py', 'tools/editions/*',
           'a2m-x87/*', 'retro-menu/*', 'tools/x87gen.py', 'tools/test_x87_tables.py',
           'tools/genio.py', 'tools/test_genio.py']   # genio: output bytes the same on every OS (c2rs imports it)   # a2m-x87: vendored from a2m-engine (a2m-x87/VENDORED); x87gen.py: a2m's CRT x87 helper translator

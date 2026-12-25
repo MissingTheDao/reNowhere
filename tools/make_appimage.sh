@@ -5,7 +5,7 @@
 # type2 runtime of the pinned release below (https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64).
 set -e
 PKG=$1 RUNTIME=$2 OUT=${3:-$(dirname "$PKG")}
-[ -d "$PKG/source" ] && [ -x "$PKG/renowhere" ] || { echo "not a launcher package: $PKG" >&2; exit 2; }
+[ -d "$PKG/source" ] && [ -x "$PKG/renowhere" ] && [ -f "$PKG/lib/libSDL3.so.0" ] || { echo "not a launcher package: $PKG" >&2; exit 2; }
 command -v mksquashfs >/dev/null || { echo "mksquashfs not found (squashfs-tools)" >&2; exit 2; }
 RUNTIME_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d   # type2-runtime 20251108, runtime-x86_64
 echo "$RUNTIME_SHA256  $RUNTIME" | sha256sum -c --quiet - || { echo "the runtime is not the pinned 20251108 runtime-x86_64" >&2; exit 2; }

@@ -4,8 +4,8 @@ Licensed under the MIT licence (LICENSE-MIT) or the Apache License 2.0 (LICENSE-
 
 reNowhere contains no original code or data of Bugs Bunny: Lost in Time. Some of the game's functions have been
 rewritten by hand and are part of this repository; the rest of the game's logic is translated on the player's own
-computer. Bugs Bunny, Looney Tunes and all related characters and names are trademarks of Warner Bros.; reNowhere is not
-affiliated with or endorsed by Warner Bros., Behaviour Interactive or Infogrames.
+computer. Bugs Bunny, Looney Tunes and all related characters and names are trademarks of Warner Bros.;
+reNowhere is not affiliated with or endorsed by Warner Bros., Behaviour Interactive or Infogrames.
 
 Third-party material
 --------------------
@@ -39,7 +39,15 @@ Noto Sans, Liberation Sans and Bowlby One SC, fonts in render/assets/fonts: SIL 
 
 Menu frame in render/assets/frame: see render/assets/frame/README.txt for its source and licence.
 
+SDL3 (https://www.libsdl.org, unchanged source): lib/libSDL3.so.0 in the Linux package, inside renowhere.exe in the Windows
+package. zlib licence, Copyright (C) 1997-2026 Sam Lantinga; some of its parts have licences of their own. The Linux
+programs also hold small support parts of Zig (MIT licence, Copyright (c) Zig contributors) and LLVM's libunwind (Apache
+License 2.0 with LLVM Exceptions). All texts: LICENSES-SDL3-ZIG.txt.
+
+The Rust libraries inside the launcher, Rust's standard library and, on Windows, the MinGW-w64 runtime: permissive licences
+(MIT, Zlib, Apache License 2.0 and similar). Their names and texts: LICENSES-RUST.txt.
+
 Downloaded by the launcher at build time (not part of the packages): Ghidra (Apache License 2.0), Eclipse Temurin
 (GPLv2 with the Classpath Exception), the Rust toolchain (MIT / Apache 2.0), llvm-mingw and CMake on Windows (their
-licences), Python on Windows (PSF License). Optional, only on the player's request: the 4x-UltraSharp upscaling model
+licences), Python on Windows (PSF License), Zig on Linux (MIT licence; the parts inside it under their own licences). Optional, only on the player's request: the 4x-UltraSharp upscaling model
 by Kim2091 (CC BY-NC-SA 4.0).

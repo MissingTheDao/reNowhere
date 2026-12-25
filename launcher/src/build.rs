@@ -47,6 +47,13 @@ pub fn source_tree() -> Option<PathBuf> {
     None
 }
 
+/// Linux: the package's own SDL3 (lib/libSDL3.so.0 beside the launcher), linked into and copied beside the game; None in a
+/// developer's build, which then uses the system's SDL3 and cc
+#[cfg(not(windows))]
+fn package_sdl() -> Option<PathBuf> {
+    Some(env::current_exe().ok()?.parent()?.join("lib").join("libSDL3.so.0")).filter(|p| p.is_file())
+}
+
 /// a completed build is installed
 pub fn built_ok(paths: &Paths) -> bool {
     let d = game_dir(paths);
@@ -178,6 +185,8 @@ pub fn run_build(paths: &Paths, delete_cache: bool, p: Shared, child: Arc<Mutex<
         let mut cmd = Command::new(&py);
         cmd.arg(tree.join("tools").join("build_game.py")).arg("--exe").arg(&exe)
             .arg("--cache").arg(cache_dir(paths)).arg("--out").arg(game_dir(paths));
+        #[cfg(not(windows))]
+        if let Some(sdl) = package_sdl() { cmd.arg("--sdl").arg(sdl); }
         if delete_cache { cmd.arg("--delete-cache"); }
         cmd.args(crate::owntools::args(&crate::setup::Cfg::load(&paths.cfg)));   // the player's own tools
         // the driver's own stderr (a Python start-up error before it can print ERROR) goes to the build logs

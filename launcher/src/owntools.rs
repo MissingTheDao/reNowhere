@@ -31,6 +31,11 @@ const LINUX_TOOLS: &[ToolDef] = &[
         label: "Rust toolchain",
         pinned: "1.100.0",
     },
+    ToolDef {
+        key: "linker",
+        label: "Linker (Zig or cc)",
+        pinned: "0.17.1",
+    },
 ];
 
 const WINDOWS_TOOLS: &[ToolDef] = &[

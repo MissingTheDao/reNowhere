@@ -14,6 +14,7 @@ LOGICAL = {
     'ghidra':     {'linux': 'ghidra',       'windows': 'ghidra'},
     'java':       {'linux': 'jdk-linux',    'windows': 'jdk-windows'},
     'rust':       {'linux': 'rustup-linux', 'windows': 'rustup-windows'},
+    'linker':     {'linux': 'zig-linux'},
     'python':     {'windows': 'python-windows'},
     'llvm-mingw': {'windows': 'llvm-mingw'},
     'cmake':      {'windows': 'cmake-windows'},
@@ -56,6 +57,15 @@ def _find(path: str, test: Callable[[str], bool]) -> Optional[str]:
     parent = os.path.dirname(path)
     if test(parent):
         return parent
+    return None
+
+def cc_in(folder: str) -> Optional[str]:
+    """the C compiler of a folder (itself or its bin): cc, gcc or clang"""
+    for sub in ('', 'bin'):
+        for n in ('cc', 'gcc', 'clang'):
+            p = os.path.join(folder, sub, n)
+            if os.path.isfile(p):
+                return p
     return None
 
 def parse(cli: List[str], environ: Dict[str, str], os_name: str) -> Dict[str, str]:
@@ -230,6 +240,28 @@ def check(name: str, path: str, pins: Dict[str, str], os_name: str, run: Callabl
         else:
             return Result(name, path, 'warn', version, 
                           f"Python {version} instead of the pinned {pins['python']}: allowed.", root)
+
+    elif name == 'linker':   # Linux: a Zig folder, or any folder with a C compiler (/usr for the system's)
+        root = _find(path, lambda d: os.path.isfile(os.path.join(d, 'zig'))) or _find(path, lambda d: cc_in(d) is not None)
+        if not root:
+            return Result(name, path, 'error', '?', "no zig, cc, gcc or clang in this folder", None)
+        zig = os.path.join(root, 'zig')
+        cmd = [zig, 'version'] if os.path.isfile(zig) else [cc_in(root), '--version']
+        try:
+            r = run(cmd, capture_output=True, text=True, timeout=60)
+        except Exception as e:
+            return Result(name, path, 'error', '?', f"error running {cmd[0]}: {e}", None)
+        first = (r.stdout.strip().split('\n') or [''])[0]
+        match = re.search(r'\d+\.\d+[^\s)]*', first)
+        if r.returncode != 0 or not match:
+            return Result(name, path, 'error', '?', f"{cmd[0]} failed to run", None)
+        version = match.group(0)
+        if cmd[0] != zig:
+            return Result(name, path, 'warn', version,
+                          f"{os.path.basename(cmd[0])} links the game instead of the pinned Zig {pins['linker']}: allowed.", root)
+        if version == pins['linker']:
+            return Result(name, path, 'ok', version, '', root)
+        return Result(name, path, 'warn', version, f"Zig {version} instead of the pinned {pins['linker']}: allowed.", root)
 
     elif name == 'llvm-mingw':
         root = _find(path, lambda d: os.path.isfile(os.path.join(d, 'bin', f'x86_64-w64-mingw32-clang{exe}')))

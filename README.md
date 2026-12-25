@@ -60,8 +60,8 @@ Nothing from the game is downloaded, and nothing from the game is in this reposi
   mode, the launcher keeps using that data folder (`%APPDATA%\renowhere` or `~/.local/share/renowhere`), so your saves
   stay; to start fresh next to the launcher, create an empty `renowhere-data` folder there first. The launcher shows
   the data folder it uses, and the build folder when the build has to live elsewhere (see *Known issues*).
-- **Your own tools, if you like:** "Own tools…" lets the build use your own Ghidra, Java and Rust (on Windows also Python,
-  llvm-mingw and CMake) instead of downloading them, so a build still works when a download does not.
+- **Your own tools, if you like:** "Own tools…" lets the build use your own Ghidra, Java and Rust (on Linux also
+  the linker: a Zig folder, or one with a C compiler; on Windows also Python, llvm-mingw and CMake) instead of downloading them, so a build still works when a download does not.
 
 ## What you need in your rabbit hole
 
@@ -77,17 +77,22 @@ Nothing from the game is downloaded, and nothing from the game is in this reposi
   The launcher checks the game's files, not the image as a whole. The file that has to match exactly is
   `Datas\bin\bugs.exe`: SHA-256 `6e15f92076614e3ee218c34c5dee566bf273e5bfee77d831cfbf78aa2d29e235` (US 1.6) or
   `74ab71e175a3f186460582cf5b870c2d216ff10d7fedd683b960aa59269f1be4` (Europe 1.0).
-- **Linux** (x86-64) with Python 3, or **Windows 10/11** (x64). The Windows package also runs under Wine, in a window
+- **Linux** (x86-64), see below, or **Windows 10/11** (x64). The Windows package also runs under Wine, in a window
   (tried with Wine 11.23); on Linux the AppImage is the better choice.
 - For the first build: about **1 GB** of downloads, and about **4 GB** of disk space on Linux or **5 to 7 GB** on Windows.
   Most of it is the build cache, which can be deleted afterwards. Sharper textures take about 1 GB more.
 
-**Linux: what must be installed.** The first build needs a C compiler, SDL3 (3.2 or newer) with its development files, Python 3, curl, CMake and pkg-config. The launcher itself needs SDL3 and glibc 2.39 or newer.
-- Arch: `sudo pacman -S --needed gcc sdl3 python curl cmake pkgconf`
-- Fedora: `sudo dnf install gcc SDL3-devel python3 curl cmake pkgconf-pkg-config`
-- Debian 13 / Ubuntu 26.04 or newer: `sudo apt install gcc libc6-dev libsdl3-dev python3 curl cmake pkg-config`
+**Linux: what must be installed.** Python 3 and curl, which most distributions already have. SDL3 comes with reNowhere, and
+the launcher downloads the build tools itself. It needs glibc 2.31 or newer, so distributions from about 2020 on. If curl is
+missing:
+- Arch: `sudo pacman -S --needed curl`
+- Fedora: `sudo dnf install curl`
+- Debian / Ubuntu: `sudo apt install curl`
 
-Steam Deck: SteamOS comes without a compiler and its system is read-only, so the build does not work there out of the box.
+Steam Deck: 0.4.1 needs nothing installed there any more, but it has not been tried on a Steam Deck yet.
+
+If you build from this repository instead of the release, you need a C compiler and SDL3 (3.2 or newer) with its development
+files as well.
 
 ## Down the hole in four hops
 
@@ -96,7 +101,7 @@ Steam Deck: SteamOS comes without a compiler and its system is read-only, so the
    - Windows: `renowhere-<version>-windows-x64.zip`. Unpack it and run `renowhere.exe`.
 2. Pick your disc, your disc image, or the folder of a mounted disc. The launcher checks it and copies the game's data.
 3. The launcher builds the game. The first time, it downloads the pinned build tools (Ghidra, a Java runtime, the
-   Rust toolchain, and on Windows Python), checks each one against its SHA-256, decompiles your `bugs.exe`, generates
+   Rust toolchain, on Linux Zig for linking and on Windows Python), checks each one against its SHA-256, decompiles your `bugs.exe`, generates
    the game code and compiles it. Measured: about 5 minutes on a fast desktop PC with Linux, about 35 minutes on an Intel
    N150 mini PC with Windows 11. After that, starting reNowhere goes straight to the game. An update keeps your saves,
    settings and imported files and rebuilds the game once.
@@ -111,7 +116,7 @@ player builds from the same tested code.
 
 Some of the game's functions are being replaced, step by step, with versions rewritten by hand, to make the game faster
 and easier to improve. These are our own code, written after studying how the original functions work, and they are part
-of this repository. In 0.4.0 that is one: the function that draws each frame.
+of this repository. So far that is one: the function that draws each frame.
 
 ## Where things live
 
@@ -179,11 +184,17 @@ The issues of each version are listed in its release notes.
 
 - **reNowhere:** MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`).
 - **BBLIT-Remaster** by InLineR495 (MIT): the fixes and options follow it. <https://github.com/InLineR495/BBLIT-Remaster>
-- **Noto Sans**, **Liberation Sans** and **Bowlby One SC** (SIL Open Font License 1.1): the fonts.
-- **Menu frame:** an ornament from the Cleland Ornaments in American Type Founders' 1923 specimen book (public domain in
-  the United States; Wikimedia Commons, `Cleland_frame_9612.svg`).
+- **SMAA** by Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando Navarro and Diego Gutierrez (MIT): the SMAA
+  anti-aliasing. <https://github.com/iryoku/smaa>
+- **Noto Sans** and **Bowlby One SC** (the launcher's text) and **Liberation Sans** (the trademark notice at the start),
+  all under the SIL Open Font License 1.1.
+- **The launcher's frame:** an ornament from the Cleland Ornaments in American Type Founders' 1923 specimen book (public
+  domain in the United States; Wikimedia Commons, `Cleland_frame_9612.svg`).
+- **Thanks to Kenney** (<https://kenney.nl>), whose Input Prompts (CC0) were the button icons up to 0.3.1.
+- **SDL3** (Zlib licence) is in both packages. Its texts, and those of the Rust libraries inside the launcher:
+  `LICENSES-SDL3-ZIG.txt` and `LICENSES-RUST.txt`.
 - **Downloaded by the launcher, not included:** Ghidra (Apache 2.0), Eclipse Temurin (GPLv2 with the Classpath
-  Exception), Rust (MIT / Apache 2.0), and on Windows Python (PSF License), llvm-mingw and CMake, and on request the 4x-UltraSharp model by
+  Exception), Rust (MIT / Apache 2.0), on Linux Zig (MIT), and on Windows Python (PSF License), llvm-mingw and CMake, and on request the 4x-UltraSharp model by
   Kim2091 (CC BY-NC-SA 4.0).
 
 Bugs Bunny, Looney Tunes and all related characters and names are trademarks of Warner Bros. Bugs Bunny: Lost in Time
