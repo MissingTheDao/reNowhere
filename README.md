@@ -4,6 +4,10 @@
 
 *Somebody took a wrong turn in time. This is the burrow they dug back out of.*
 
+<a href="https://quiverlauncher.com/apps/bugs-bunny-lost-in-time-renowhere">
+  <img src="https://quiverlauncher.com/badges/available-on-quiver.png" alt="Available on Quiver Launcher" height="56" />
+</a>
+
 reNowhere is a native port of **Bugs Bunny: Lost in Time** (PC, 1999) for Linux and Windows. It runs without Wine and
 without the original executable. Play it as the original was, or in widescreen at your monitor's refresh rate with the
 fixes and options of the BBLIT-Remaster mod and more.
