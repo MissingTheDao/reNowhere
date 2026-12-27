@@ -297,6 +297,7 @@ impl RenderHost {
         // which does not run during a load, so the last title frame's overlay lived on over the picture
         crate::menudraw::set_title_lines(None);
         crate::menudraw::set_title_panel(None);
+        crate::menudraw::set_pause_hint(None);
         LEVEL_ID.store({ let b = m.u32(0x52fd00); if b != 0 { m.u32(b + 0x10000) } else { 0 } }, std::sync::atomic::Ordering::Relaxed);
         sim::otlog::level_entry(LEVEL_GEN.load(std::sync::atomic::Ordering::Relaxed).wrapping_add(1), LEVEL_ID.load(std::sync::atomic::Ordering::Relaxed));   // this level's choice: depth or order
         let g = LEVEL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed); if sim::env_var!("LEVELGEN").is_ok() { eprintln!("LEVELGEN {} cow {} level {:#x}", g + 1, sim::pages::COW_COPIES.load(std::sync::atomic::Ordering::Relaxed), { let b = m.u32(0x52fd00); if b != 0 { m.u32(b + 0x10000) } else { 0 } }); } }
@@ -406,6 +407,7 @@ impl RenderHost {
             // no menu overlay over a logo or a loading picture (see r_level_entry)
             crate::menudraw::set_title_lines(None);
             crate::menudraw::set_title_panel(None);
+            crate::menudraw::set_pause_hint(None);
             if sim::gen::CALLS.with(|c| c.borrow().contains(&0x42e7a0)) && crate::sdlwin::active() && sim::features::on(sim::features::Feature::LoadingHold) {
                 let mut lp = crate::menuhost::LOADPIC.lock().unwrap();
                 if lp.is_none() { *lp = Some(None); }   // its first frame is timed at the swap (glhost)

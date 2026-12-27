@@ -21,6 +21,10 @@ pub fn set_title_lines(v: Option<Vec<String>>) { *TITLE.lock().unwrap() = v; }
 pub struct GameGlyph { pub tex: u32, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub col: u8 }
 static TITLE_GLYPHS: Mutex<Option<Vec<GameGlyph>>> = Mutex::new(None);
 pub fn set_title_glyphs(v: Option<Vec<GameGlyph>>) { *TITLE_GLYPHS.lock().unwrap() = v; }
+/// Original's hint under the game's own pause menu (menuhost::pause_hint), in the game's letters. Its own place: the title's lines are
+/// cleared by every text pass that has nothing to draw, and the hint that was put there never came on screen (0.4.0, 0.4.1)
+static PAUSE_HINT: Mutex<Option<Vec<GameGlyph>>> = Mutex::new(None);
+pub fn set_pause_hint(v: Option<Vec<GameGlyph>>) { *PAUSE_HINT.lock().unwrap() = v; }
 /// the game's 16x16 uploads by GL texture name (its font: one texture per glyph), kept for the drawer above
 /// (each upload numbered: the drawer's cache, on the render thread, compares numbers; F7u-1 2026-12-22: the old per-thread
 /// removal ran on the game thread, which uploads, and never reached the render thread's cache, so a name the next level
@@ -186,7 +190,8 @@ pub fn offer_panel_art(i: usize, w: u32, h: u32, rgba: &[u8]) {
     a[i] = Some(PanelArt { gen, w, h, px: rgba.to_vec() });
 }
 /// the game's own frame on the title: top and bottom edge and half width in units (240 per picture height), from the middle
-static PLAQUE_BOX: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+/// (at first its place as measured in both editions: Original's Settings opens on the title's first screen too, before the game draws its frame)
+static PLAQUE_BOX: Mutex<Option<[f32; 3]>> = Mutex::new(Some([-97.62, -15.13, 145.02]));
 pub fn set_plaque_box(top: f32, bottom: f32, half_w: f32) { *PLAQUE_BOX.lock().unwrap() = Some([top, bottom, half_w]); }
 /// the bottom edge the title's Settings wants (None = closed: back to the game's own height)
 static TITLE_FRAME: Mutex<Option<f32>> = Mutex::new(None);
@@ -231,7 +236,7 @@ fn draw_title_frame(r: &mut GlRenderer) -> Option<f32> {
         if now - a.1 > 0.5 { a.0 = after_a_gap(a.0, want, now); }
         let gap = now - a.1;
         a.1 = now; let e = frame_step(&mut a.0, want, rest, now);
-        if e.is_some() && sim::env_var!("TEXTLOG").is_ok() { eprintln!("TITLEFRAME {now:.4} gap {gap:.4} edge {:.2} to {:.2}", e.unwrap(), want.unwrap_or(rest)); }
+        if e.is_some() && sim::env_var!("TEXTLOG").is_ok() { eprintln!("TITLEFRAME {now:.4} gap {gap:.4} edge {:.2} to {:.2} box {top:.1} {rest:.1} {hw:.1}", e.unwrap(), want.unwrap_or(rest)); }
         e })?;
     let ids: Vec<retro_wgpu::TextureId> = TFRAME_TEX.with(|t| { let mut t = t.borrow_mut(); let art = PANEL_ART.lock().unwrap();
         (0..2).filter_map(|i| { let p = art[i].as_ref()?;
@@ -1221,7 +1226,13 @@ pub fn draw(r: &mut GlRenderer) {
             if sim::env_var!("OVLGLYPHS").as_deref() != Ok("0") { draw_game_glyphs(r, &gs, sx, sy, tcx, tcy); }
         }
     }
-    let Some(view) = VIEW.lock().unwrap().clone() else { return };
+    let Some(view) = VIEW.lock().unwrap().clone() else {
+        if let Some(gs) = PAUSE_HINT.lock().unwrap().clone() {
+            let (w, h) = r.surface_size(); let (w, h) = (w as f32, h as f32);
+            draw_game_glyphs(r, &gs, h / 384.0, h / 240.0, w / 2.0, h / 2.0);
+        }
+        return;
+    };
     draw_view(r, &view);
 }
 

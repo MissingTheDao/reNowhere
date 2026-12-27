@@ -57,7 +57,8 @@ pub fn rows(s: Sub, b: Build) -> Vec<Item> {
         Sub::Controls => vec![Item::Joystick, Item::Keyboard, Item::ButtonLayout, t(Tk::KeepLayout), Item::RightStick, t(Tk::CamSwap), t(Tk::AnalogWalk),
             t(Tk::MouseCamera), Item::MouseSens, Item::MouseInvert],
         Sub::Sound => { let mut v = vec![Item::Music, Item::Fx]; if !b.english_game { v.push(t(Tk::EnglishSpeech)); } v }
-        Sub::Graphics => vec![Item::Preset, Item::Shadows, t(Tk::DrawDistance), t(Tk::Fog), Item::FogDistance, t(Tk::TexturePack)],
+        // (the Preset stands on the first list, Pages::preset_first; a replay of an older recording has it here)
+        Sub::Graphics => vec![Item::Shadows, t(Tk::DrawDistance), t(Tk::Fog), Item::FogDistance, t(Tk::TexturePack)],
         Sub::GameFixes => vec![t(Tk::JumpBuffer), t(Tk::WiderActivation), t(Tk::PartPool), t(Tk::SoundFixes)],
         Sub::Menus => {
             let mut v = vec![t(Tk::ButtonIcons), Item::Glyphs, t(Tk::LoadingHold), t(Tk::PauseBg)];
@@ -137,12 +138,23 @@ pub struct Pages {
     pub hidden: Vec<Item>,
     /// lines on screen at once
     pub lines: usize,
+    /// the Preset is the first line of the first list; false = where the recordings made before 0.4.2 have it, first on Graphics
+    pub preset_first: bool,
 }
 
 impl Pages {
     pub fn new(b: Build, recording: bool, locked: fn(Item) -> bool) -> Pages {
-        Pages { screen: Screen::Top { row: 0, first: 0 }, b, recording, locked, hidden: Vec::new(), lines: PAGE_LINES }
+        Pages { screen: Screen::Top { row: 0, first: 0 }, b, recording, locked, hidden: Vec::new(), lines: PAGE_LINES, preset_first: true }
     }
+    /// the rows of a page, those left out not included
+    pub fn page_rows(&self, sub: Sub) -> Vec<Item> {
+        let mut v = rows_without(sub, self.b, &self.hidden);
+        if sub == Sub::Graphics && !self.preset_first { v.insert(0, Item::Preset); }
+        v
+    }
+    /// the lines above the pages' names on the first list
+    pub fn above(&self) -> usize { self.preset_first as usize }
+    fn top_lines(&self) -> usize { self.above() + SUBS.len() + 1 }
     /// the topmost line so that `row` of `n` lines is on screen, moved no more than needed
     fn first(&self, row: u8, first: u8, n: usize) -> u8 {
         let k = self.lines.max(2) as u8;
@@ -151,16 +163,17 @@ impl Pages {
     }
     fn on(&mut self, row: u8) {
         self.screen = match self.screen {
-            Screen::Top { first, .. } => Screen::Top { row, first: self.first(row, first, SUBS.len() + 1) },
-            Screen::Page { sub, first, .. } => Screen::Page { sub, row, first: self.first(row, first, rows_without(sub, self.b, &self.hidden).len() + 1) },
+            Screen::Top { first, .. } => Screen::Top { row, first: self.first(row, first, self.top_lines()) },
+            Screen::Page { sub, first, .. } => Screen::Page { sub, row, first: self.first(row, first, self.page_rows(sub).len() + 1) },
         };
     }
-    fn top_at(&mut self, sub: Sub) { self.screen = Screen::Top { row: 0, first: 0 }; self.on(SUBS.iter().position(|&s| s == sub).unwrap_or(0) as u8); }
+    fn top_at(&mut self, sub: Sub) { self.screen = Screen::Top { row: 0, first: 0 }; self.on((self.above() + SUBS.iter().position(|&s| s == sub).unwrap_or(0)) as u8); }
 
     /// opens the page that has `it`, on its row (back from one of the game's own screens)
     pub fn go_to(&mut self, it: Item) {
+        if it == Item::Preset && self.preset_first { self.screen = Screen::Top { row: 0, first: 0 }; return; }
         for sub in SUBS {
-            if let Some(row) = rows_without(sub, self.b, &self.hidden).iter().position(|x| *x == it) {
+            if let Some(row) = self.page_rows(sub).iter().position(|x| *x == it) {
                 if !matches!(self.screen, Screen::Page { sub: s, .. } if s == sub) { self.screen = Screen::Page { sub, row: 0, first: 0 }; }
                 self.on(row as u8);
                 return;
@@ -174,14 +187,14 @@ impl Pages {
         let on = match self.screen { Screen::Page { row, .. } => self.current_items().get(row as usize).copied(), _ => None };
         self.hidden = hidden;
         let Screen::Page { sub, .. } = self.screen else { return };
-        let v = rows_without(sub, self.b, &self.hidden);
+        let v = self.page_rows(sub);
         self.on(on.and_then(|it| v.iter().position(|x| *x == it)).unwrap_or(v.len()) as u8);
     }
 
     /// the lines of the open list (the way back included), the selected one, the first on screen and how many are on screen
     pub fn view(&self) -> (usize, usize, usize, usize) {
         let (n, row, first) = match self.screen {
-            Screen::Top { row, first } => (SUBS.len() + 1, row, first),
+            Screen::Top { row, first } => (self.top_lines(), row, first),
             Screen::Page { row, first, .. } => (self.current_items().len() + 1, row, first),
         };
         (n, row as usize, first as usize, n.min(self.lines.max(2)))
@@ -199,7 +212,9 @@ impl Pages {
         }
         match self.screen {
             Screen::Top { .. } => match n {
-                Nav::Confirm if row < SUBS.len() => { self.screen = Screen::Page { sub: SUBS[row], row: 0, first: 0 }; PageAct::None }
+                // the Preset: as a row of a page
+                Nav::Left | Nav::Right | Nav::Confirm if row < self.above() => if self.recording && (self.locked)(Item::Preset) { PageAct::None } else { PageAct::Change(Item::Preset, n) },
+                Nav::Confirm if row < lines - 1 => { self.screen = Screen::Page { sub: SUBS[row - self.above()], row: 0, first: 0 }; PageAct::None }
                 Nav::Confirm | Nav::Back => PageAct::Close,
                 _ => PageAct::None,
             },
@@ -216,13 +231,13 @@ impl Pages {
 
     /// the open page's rows, the way back not included
     pub fn current_items(&self) -> Vec<Item> {
-        match self.screen { Screen::Top { .. } => vec![], Screen::Page { sub, .. } => rows_without(sub, self.b, &self.hidden) }
+        match self.screen { Screen::Top { .. } => vec![], Screen::Page { sub, .. } => self.page_rows(sub) }
     }
 }
 
 /// one line of the open list as the drawing gets it
 #[derive(Clone, Debug, PartialEq)]
-pub enum Line { /** an entry of the list of pages */ Entry(String), Row(String, String), /** a volume: its value is a bar */ Bar(String, String), /** the way back */ Return }
+pub enum Line { /** an entry of the list of pages */ Entry(String), /** a setting on the list of pages */ TopRow(String, String), Row(String, String), /** a volume: its value is a bar */ Bar(String, String), /** the way back */ Return }
 /// what is on screen of the open list
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageText { pub header: String, pub lines: Vec<Line>, /** the selected line, counted from the first on screen */ pub sel: usize, /** there are lines above / below */ pub more: (bool, bool) }
@@ -257,7 +272,7 @@ pub fn page_records(mem: &sim::mem::Mem, base: u32, t: &PageText) -> Vec<[u8; 8]
         let on = i == t.sel;
         let col = if on { 0 } else { 3 };
         match line {
-            Line::Row(label, val) | Line::Bar(label, val) => { v.extend(g(label, LABEL_X, false, y, col)); v.extend(g(val, VALUE_X, false, y, if on { 2 } else { 3 })); }
+            Line::Row(label, val) | Line::TopRow(label, val) | Line::Bar(label, val) => { v.extend(g(label, LABEL_X, false, y, col)); v.extend(g(val, VALUE_X, false, y, if on { 2 } else { 3 })); }
             // the list of pages: left-aligned at the names' x (a centred list ran over the pause's own shield decoration)
             Line::Entry(label) => v.extend(g(label, LABEL_X, false, y, col)),
             Line::Return => v.extend(g(crate::i18n::tr("Return"), 0, true, y, col)),
@@ -299,6 +314,8 @@ pub fn title_records(mem: &sim::mem::Mem, base: u32, t: &PageText, back: &[[u8; 
         let col = (i == t.sel && lit) as u8;
         match line {
             Line::Entry(label) => v.extend(g(label, 0, true, y, col)),
+            // centred as the names below it
+            Line::TopRow(label, val) => v.extend(g(&format!("{label}: {val}"), 0, true, y, col)),
             Line::Row(label, val) => {
                 v.extend(g(label, -TITLE_EDGE_X, false, y, col));
                 let w = crate::menuhost::game_text_width(mem, val);
@@ -321,11 +338,16 @@ mod tests {
     use super::*;
     fn b() -> Build { Build { europe: true, ps1_extras: false, release: true, english_game: false } }
     fn pages(lines: usize) -> Pages { Pages { lines, ..Pages::new(b(), false, locked_while_recording) } }
+    /// as in a replay of a recording made before 0.4.2
+    fn old(lines: usize) -> Pages { Pages { preset_first: false, ..pages(lines) } }
     #[test]
     fn every_row_once_and_in_order() {
         assert_eq!(SUBS.map(sub_name), ["Video", "Controls", "Sound", "Graphics", "Game fixes", "Menus", "Advanced"]);
         let all: Vec<Item> = SUBS.iter().flat_map(|&s| rows(s, b())).collect();
         for (i, a) in all.iter().enumerate() { assert!(!all[..i].contains(a), "{a:?} twice"); }
+        assert!(!all.contains(&Item::Preset), "the Preset is on the first list");
+        assert_eq!(old(9).page_rows(Sub::Graphics)[..2], [Item::Preset, Item::Shadows]);
+        assert_eq!(old(9).page_rows(Sub::Graphics)[1..], pages(9).page_rows(Sub::Graphics));
         assert_eq!(rows(Sub::Controls, b())[..2], [Item::Joystick, Item::Keyboard]);
         assert_eq!(rows(Sub::Sound, b())[..2], [Item::Music, Item::Fx]);
         assert!(!rows(Sub::Sound, Build { english_game: true, ..b() }).contains(&Item::Toggle(Tk::EnglishSpeech)));
@@ -340,8 +362,8 @@ mod tests {
     /// except where the list wraps, the ends wrap, and the window is always full
     #[test]
     fn the_list_scrolls_with_the_selection() {
-        for lines in [5, 8, 9] { for top in [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)] { for down in [true, false] {
-            let mut p = pages(lines);
+        for lines in [5, 8, 9] { for top in [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)] { for down in [true, false] { for before in [false, true] {
+            let mut p = if before { old(lines) } else { pages(lines) };
             if let Some(s) = top { p.screen = Screen::Page { sub: SUBS[s], row: 0, first: 0 }; }
             let (n, ..) = p.view(); let mut was = p.view();
             assert_eq!((was.1, was.2, was.3), (0, 0, n.min(lines)));
@@ -353,12 +375,12 @@ mod tests {
                 assert!(row.abs_diff(was.1) != 1 || first.abs_diff(was.2) <= 1, "{was:?} -> {v:?}");
                 was = v;
             }
-        } } }
+        } } } }
     }
     #[test]
     fn back_goes_one_step_to_the_row_it_came_from() {
-        for (i, &s) in SUBS.iter().enumerate() { for confirm in [false, true] { for lines in [5, 9] {
-            let mut p = pages(lines);
+        for (i, &s) in SUBS.iter().enumerate() { for confirm in [false, true] { for (lines, before) in [(5, false), (9, false), (5, true), (9, true)] {
+            let mut p = if before { old(lines) } else { pages(lines) }; let i = i + p.above();
             for _ in 0..i { p.nav(Nav::Down); }
             assert_eq!(p.nav(Nav::Confirm), PageAct::None);
             assert!(matches!(p.screen, Screen::Page { sub, row: 0, first: 0 } if sub == s));
@@ -368,6 +390,26 @@ mod tests {
             assert_eq!(p.nav(Nav::Back), PageAct::Close);
         } } }
         let mut p = pages(9); p.nav(Nav::Up); assert_eq!(p.nav(Nav::Confirm), PageAct::Close, "Return on the list of pages");
+    }
+    /// Settings opens on the Preset: Left, Right and Confirm are the row's, Down goes to Video, Back closes; locked while recording
+    #[test]
+    fn the_preset_is_the_first_line() {
+        for lines in [5, 8, 9] {
+            let mut p = pages(lines);
+            assert_eq!((p.view().0, p.view().1), (9, 0));
+            for n in [Nav::Left, Nav::Right, Nav::Confirm] { assert_eq!(p.nav(n), PageAct::Change(Item::Preset, n)); assert_eq!(p.view().1, 0); }
+            p.nav(Nav::Down); assert_eq!(p.nav(Nav::Right), PageAct::None); assert_eq!(p.nav(Nav::Confirm), PageAct::None);
+            assert!(matches!(p.screen, Screen::Page { sub: Sub::Video, .. }));
+            p.go_to(Item::Preset); assert_eq!(p.screen, Screen::Top { row: 0, first: 0 }); assert_eq!(p.nav(Nav::Back), PageAct::Close);
+            let mut p = Pages { recording: true, ..pages(lines) };
+            for n in [Nav::Left, Nav::Right, Nav::Confirm] { assert_eq!(p.nav(n), PageAct::None); }
+            // an older recording's presses find what they found: Video first, the Preset on Graphics
+            let mut p = old(lines); assert_eq!(p.view().0, 8);
+            for _ in 0..3 { p.nav(Nav::Down); } p.nav(Nav::Confirm);
+            assert_eq!(p.nav(Nav::Right), PageAct::Change(Item::Preset, Nav::Right));
+        }
+        let t = PageText { header: "x".into(), lines: vec![Line::Return; 9], sel: 0, more: (false, false) };
+        assert!(title_frame_bottom(t.lines.len()) < 60.0, "the longer list stays clear of the name in the picture");
     }
     #[test]
     fn page_keys_move_a_screenful_and_stop_at_the_ends() {

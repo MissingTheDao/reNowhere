@@ -21,11 +21,11 @@ use std::sync::{Arc, Mutex};
 pub enum Outcome { Play, Quit }
 
 #[derive(Clone, PartialEq, Debug)]
-enum Screen { Choose, Copying, Building, Art, Upscale, Model, Downloading, Upscaling, Ready, Discs, Error(String), OwnTools }
+enum Screen { Choose, Copying, Building, Art, Upscale, Model, Downloading, Upscaling, Look, Ready, Discs, Error(String), OwnTools }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act { PickIso, PickFolder, Quit, Keep, Original, Upscale, Skip, Continue, Cancel, Play, Back, Download, PickModel, Later, Language, Discs, SwitchBase, RemoveOther,
-           OwnTools, Toggle(usize), PickTool(usize), Test, Done, Retry, OpenDownloads }
+           OwnTools, Toggle(usize), PickTool(usize), Test, Done, Retry, OpenDownloads, Modern, OldLook }
 
 /// the Ready screen's language button (crate::installrec::LANG_NAMES order)
 const LANG_BUTTONS: [&str; 6] = ["Language: English", "Language: Français", "Language: Deutsch", "Language: Español", "Language: Italiano", "Language: Nederlands"];
@@ -94,14 +94,22 @@ struct App<'a> {
     checking: bool,
     pick_tool: Option<&'static str>,
     build_failed: bool,
+    /// a new install: Modern or Original is asked before Ready (crate::look)
+    ask_look: bool,
 }
 
 impl<'a> App<'a> {
     fn tex(&self, img: &art::Image) -> Option<Tex> { self.g.texture(img).map(|t| Tex { t, w: img.w as f32, h: img.h as f32 }) }
 
     fn go(&mut self, s: Screen) {
-        let name = |s: &Screen| match s { Screen::Error(m) => format!("Error({m})"), Screen::Choose => "Choose".into(), Screen::Copying => "Copying".into(), Screen::Building => "Building".into(), Screen::Art => "Art".into(), Screen::Upscale => "Upscale".into(), Screen::Model => "Model".into(), Screen::Downloading => "Downloading".into(), Screen::Upscaling => "Upscaling".into(), Screen::Ready => "Ready".into(), Screen::Discs => "Discs".into(), Screen::OwnTools => "OwnTools".into() };
+        let s = if s == Screen::Ready && self.ask_look { Screen::Look } else { s };
+        let name = |s: &Screen| match s { Screen::Error(m) => format!("Error({m})"), Screen::Choose => "Choose".into(), Screen::Look => "Look".into(), Screen::Copying => "Copying".into(), Screen::Building => "Building".into(), Screen::Art => "Art".into(), Screen::Upscale => "Upscale".into(), Screen::Model => "Model".into(), Screen::Downloading => "Downloading".into(), Screen::Upscaling => "Upscaling".into(), Screen::Ready => "Ready".into(), Screen::Discs => "Discs".into(), Screen::OwnTools => "OwnTools".into() };
         eprintln!("[launcher] {:.1}s screen {} -> {}", self.t0.elapsed().as_secs_f32(), name(&self.screen), name(&s));
+        if s == Screen::Look {
+            let mut c = Cfg::load(&self.paths.cfg);
+            crate::look::open(&mut c);
+            if let Err(e) = c.save(&self.paths.cfg) { eprintln!("[launcher] cannot save {}: {e}", self.paths.cfg.display()); }
+        }
         if s == Screen::Ready {
             // setup is done once Ready shows (QA, N150 rc2-eu 2026-12-02): before, only Play or the Quit button wrote it, so a
             // player who closed the window on Ready came back to Choose and imported the disc again
@@ -189,6 +197,7 @@ impl<'a> App<'a> {
             Screen::Model => vec![("Download", Act::Download), ("Choose file…", Act::PickModel), ("Skip", Act::Skip)],
             Screen::Downloading => vec![],
             Screen::Upscaling => vec![("Cancel", Act::Cancel)],
+            Screen::Look => vec![("Modern", Act::Modern), ("Original", Act::OldLook)],
             Screen::Ready if !self.langs.is_empty() => vec![("Play", Act::Play),
                 (self.lang.and_then(|l| LANG_BUTTONS.get(l as usize).copied()).unwrap_or("Language"), Act::Language), ("Discs…", Act::Discs), ("Quit", Act::Quit)],
             Screen::Ready => vec![("Play", Act::Play), ("Discs…", Act::Discs), ("Quit", Act::Quit)],
@@ -262,6 +271,7 @@ impl<'a> App<'a> {
             Screen::Model => ("Upscaling model", "Upscaling uses the 4x-UltraSharp model by Kim2091 (huggingface.co/Kim2091/UltraSharp), licensed CC BY-NC-SA 4.0: free for non-commercial use with credit to its author. The launcher downloads it once (67 MB) and checks it.".into()),
             Screen::Downloading => ("Downloading the model", String::new()),
             Screen::Upscaling => ("Upscaling textures", String::new()),
+            Screen::Look => (crate::look::QUESTION, crate::look::TEXT.into()),
             Screen::Ready => ("Ready", "Setup is complete. From now on, starting reNowhere goes straight to the game. Run renowhere --setup to change these choices.".into()),
             Screen::Discs => ("Game discs", self.discs_text()),
             Screen::Error(m) => ("Something went wrong", {
@@ -466,6 +476,11 @@ impl<'a> App<'a> {
             },
             Act::Skip | Act::Continue => { self.set_cfg("upscale", "skipped"); self.go(Screen::Ready); }
             Act::Later => self.go(Screen::Ready),
+            Act::Modern | Act::OldLook => {
+                if let Err(e) = crate::look::answer(self.paths, a == Act::Modern) { self.go(Screen::Error(format!("Cannot write the settings: {e}"))); return None; }
+                self.ask_look = false;
+                self.go(Screen::Ready);
+            }
             // a stopped run keeps every finished texture (written whole: .part + rename) and can continue later
             Act::Cancel => { self.cancel_job(); if texpack_count(self.paths) > 0 { self.set_cfg("upscale", "partial"); } self.go(Screen::Upscale); }
             Act::Play => { self.set_cfg("setup", "done"); return Some(Outcome::Play); }
@@ -667,8 +682,10 @@ impl<'a> App<'a> {
         g.text_centered(FontId::Title, 30.0, head, 480.0, P.1 + 45.0, LGOLD);
         // a long text (an error) in a smaller size, so it stays above the buttons
         let (px, step) = if g.wrap(FontId::Body, 21.0, &body, P.2 - 140.0).len() > 6 { (17.0, 23.0) } else { (21.0, 30.0) };
-        for (i, l) in g.wrap(FontId::Body, px, &body, P.2 - 140.0).iter().enumerate() {
-            g.text_centered(FontId::Body, px, l, 480.0, P.1 + 100.0 + step * i as f32, TEXT);
+        let mut y = P.1 + 100.0;
+        for part in body.split('\n') {
+            for l in g.wrap(FontId::Body, px, part, P.2 - 140.0) { g.text_centered(FontId::Body, px, &l, 480.0, y, TEXT); y += step; }
+            y += 10.0;   // between two paragraphs
         }
         let (bx, by, bw, bh) = (180.0, P.1 + 170.0, 600.0, 22.0);
         match self.screen {
@@ -729,7 +746,7 @@ impl<'a> App<'a> {
             if self.frames == 0 { let _ = std::fs::create_dir_all(&d); }
             self.frames += 1;
             if self.frames == 30 {
-                let name = format!("{d}/{:02}_{}.bmp", self.shot_n, match self.screen { Screen::Choose => "choose", Screen::Copying => "copying", Screen::Building => "building", Screen::Art => "art", Screen::Upscale => "upscale", Screen::Model => "model", Screen::Downloading => "downloading", Screen::Upscaling => "upscaling", Screen::Ready => "ready", Screen::Discs => "discs", Screen::OwnTools => "owntools", Screen::Error(_) => "error" });
+                let name = format!("{d}/{:02}_{}.bmp", self.shot_n, match self.screen { Screen::Choose => "choose", Screen::Look => "look", Screen::Copying => "copying", Screen::Building => "building", Screen::Art => "art", Screen::Upscale => "upscale", Screen::Model => "model", Screen::Downloading => "downloading", Screen::Upscaling => "upscaling", Screen::Ready => "ready", Screen::Discs => "discs", Screen::OwnTools => "owntools", Screen::Error(_) => "error" });
                 self.shot_n += 1;
                 unsafe {
                     let surf = SDL_RenderReadPixels(self.g.ren, std::ptr::null());
@@ -950,7 +967,7 @@ pub fn run(paths: &Paths) -> Outcome {
     let mut app = App { g, paths, screen: Screen::Choose, sel: 0, bg: None, logo: None, frame: None,
         prog: Arc::new(Mutex::new(Progress::default())), ps1_import: false, art_done: Arc::new(Mutex::new(None)), child: Arc::new(Mutex::new(None)), cancel: Default::default(),
         t0: std::time::Instant::now(), texpack_n: 0, upscaler: false, bench: Arc::new(Mutex::new(None)), bench_started: false, partial: false, pack_pc: false, last_acts: Vec::new(), screen_t: std::time::Instant::now(), frames: 0, shot_n: 0, auto: 0, langs: Vec::new(), lang: None, adding: false, seq_at: 0,
-        ret: Screen::Choose, tool_status: Arc::new(Mutex::new(None)), checking: false, pick_tool: None, build_failed: false };
+        ret: Screen::Choose, tool_status: Arc::new(Mutex::new(None)), checking: false, pick_tool: None, build_failed: false, ask_look: crate::look::asks(paths) };
     // test aid: LAUNCHER_PICK=<iso or folder> picks the disc at once
     if let Ok(p) = std::env::var("LAUNCHER_PICK") { app.picked(p); }
     // --setup on an installed game: its picture and title art are there already
@@ -971,6 +988,9 @@ pub fn run(paths: &Paths) -> Outcome {
         eprintln!("[launcher] test: installed and built: Ready");
         app.go(Screen::Ready);
     }
+    // everything is there but the answer to the first question (the window was closed on it)
+    if app.screen == Screen::Choose && app.ask_look && Cfg::load(&paths.cfg).get("setup") == Some("done")
+        && installed_ok(paths, &Cfg::load(&paths.cfg)) && crate::build::built_ok(paths) && crate::setup::built_for_base(paths) { app.go(Screen::Look); }
     let mut ev: SDL_Event = unsafe { std::mem::zeroed() };
     loop {
         if unsafe { SDL_WaitEventTimeout(&mut ev, 33) } {

@@ -10,6 +10,7 @@ mod discstore;
 mod gfx;
 mod installrec;
 mod iso;
+mod look;
 mod manifest;
 mod owntools;
 mod ps1import;
@@ -105,8 +106,8 @@ fn main() {
     let cfg = setup::Cfg::load(&paths.cfg);
     // LAUNCHER_SEQ (test aid): the launcher opens on Ready instead of starting the game (crate::ui)
     if !force_setup && cfg.get("setup") == Some("done") && std::env::var_os("LAUNCHER_SEQ").is_none() {
-        if setup::installed_ok(&paths, &cfg) && build::built_ok(&paths) && setup::built_for_base(&paths) { start_game(&paths); }
-        eprintln!("[launcher] the game is not ready to start (files or build): checking");
+        if setup::installed_ok(&paths, &cfg) && build::built_ok(&paths) && setup::built_for_base(&paths) && !look::asks(&paths) { start_game(&paths); }
+        eprintln!("[launcher] the game is not ready to start (files, build or the first question): checking");
     }
     match ui::run(&paths) {
         ui::Outcome::Play => start_game(&paths),

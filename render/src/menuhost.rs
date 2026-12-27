@@ -16,7 +16,9 @@ thread_local! {
     /// the Original preset's Settings entry (2026-12-18;
     /// side-session-notes perf04-original-settings-design.md, option B): the overlay was opened from the hint
     static SETTINGS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static HINT_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// keys held when Original's Settings page closed: the game sees them once they are released and pressed again
+    static ORIGINAL_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };   // Settings was opened over a menu of Original's
+    static KEYS_SWALLOW: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
     /// settings acts that call game functions, kept until the game's pause has ended
     static PENDING: std::cell::RefCell<Vec<Act>> = const { std::cell::RefCell::new(Vec::new()) };
     static PREV_SEL: std::cell::Cell<u16> = const { std::cell::Cell::new(0xffff) };
@@ -216,7 +218,8 @@ fn guide_poll(mem: &mut Mem, raw: u16) -> bool {
     HIDE_TEXT.store(ours, std::sync::atomic::Ordering::Relaxed);
     if t.end != End::No {
         end(mem);
-        PROW.set(Some(crate::pausefeed::SETTINGS)); PGROW.set(Some(g.row));
+        // (Original has no row of the port's)
+        if pause_v2() { PROW.set(Some(crate::pausefeed::SETTINGS)); PGROW.set(Some(g.row)); }
         if t.end == End::GiveUp { PROW.set(None); PGROW.set(None); TITLE_MENU.with(|t| t.set(false)); }
         PREV.set(raw); PPREV.set(raw); PKEYS.set(raw_keys); HELD_KEYS.set(raw_keys);
         eprintln!("[pauseguide] back: {:?}", t.end);
@@ -270,13 +273,12 @@ pub fn poll(h: &mut RenderHost, mem: &mut Mem) {
     }
     if mem.u8(0x4b226c) == 0 && !is_open() && crate::menumode::pause_input_due() {
         PROW.set(None); PGROW.set(None);   // no row of the last style's menu is kept
-        if HINT_ON.with(|x| x.replace(false)) { crate::menudraw::set_title_lines(None); }
     }
     keep_layout(h, mem);
     // the wheel moves the pages' rows and the pause rows, nothing else; a recording holds no wheel, so none counts in one
     let wheel_for = MENU.with(|m| { let m = m.borrow(); m.open && m.pages.is_some() }) || PROW.get().is_some();
     if !wheel_for || GUIDE.get().is_some() || crate::env_rec_path("PADREC").is_ok() || crate::env_rec_path("PADPLAY").is_ok() { crate::sdlwin::wheel_clear(); }
-    if guide_poll(mem, raw) { crate::menudraw::set_view(None); return; }
+    if guide_poll(mem, raw) { crate::menudraw::set_view(None); crate::menudraw::set_pause_hint(None); return; }
     HELD_KEYS.set(HELD_KEYS.get() & mem.u16(0x4b18d0));
     OPEN_FLAG.store(is_open(), std::sync::atomic::Ordering::Relaxed);
     let before = (TROW.get(), GROW.get(), TORIG.get());
@@ -293,8 +295,12 @@ pub fn poll(h: &mut RenderHost, mem: &mut Mem) {
     if mem.u8(0x4b226c) != 1 { QUITTING.with(|q| q.set(false)); }
     open_pause_if_due(mem);
     HIDE_TEXT.store(replacing(mem), std::sync::atomic::Ordering::Relaxed);
-    if original_settings_mode() { original_settings(h, mem, raw); }
+    original_settings(h, mem, raw);
+    crate::menudraw::set_pause_hint(if settings_offered(mem) { pause_hint(mem) } else { None });
     if !is_open() {
+        let held = mem.u16(0x4b18d0) & KEYS_SWALLOW.get();
+        KEYS_SWALLOW.set(held);
+        if held != 0 { mem.set_u16(0x4b18d0, mem.u16(0x4b18d0) & !held); }
         crate::menudraw::set_view(None);   // closed (also by Esc in key_down): nothing drawn
         // review fix: held bits are judged on the packet as built, not after this poll's own masking
         let held = !raw & SWALLOW.with(|w| w.get());
@@ -346,6 +352,7 @@ pub fn poll(h: &mut RenderHost, mem: &mut Mem) {
         apply(h, mem, acts);
     }
 
+    if !is_open() && ORIGINAL_OPEN.replace(false) { KEYS_SWALLOW.set(mem.u16(0x4b18d0)); }
     if !is_open() { SWALLOW.with(|w| w.set(!cur)); }   // closed this poll: what is held now stays hidden until released
     mem.set_u16(0x4b31c2, 0xffff);
     mem.set_u16(0x4b18d0, 0);
@@ -367,7 +374,7 @@ pub fn test_nav(h: &mut RenderHost, mem: &mut Mem, back: bool) {
 /// a key-down while the menu is open: true = taken (Esc = back, Tab / PageDown = next tab, PageUp = previous tab)
 pub fn key_down(h: &mut RenderHost, mem: &mut Mem, vk: u32) -> bool {
     // Original preset: F10 opens the Settings overlay over the game's own pause menu (the key never reaches the game)
-    if original_settings_mode() && !is_open() && vk == 0x79 && mem.u8(0x4b226c) == 1 { open_settings_only(h, mem); return true; }
+    if vk == 0x79 && settings_offered(mem) { open_settings_only(h, mem); return true; }
     if !is_open() {
         return false;
     }
@@ -382,7 +389,7 @@ pub fn key_down(h: &mut RenderHost, mem: &mut Mem, vk: u32) -> bool {
     };
     let acts = MENU.with(|m| m.borrow_mut().nav(n));
     apply(h, mem, acts);
-    if vk == 0x1b && !is_open() { ESC_TAKEN.set(2); }
+    if vk == 0x1b && !is_open() { ESC_TAKEN.set(2); if ORIGINAL_OPEN.replace(false) { KEYS_SWALLOW.set(0xffff); } }
     true
 }
 
@@ -712,7 +719,7 @@ fn pause_render_text(mem: &Mem, buf: u32) -> Option<bool> {
     }
     PAUSE_HIDE.store(false, std::sync::atomic::Ordering::Relaxed);
     let pages_open = MENU.with(|m| { let m = m.borrow(); m.open && m.pages.is_some() });
-    if !(pause_v2() && mem.u8(0x4b226c) == 1) || (HIDE_TEXT.load(std::sync::atomic::Ordering::Relaxed) && !pages_open) || sim::env_var!("PAUSEDRAW").as_deref() == Ok("0") { return None; }
+    if !((pause_v2() || (pages_open && original_settings_mode())) && mem.u8(0x4b226c) == 1) || (HIDE_TEXT.load(std::sync::atomic::Ordering::Relaxed) && !pages_open) || sim::env_var!("PAUSEDRAW").as_deref() == Ok("0") { return None; }
     if base == 0 || sxg == 0.0 || syg == 0.0 || (n == 0 && !pages_open) { return None; }
     // the Settings pages (12.7): only the page is drawn (the game's pause text under it hidden), in the game's letters
     if pages_open {
@@ -845,7 +852,14 @@ fn settings_page_text(m: &crate::portmenu::PortMenu, mem: &Mem) -> Option<crate:
     let mut all: Vec<Line> = match p.screen {
         Screen::Top { .. } => {
             header = crate::i18n::tr("Settings").to_string();
-            SUBS.iter().map(|s| Line::Entry(crate::pagenames::page(sub_name(*s)).to_string())).collect()
+            let mut v = Vec::new();
+            if p.above() > 0 {
+                if row == 0 && m.waits_for_restart(Item::Preset) { header = crate::i18n::tr(crate::portmenu::RESTART_TO_APPLY).to_string(); }
+                let value = if p.recording && (p.locked)(Item::Preset) { crate::i18n::tr("locked while recording").to_string() } else { crate::i18n::tr_value(&m.value(Item::Preset, 0, 0).unwrap_or_default()) };
+                v.push(Line::TopRow(crate::pagenames::row(PortMenu::label(Item::Preset)).to_string(), value));
+            }
+            v.extend(SUBS.iter().map(|s| Line::Entry(crate::pagenames::page(sub_name(*s)).to_string())));
+            v
         }
         Screen::Page { sub, .. } => {
             header = crate::pagenames::page(sub_name(sub)).to_string();
@@ -945,6 +959,10 @@ pub fn title_render_text(h: &mut RenderHost, mem: &mut Mem, buf: u32) -> bool {
     if let Some(r) = pause_render_text(mem, buf) { text_log(mem, "pause"); return r; }
     if let Some(r) = level_render_text(mem, buf) { text_log(mem, "ours"); return r; }
     text_log(mem, if title_on(mem) { "title" } else { "GAME" });
+    if title_on(mem) && mem.i32(0x4b39a8) > 0 { TITLE_TEXT.set(Some(crate::sdlwin::STEP.load(std::sync::atomic::Ordering::Relaxed))); }
+    // Original's title under the open Settings: the page is drawn as on Modern's title, the closed one is the game's own
+    let ours = title_on(mem) && original_title() && is_open();
+    let v2 = title_v2() || ours;
     // the widescreen pass prepares the same frame again on a copy: it only filters the letters out; the step's own pass
     // publishes the words (fix 2026-11-25: they flickered)
     let publish = true;
@@ -953,10 +971,11 @@ pub fn title_render_text(h: &mut RenderHost, mem: &mut Mem, buf: u32) -> bool {
     // game's own letters, which then stay in the game's list
     // phase A: Modern's title is the game's own letters, nearest-scaled (Coordinator 2026-12-18), whatever font_menus says
     // (in a level the pause menu's style decides: a Custom file of 0.3.x keeps the port font for its texts)
-    let own_letters = if title_on(mem) || crate::menumode::old_recording() { title_v2() } else { pause_v2() };
+    // (a change from Original to Modern waits for the end of this pause: until then the game's own letters)
+    let own_letters = if title_on(mem) || crate::menumode::old_recording() { v2 || (title_on(mem) && crate::menumode::title_change_waits()) } else { pause_v2() || crate::menumode::pause_change_waits() };
     let font = font_on(title_on(mem)) && !own_letters;
-    let layout = title_on(mem) && layout_on();
-    if !(font || layout) || base == 0 { if publish { crate::menudraw::set_title_lines(None); crate::menudraw::set_title_panel(None); crate::menudraw::set_title_glyphs(None); } return false; }
+    let layout = (title_on(mem) && layout_on()) || ours;
+    if !(font || layout) || base == 0 { if publish { if original_title() { crate::menudraw::set_title_frame(None); } crate::menudraw::set_title_lines(None); crate::menudraw::set_title_panel(None); crate::menudraw::set_title_glyphs(None); } return false; }
     let n = mem.i32(0x4b39a8).max(0) as u32;
     let rev = glyph_chars(mem);
     let mut keep: Vec<[u8; 8]> = Vec::new();
@@ -1042,7 +1061,8 @@ pub fn title_render_text(h: &mut RenderHost, mem: &mut Mem, buf: u32) -> bool {
         }
     } else { TLIT.with(|l| *l.borrow_mut() = None); }
     // words as overlay lines: left edge, top, colour, the original width (the port font is squeezed to it)
-    let mut extra = if publish && layout { title_settings_row(&mut words, &roles, dy) } else { None };
+    // (not on Original's title: its rows and its input stay the game's, also after the page over them has closed)
+    let mut extra = if publish && layout && !ours { title_settings_row(&mut words, &roles, dy) } else { None };
     // the game's own letters (FontMenus off, 2026-12-01): the port's own
     // words of the panel are laid out in the game's sprite font too, as more glyph records for its drawer: the Settings
     // row (as Start / Go back: lit by the selection, blinking as the game's lit words, lit 9 / unlit 11 steps), the
@@ -1053,7 +1073,7 @@ pub fn title_render_text(h: &mut RenderHost, mem: &mut Mem, buf: u32) -> bool {
     if publish {
         // not under the title's own style: the overlay runs on another thread and drew the panel's line and icons when it caught the
         // moment between this and the reset below (2026-12-23)
-        if kind == 0 || title_v2() { crate::menudraw::set_title_panel(None); } else {
+        if kind == 0 || v2 { crate::menudraw::set_title_panel(None); } else {
             // the selected item's line, and its colour as the pause menu's selection (light gold, code 7)
             let sel = if kind == 2 && TROW.with(|t| t.get()) == Some(1) { Some("settings") } else { words.iter().zip(&roles).find(|(w, _)| w.3 == 1).map(|(_, r)| *r) };
             // Quit game on the save-file screen ends the program (to the desktop; run-checked 2026-12-02)
@@ -1106,7 +1126,7 @@ pub fn title_render_text(h: &mut RenderHost, mem: &mut Mem, buf: u32) -> bool {
     // phase A (title_input_v2, draw-only; Coordinator (A) 2026-12-18): the game's drawer never runs on the port's records, the
     // game draws its own text as in Original (memory equal by construction), its glyphs are not drawn (PAUSE_HIDE, render
     // only) and the overlay draws the port's rows
-    if title_v2() {
+    if v2 {
         // TITLELOG: the glyph entries the title's words use (the game-font drawer's source: +6/+10 texture, +8/+9 u/v, +0xc/+0xe size)
         if sim::env_var!("TITLELOG").is_ok() && n > 0 {
             thread_local! { static ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
@@ -1522,11 +1542,12 @@ fn title_follow(game: Option<u8>, step: u32, held: u16, old: bool) {
 /// the Settings pages of this build (12.7), opened on their list
 fn settings_pages() -> crate::settingspages::Pages {
     let b = crate::settingspages::Build { europe: crate::langscreen::europe(), ps1_extras: cfg!(feature = "ps1-extras"), release: sim::RELEASE, english_game: crate::i18n::lang() == 0 };
-    crate::settingspages::Pages::new(b, crate::env_rec_path("PADREC").is_ok(), crate::settingspages::locked_while_recording)
+    // a recording made before 0.4.2 has the Preset on the Graphics page, as its presses were made
+    crate::settingspages::Pages { preset_first: original_pages(), ..crate::settingspages::Pages::new(b, crate::env_rec_path("PADREC").is_ok(), crate::settingspages::locked_while_recording) }
 }
 /// the title's Settings as pages in the title's own frame (2026-12-23); a recording made before them keeps the tabbed menu its
 /// inputs were made for
-fn title_pages_on() -> bool { title_v2() && !crate::menumode::old_recording() }
+fn title_pages_on() -> bool { (title_v2() && !crate::menumode::old_recording()) || original_title() }
 /// the title's input for the Settings row (before the game reads the packet); true = the port took it
 fn title_input(h: &mut RenderHost, mem: &mut Mem) {
     // back from the original controller-configuration screen (2026-11-26):
@@ -1662,6 +1683,9 @@ mod handover_tests {
             assert!(src[i..block_end].contains("OPENED_THIS_POLL.with(|o| o.set(true))"), "opening without the opening-poll mark: {tag}");
         }
         assert!(n >= 4, "only {n} openings found");
+        // Original's pause menu opens them the same way
+        let f = &src[src.find("\nfn open_settings_only(").unwrap()..];
+        assert!(f[..f.find("\n}").unwrap()].contains("if original_pages() { let cur = mem.u16(0x4b31c2); open_pages_over_pause(mem, cur);"));
     }
 
     /// review 2026-12-21 finding 3: the Settings pages opened (from the keyboard or the pad), closed with the pad's Cross on Return:
@@ -1710,6 +1734,29 @@ fn wheel_press(cur: u16, prev: u16, was: bool, take: &mut dyn FnMut() -> i32) ->
     use crate::pausefeed::{PAD_DOWN, PAD_UP};
     if was || !cur & (PAD_UP | PAD_DOWN) != 0 { return (cur, prev); }
     match take() { 0 => (cur, prev), d => (cur & !if d > 0 { PAD_UP } else { PAD_DOWN }, prev | PAD_UP | PAD_DOWN) }
+}
+/// opens the Settings pages over the game's pause menu; `cur` = this poll's pad word
+fn open_pages_over_pause(mem: &mut Mem, cur: u16) {
+    let st = crate::settings::saves_dir().map(|d| crate::settings::PortSettings::load(&d)).unwrap_or_else(crate::settings::PortSettings::fresh);
+    let full = crate::sdlwin::is_fullscreen();
+    let (lay, ont) = layout_state(mem);
+    MENU.with(|m| {
+        let mut m = m.borrow_mut();
+        m.open_pause(st, full);
+        fill_display(&mut m);
+        m.layout = lay;
+        m.on_title = ont;
+        m.fog_distance = mem.u32(0x9ca83c).min(2) as u8;
+        m.tab = 1;
+        // the Settings pages in the game's own style (12.7): navigation through the pages, drawn by pause_render_text
+        m.set_pages(if ont { settings_pages() } else { crate::settingspages::Pages { lines: pause_page_lines(mem), ..settings_pages() } });
+    });
+    // closing returns to the caller without the port menu's resume: here the game's own pause menu, still paused
+    TITLE_MENU.with(|t| t.set(true));
+    PREV.with(|p| p.set(cur));
+    SWALLOW.with(|w| w.set(w.get() | 0x4008));
+    OPENED_THIS_POLL.with(|o| o.set(true));
+    eprintln!("[portmenu] settings from {}", if ont { "Original's title" } else { "the pause menu" });
 }
 fn pause_input(mem: &mut Mem) {
     let rows = crate::pausefeed::pause_rows_up(&|a| mem.u8(a), &|a| mem.u32(a));
@@ -1784,26 +1831,7 @@ fn pause_input(mem: &mut Mem) {
     mem.set_u16(0x4b18d0, 0);
     match s.act {
         crate::pausefeed::PauseAct::Settings => {
-            let st = crate::settings::saves_dir().map(|d| crate::settings::PortSettings::load(&d)).unwrap_or_else(crate::settings::PortSettings::fresh);
-            let full = crate::sdlwin::is_fullscreen();
-            let (lay, ont) = layout_state(mem);
-            MENU.with(|m| {
-                let mut m = m.borrow_mut();
-                m.open_pause(st, full);
-                fill_display(&mut m);
-                m.layout = lay;
-                m.on_title = ont;
-                m.fog_distance = mem.u32(0x9ca83c).min(2) as u8;
-                m.tab = 1;
-                // the Settings pages in the game's own style (12.7): navigation through the pages, drawn by pause_render_text
-                m.set_pages(crate::settingspages::Pages { lines: pause_page_lines(mem), ..settings_pages() });
-            });
-            // closing returns to the caller without the port menu's resume: here the game's own pause menu, still paused
-            TITLE_MENU.with(|t| t.set(true));
-            PREV.with(|p| p.set(cur));
-            SWALLOW.with(|w| w.set(w.get() | 0x4008));
-            OPENED_THIS_POLL.with(|o| o.set(true));
-            eprintln!("[portmenu] settings from the pause menu");
+            open_pages_over_pause(mem, cur);
         }
         crate::pausefeed::PauseAct::Move(r) => title_event(TitleAct::Move(r)),
         crate::pausefeed::PauseAct::Select(r) => title_event(TitleAct::Select(r)),
@@ -2266,28 +2294,60 @@ mod title_switch_tests {
     }
 }
 
-/// the Original preset's Settings entry, each poll (perf04 2026-12-18; local-model draft, placement fixed in review): while the
-/// game's own pause menu is up and ours is closed, a hint line is drawn by the port and Select opens Settings; the press is
-/// given to the game as released. Acts that need game functions run once the pause has ended. Writes no game memory other than
-/// the input word (the Select bit released).
+/// the Original preset's Settings entry, each poll (2026-12-18): while the game's own pause menu is up, Select opens Settings; the press
+/// is given to the game as released. Writes no game memory other than the input word (the Select bit released)
 fn original_settings(h: &mut RenderHost, mem: &mut Mem, raw: u16) {
     let prev = PREV_SEL.with(|p| p.replace(raw));
-    if !is_open() && mem.u8(0x4b226c) == 1 && !QUITTING.with(|q| q.get()) {
-        if !HINT_ON.with(|x| x.replace(true)) {
-            crate::menudraw::set_title_lines(Some(vec![format!(">CC0 >CY30 >CP2 {}", crate::i18n::tr("Select / F10: Settings"))]));
-        }
-        if raw & 0x0001 == 0 && prev & 0x0001 != 0 {
-            open_settings_only(h, mem);
-            mem.set_u16(0x4b31c2, raw | 0x0001);
-        }
-    } else if HINT_ON.with(|x| x.replace(false)) {
-        crate::menudraw::set_title_lines(None);
+    if settings_offered(mem) && raw & 0x0001 == 0 && prev & 0x0001 != 0 {
+        open_settings_only(h, mem);
+        mem.set_u16(0x4b31c2, raw | 0x0001);
     }
 }
+/// Select and F10 open Settings now, and the hint says so: only where the menu on screen is the game's own, which has no Settings of the
+/// port's; Modern's menus have a row for it. In a level on the pause menu itself, not over the game's Video, Controls and Sound screens or
+/// its question before quitting (the tabbed menu of the older recordings opened over those too); on the title see title_offered
+fn settings_offered(mem: &Mem) -> bool {
+    if is_open() || GUIDE.get().is_some() { return false; }
+    if title_offered(mem) { return true; }
+    original_settings_mode() && mem.u8(0x4b226c) == 1 && !QUITTING.with(|q| q.get())
+        && (!original_pages() || crate::pausefeed::pause_rows_up(&|a| mem.u8(a), &|a| mem.u32(a)).is_some())
+}
+/// the title on screen is the game's own (its style is taken when the title loads) and may have the hint
+pub fn original_title() -> bool {
+    title_loaded() && original_pages() && !title_v2() && !crate::menudraw::title_new_menus() && sim::env_var!("PORTMENU").as_deref() != Ok("0") && title_switches(sim::env_var!("TITLESTYLE").ok(), None).1
+}
+/// the title's three screens (script var 0x1b: 0 Press Enter, 0xe the save files, 0x10 Start / Go back) while their text is up: not before
+/// the title has faded in, not over its messages, the controller screen, the language screen or a load
+fn title_offered(mem: &Mem) -> bool {
+    let step = crate::sdlwin::STEP.load(std::sync::atomic::Ordering::Relaxed);
+    original_title() && matches!(mem.u8(0x4b2260 + 0x1b), 0 | 0xe | 0x10) && !CFG_SCREEN.with(|c| c.get())
+        && TITLE_TEXT.get().is_some_and(|t| step.wrapping_sub(t) < TITLE_TEXT_STEPS) && !sim::gen::CALLS.with(|c| c.borrow().contains(&0x42e7a0))
+}
+/// the game's words on the title blink (dark for 11 steps): text drawn within so many steps counts as on screen
+const TITLE_TEXT_STEPS: u32 = 30;
+thread_local! { static TITLE_TEXT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) }; }
+/// Original's Settings are Modern's pages (0.4.2); a recording made with the tabbed menu keeps it
+fn original_pages() -> bool { !crate::menumode::old_recording() && !crate::menumode::OLD_TABS.load(std::sync::atomic::Ordering::Relaxed) }
 fn open_settings_only(h: &mut RenderHost, mem: &mut Mem) {
+    if original_pages() { let cur = mem.u16(0x4b31c2); open_pages_over_pause(mem, cur); ORIGINAL_OPEN.set(true); return; }
     open(h, mem, 0);
     SETTINGS_ONLY.with(|s| s.set(true));
-    if HINT_ON.with(|x| x.replace(false)) { crate::menudraw::set_title_lines(None); }
+}
+/// the hint's line (game units from the middle, down): under the pause's counters; on the title above the copyright lines
+const HINT_Y: i32 = 101;
+const TITLE_HINT_Y: i32 = 58;
+const HINT_COL: u8 = 2;
+/// the hint in the game's letters, centred; None while the game has laid out no text yet
+fn pause_hint(mem: &Mem) -> Option<Vec<crate::menudraw::GameGlyph>> {
+    let base = FONT_BASE.with(|f| f.get());
+    let (sxg, syg, sk) = (f32::from_bits(mem.u32(0x4efb7c)), f32::from_bits(mem.u32(0x4efb80)), f32::from_bits(mem.u32(0x4efb84)));
+    // PAUSEHINT=0 (test aid): the same picture without the hint, for tools/pause_hint_check.py
+    if base == 0 || sxg == 0.0 || syg == 0.0 || sim::env_var!("PAUSEHINT").as_deref() == Ok("0") { return None; }
+    Some(game_glyphs(mem, base, crate::i18n::tr("Select / F10: Settings"), 0, true, if title_loaded() { TITLE_HINT_Y } else { HINT_Y }, HINT_COL).iter().map(|r| {
+        let p = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+        let (x, y, w, h) = game_quad(i16::from_le_bytes([r[4], r[5]]) as i32, r[6] as i8 as i32, mem.i16(p + 0xc) as i32, mem.i16(p + 0xe) as i32, sxg, syg, sk);
+        crate::menudraw::GameGlyph { tex: mem.u16(p + 10) as u32, x, y, w, h, col: r[7] }
+    }).collect())
 }
 /// Original preset (RestyledMenus off): the game's own pause menu, with the port's Settings hint
 fn original_settings_mode() -> bool {

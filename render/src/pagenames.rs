@@ -96,7 +96,7 @@ mod tests {
         let mut n = 0;
         for s in SUBS {
             assert!(PAGES.iter().any(|(k, _)| *k == sub_name(s)), "{s:?}");
-            for it in rows(s, b) { let l = crate::portmenu::PortMenu::label(it); assert!(ROWS.iter().any(|(k, _)| *k == l), "{it:?}: no name for {l}"); n += 1; }
+            for it in rows(s, b).into_iter().chain((s == SUBS[0]).then_some(crate::portmenu::Item::Preset)) { let l = crate::portmenu::PortMenu::label(it); assert!(ROWS.iter().any(|(k, _)| *k == l), "{it:?}: no name for {l}"); n += 1; }
         }
         assert_eq!(n, ROWS.len(), "a name without a row, or a row twice");
         for (k, t) in PAGES.iter().chain(ROWS) { for x in t { assert!(!x.is_empty() && x.split(' ').count() <= 3, "{k}: {x:?}"); } }

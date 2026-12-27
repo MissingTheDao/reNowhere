@@ -946,7 +946,7 @@ pub fn migrate_recording_text(text: &str) -> (String, Vec<&'static str>) {
 fn recording_settings(saved: PortSettings) -> PortSettings {
     let used = played_settings(saved);
     if let Ok(p) = crate::env_rec_path("PADREC") {
-        match fs::write(format!("{p}.cfg"), recorded_text(&used, crate::menumode::OLD_RECORDING.load(std::sync::atomic::Ordering::Relaxed))) {
+        match fs::write(format!("{p}.cfg"), recorded_text(&used, crate::menumode::old_recording(), crate::menumode::OLD_TABS.load(std::sync::atomic::Ordering::Relaxed))) {
             Ok(()) => eprintln!("[replay] recording with preset {}: settings saved to {p}.cfg", used.preset().name()),
             Err(e) => eprintln!("[replay] {p}.cfg not written: {e}"),
         }
@@ -954,11 +954,16 @@ fn recording_settings(saved: PortSettings) -> PortSettings {
     used
 }
 
+/// a recording's own line, never in a player's file: Original's Settings are the pages and the Preset is their first line (0.4.2). A
+/// recording without it was made with Original's tabbed menu and the Preset on the Graphics page, which its replay keeps. (Not a new settings version: that would rewrite every player's file.)
+pub const PAGES_MARK: &str = "original_settings_pages=1";
 /// an old recording recorded anew keeps an old version, so that its replay keeps the inputs too
-fn recorded_text(s: &PortSettings, old: bool) -> String {
+fn recorded_text(s: &PortSettings, old: bool, tabs: bool) -> String {
     let t = s.to_text();
-    if old { t.replace(&format!("settings_version={SETTINGS_VERSION}\n"), "settings_version=4\n") } else { t }
+    let t = if old { t.replace(&format!("settings_version={SETTINGS_VERSION}\n"), "settings_version=4\n") } else { t };
+    if old || tabs { t } else { format!("{t}{PAGES_MARK}\n") }
 }
+fn has_pages_mark(text: &str) -> bool { text.lines().any(|l| l.trim() == PAGES_MARK) }
 
 fn played_settings(saved: PortSettings) -> PortSettings {
     let Ok(p) = crate::env_rec_path("PADPLAY") else { return saved };
@@ -976,6 +981,7 @@ fn played_settings(saved: PortSettings) -> PortSettings {
         eprintln!("[replay] settings migrated for a recording of settings version {}: {}", file_settings_version(&text), added.join(" "));
     }
     crate::menumode::OLD_RECORDING.store(file_settings_version(&text) < 5, std::sync::atomic::Ordering::Relaxed);
+    crate::menumode::OLD_TABS.store(!has_pages_mark(&text), std::sync::atomic::Ordering::Relaxed);
     let rec = PortSettings::parse(&text);
     eprintln!("[replay] replaying with {from}, preset {}, menu inputs {}", rec.preset().name(), if crate::menumode::old_recording() { "as recorded" } else { "follow the settings" });
     rec
@@ -1100,9 +1106,19 @@ mod tests {
     #[test]
     fn an_old_recording_recorded_anew_stays_old() {
         let m = PortSettings::parse("cfg_version=2\nsettings_version=4\npreset=modern\n");
-        assert_eq!(file_settings_version(&recorded_text(&m, true)), 4);
-        assert_eq!(file_settings_version(&recorded_text(&m, false)), SETTINGS_VERSION);
-        assert_eq!(PortSettings::parse(&recorded_text(&m, true)).t, m.t);
+        assert_eq!(file_settings_version(&recorded_text(&m, true, false)), 4);
+        assert_eq!(file_settings_version(&recorded_text(&m, false, false)), SETTINGS_VERSION);
+        assert_eq!(PortSettings::parse(&recorded_text(&m, true, false)).t, m.t);
+        // the mark of the recordings made with Original's Settings pages: in a recording's file only, changes nothing that is read
+        assert!(has_pages_mark(&recorded_text(&m, false, false)) && !has_pages_mark(&recorded_text(&m, false, true)) && !has_pages_mark(&recorded_text(&m, true, false)));
+        assert!(!has_pages_mark(&m.to_text()) && !has_pages_mark("") && !has_pages_mark("original_settings_pages=0\n"));
+        assert_eq!(PortSettings::parse(&recorded_text(&m, false, false)).to_text(), m.to_text());
+        // the files the launcher writes after its first question (launcher/src/look.rs): the presets as the Settings menu sets them
+        for (name, p) in [("modern", Preset::Modern), ("original", Preset::Original)] {
+            let mut want = PortSettings::fresh(); want.set_preset(p);
+            let got = PortSettings::parse(&format!("cfg_version=2\nsettings_version={SETTINGS_VERSION}\npreset={name}\n"));
+            assert_eq!((got.preset(), got.to_text()), (p, want.to_text()), "{name}");
+        }
     }
     #[test]
     fn a_gate_forces_every_game_affecting_key_off() {

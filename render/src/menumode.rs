@@ -14,6 +14,13 @@ static PAUSE: Mutex<Option<(bool, bool)>> = Mutex::new(None);
 pub static OLD_RECORDING: AtomicBool = AtomicBool::new(false);
 
 pub fn old_recording() -> bool { OLD_RECORDING.load(Relaxed) }
+/// a replay of a recording made before 0.4.2 (settings::PAGES_MARK): its presses were made for Original's tabbed menu, and for pages with
+/// the Preset on Graphics
+pub static OLD_TABS: AtomicBool = AtomicBool::new(false);
+/// the same for the title: Modern's waits for the next time the title loads
+pub fn title_change_waits() -> bool { *TITLE.lock().unwrap() == Some(true) }
+/// a chosen menu style waits for the end of this pause
+pub fn pause_change_waits() -> bool { PAUSE.lock().unwrap().is_some_and(|(menu, input)| menu && input) }
 /// the feature switches are shared by all threads: tests that change them run one at a time
 #[cfg(test)]
 pub static ONE_TEST: Mutex<()> = Mutex::new(());
@@ -112,7 +119,7 @@ mod tests {
         assert!(find(h, "menumode::pause_input_due()") < find(h, "title_input(h, mem)"));
         assert!(find(h, "if title_v2() && is_open() && !crate::menumode::old_recording() { TPREV.set(raw);") > 0, "the title's last buttons follow while Settings is open");
         assert!(find(h, "held_before(!mem.u16(0x4b31c2), TPREV.get(), crate::menumode::old_recording()), crate::menumode::old_recording())") > 0);
-        assert!(find(h, "if title_on(mem) || crate::menumode::old_recording() { title_v2() } else { pause_v2() }") > 0, "the letters: the pause style in a level");
+        assert!(find(h, "if title_on(mem) || crate::menumode::old_recording() { v2 || (title_on(mem) && crate::menumode::title_change_waits()) } else { pause_v2() || crate::menumode::pause_change_waits() }") > 0, "the letters: the pause style in a level");
         let s = include_str!("settings.rs"); let s = &s[find(s, "\nfn played_settings(")..];
         assert!(find(s, "OLD_RECORDING.store(file_settings_version(&text) < 5") < find(s, "\n}\n"), "a replay's age is taken from its own settings");
         let dir = std::env::temp_dir().join(format!("renowhere-menumode-{}", std::process::id())); std::fs::create_dir_all(&dir).unwrap();

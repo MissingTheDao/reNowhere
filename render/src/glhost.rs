@@ -288,6 +288,14 @@ fn count_present(t0: std::time::Instant) {
     }
     PRESENTS[0].fetch_add(1, Relaxed); PRESENTS[1].fetch_add(ns, Relaxed); PRESENTS[2].fetch_max(ns, Relaxed);
 }
+/// a box in the renderer's -1..1 coordinates that is in the picture: during the controller screen the game keeps its frame far below it, and
+/// the Settings page that came back afterwards was drawn down there, without its frame on screen
+fn on_picture(x0: f32, x1: f32, y0: f32, y1: f32) -> bool { x0 > -1.0 && x1 < 1.0 && y0 > -1.0 && y1 < 1.0 }
+#[test]
+fn a_frame_kept_outside_the_picture_is_not_measured() {
+    assert!(on_picture(-0.906, 0.906, 0.126, 0.814));
+    assert!(!on_picture(-0.3, 0.3, -16.5, -15.9) && !on_picture(-1.5, 0.2, 0.1, 0.8));
+}
 /// where the game draws the title's frame (menudraw::set_plaque_box): the title's Settings starts from this box
 fn plaque_measure(v: &[Vertex], ops: &[Op], p: &[f32; 16], vp: (i32, i32, i32, i32)) {
     let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
@@ -298,7 +306,7 @@ fn plaque_measure(v: &[Vertex], ops: &[Op], p: &[f32; 16], vp: (i32, i32, i32, i
             let (nx, ny) = ((p[0] * x + p[4] * y + p[8] * z + p[12]) / w, (p[1] * x + p[5] * y + p[9] * z + p[13]) / w);
             x0 = x0.min(nx); x1 = x1.max(nx); y0 = y0.min(ny); y1 = y1.max(ny);
         } }
-    if x1 - x0 < 1e-4 || y1 - y0 < 1e-4 || vp.2 <= 0 || vp.3 <= 0 { return; }
+    if x1 - x0 < 1e-4 || y1 - y0 < 1e-4 || vp.2 <= 0 || vp.3 <= 0 || !on_picture(x0, x1, y0, y1) { return; }
     crate::menudraw::set_plaque_box(-y1 * 120.0, -y0 * 120.0, (x1 - x0) / 2.0 * 120.0 * vp.2 as f32 / vp.3 as f32);
 }
 /// the title's plaque moved onto the pause panel's rectangle on the plain renderer (rc4, hand-written, local model
@@ -310,7 +318,7 @@ fn title_plaque_place(v: &mut [Vertex], ops: &[Op], p: &[f32; 16], vp: (i32, i32
     if !crate::menudraw::title_panel_on() {
         // phase A (2026-12-18): the game's own plaque stays where it
         // is; the overlay's letters fade with it (its vertex colour, the title's fade 0xff -> 0x10)
-        let light = if sim::features::on(sim::features::Feature::TitleInputV2) { ops.iter().filter_map(|o| match o { Op::Draw(d) if d.key.textured && is_panel_tex(d.texture) => Some(d.first as usize..(d.first + d.count) as usize), _ => None })
+        let light = if sim::features::on(sim::features::Feature::TitleInputV2) || crate::menuhost::original_title() { ops.iter().filter_map(|o| match o { Op::Draw(d) if d.key.textured && is_panel_tex(d.texture) => Some(d.first as usize..(d.first + d.count) as usize), _ => None })
             .flatten().filter(|&i| i < v.len()).map(|i| v[i].color[0]).fold(None, |m: Option<f32>, c| Some(m.map_or(c, |m| m.max(c)))) } else { None };
         crate::menudraw::set_overlay_light(light.unwrap_or(1.0));
         if light.is_some() { plaque_measure(v, ops, p, vp); }

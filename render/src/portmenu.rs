@@ -870,7 +870,7 @@ mod tests {
         // pass 1 the fresh (Original) settings; pass 2 the rows greyed there, with the renderer they need turned on
         let mut second = Vec::new();
         for pass in 0..2 { for s in SUBS {
-            for it in rows(s, b) {
+            for it in rows(s, b).into_iter().chain((s == SUBS[0]).then_some(Item::Preset)) {
                 if pass == 1 && !second.contains(&it) { continue; }
                 // the game's own two screens and its fog distance: on the pages only (the old tabs lie over the game's own menu, which has them)
                 if matches!(it, Item::Joystick | Item::Keyboard | Item::FogDistance) { continue; }
@@ -962,10 +962,10 @@ mod tests {
         use crate::settingspages::{Build, Pages, Screen, SUBS, locked_while_recording, rows};
         let b = Build { europe: true, ps1_extras: false, release: true, english_game: false };
         let mut n = 0;
-        for sub in SUBS { for it in rows(sub, b) {
+        for sub in SUBS { for it in rows(sub, b).into_iter().chain((sub == SUBS[0]).then_some(Item::Preset)) {
             let mut m = PortMenu::default(); m.open_pause(crate::settings::PortSettings::fresh(), false);
             let mut p = Pages::new(b, false, locked_while_recording); p.go_to(it);
-            assert!(matches!(p.screen, Screen::Page { .. }), "{it:?} has a row"); m.pages = Some(p);
+            assert!(matches!(p.screen, Screen::Page { .. }) != (it == Item::Preset), "{it:?} has a row"); m.pages = Some(p);
             let was = m.value(it, 50, 50);
             let want = match it { Item::Joystick => vec![Act::Apply, Act::GameScreen(5)], Item::Keyboard => vec![Act::Apply, Act::GameScreen(4)], _ => vec![Act::Apply] };
             assert_eq!(m.nav(Nav::Confirm), want, "{it:?}"); assert_eq!(m.value(it, 50, 50), was, "{it:?}"); n += 1;
@@ -1017,7 +1017,7 @@ mod tests {
         use crate::settingspages::{Build, Pages, SUBS};
         let b = Build { europe: false, ps1_extras: false, release: true, english_game: true };
         let mut checked = 0; let mut second = Vec::new(); let mut skipped = Vec::new();
-        for pass in 0..2 { for s in SUBS { for it in crate::settingspages::rows(s, b) {
+        for pass in 0..2 { for s in SUBS { for it in crate::settingspages::rows(s, b).into_iter().chain((s == SUBS[0]).then_some(Item::Preset)) {
             if matches!(it, Item::Joystick | Item::Keyboard) { continue; }   // they open a screen of the game's (confirm_changes_no_value_on_the_pages)
             if pass == 1 && !second.contains(&it) { continue; }
             let mut st = PortSettings::fresh();

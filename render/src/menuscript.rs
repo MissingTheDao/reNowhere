@@ -55,6 +55,8 @@ pub fn poll(h: &mut RenderHost, mem: &mut Mem) {
             "pos" | "go" => { let p = mem.u32(0x4b324c); if p != 0 {
                 if cmd == "go" { for (k, v) in arg.split(' ').enumerate().take(3) { mem.set_u32(p + 0xe4 + 4 * k as u32, v.parse::<i32>().expect("go") as u32); } }
                 eprintln!("[menuscript] step {step} pos {:?} level {:#x}", [0xe4, 0xe8, 0xec].map(|o| mem.i32(p + o)), mem.u32(mem.u32(0x52fd00) + 0x10000)); } }
+            // `game OFFSET VALUE` (hex): a byte of the game's block, for states that take long to play to (the pause's middle counters: f7, f9)
+            "game" => { let (o, v) = arg.split_once(' ').expect("game"); let n = |x: &str| u32::from_str_radix(x, 16).expect("game"); let g = mem.u32(0x52fd00); mem.set_u8(g + n(o), n(v) as u8); }
             "wheel" => crate::sdlwin::wheel_add(arg.parse().expect("wheel")),
             "wait" => { s.wait = arg.parse().expect("wait"); s.at += 1; break; }
             "now" => { (bits, keys) = down(&mut s, arg, h, mem); s.held = 0; s.at += 1; break; }   // one poll, the next command on the next

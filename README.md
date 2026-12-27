@@ -8,8 +8,8 @@
   <img src="https://quiverlauncher.com/badges/available-on-quiver.png" alt="Available on Quiver Launcher" height="56" />
 </a>
 
-reNowhere is a native port of **Bugs Bunny: Lost in Time** (PC, 1999) for Linux and Windows. It runs without Wine and
-without the original executable. Play it as the original was, or in widescreen at your monitor's refresh rate with the
+reNowhere is a native port of **Bugs Bunny: Lost in Time** (PC, 1999) for Linux and Windows. It runs without Wine;
+the original program is only read, never started. Play it as the original was, or in widescreen at your monitor's refresh rate with the
 fixes and options of the BBLIT-Remaster mod and more.
 
 ## Bring your own carrot
@@ -25,8 +25,8 @@ Nothing from the game is downloaded, and nothing from the game is in this reposi
 ## What's in the basket
 
 - **Two presets:** **Original** is the PC game as it shipped, its own menus and bugs included (an even 30 frames per
-  second, each game frame shown once, as the original draws them); it is what a new install starts with, and the
-  lightest on older hardware. **Modern** turns on the fixes and the new look.
+  second, each game frame shown once, as the original draws them), and the lightest on older hardware. **Modern** turns
+  on the fixes and the new look. A new install asks which one you want; you can change it later in Settings, first row: Preset.
   Every improvement is also its own setting (any change makes the preset "Custom").
 - **Widescreen (Hor+):** more of the world at the sides. In Modern the HUD stands at the screen's edges and is no longer
   squeezed.
@@ -45,8 +45,8 @@ Nothing from the game is downloaded, and nothing from the game is in this reposi
   invert setting; on in Modern. The mouse is taken only while you play and let go in menus and when the window loses focus.
 - **Menus:** in Modern, title, pause and settings menus in the game's own letters, drawn sharp at your resolution, in
   the game's language (English, French, German, Spanish, Italian, Dutch). Settings opens from the title screen and from
-  the pause menu; its pages are Video, Controls, Sound, Graphics, Game fixes, Menus and Advanced. Original keeps the PC
-  version's own menus.
+  the pause menu; its first row is the preset, its pages are Video, Controls, Sound, Graphics, Game fixes, Menus and Advanced. Original keeps the PC
+  version's own menus; there, press Select or F10 on the title screen or in the pause menu for the same Settings.
 - **Both PC editions:** the US 1.6 and the European 1.0 release. With both discs imported you get the languages of both;
   "Discs…" in the launcher adds or removes a disc and chooses which release you play ("Play as US 1.6" or "Play as EU
   1.0", one rebuild). A language is offered only when its speech and its loading screens are on one of your discs.
@@ -93,7 +93,7 @@ missing:
 - Fedora: `sudo dnf install curl`
 - Debian / Ubuntu: `sudo apt install curl`
 
-Steam Deck: 0.4.1 needs nothing installed there any more, but it has not been tried on a Steam Deck yet.
+Steam Deck: nothing has to be installed there. A player reported that 0.4.1 installs and starts on one; we have no Steam Deck to test with.
 
 If you build from this repository instead of the release, you need a C compiler and SDL3 (3.2 or newer) with its development
 files as well.
@@ -107,7 +107,7 @@ files as well.
 3. The launcher builds the game. The first time, it downloads the pinned build tools (Ghidra, a Java runtime, the
    Rust toolchain, on Linux Zig for linking and on Windows Python), checks each one against its SHA-256, decompiles your `bugs.exe`, generates
    the game code and compiles it. Measured: about 5 minutes on a fast desktop PC with Linux, about 35 minutes on an Intel
-   N150 mini PC with Windows 11. After that, starting reNowhere goes straight to the game. An update keeps your saves,
+   N150 mini PC with Windows 11. Then it asks whether you want to play in Modern or Original. After that, starting reNowhere goes straight to the game. An update keeps your saves,
    settings and imported files and rebuilds the game once.
 4. Play. The launcher puts reNowhere in your app menu (Linux) or your Start menu (Windows).
 
