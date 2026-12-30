@@ -145,16 +145,7 @@ impl Gfx {
         s.chars().map(|c| font.metrics(c, px).advance_width).sum()
     }
 
-    pub fn wrap(&self, f: FontId, px: f32, s: &str, max_w: f32) -> Vec<String> {
-        let mut lines = Vec::new();
-        let mut cur = String::new();
-        for word in s.split_whitespace() {
-            let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
-            if !cur.is_empty() && self.measure(f, px, &cand) > max_w { lines.push(std::mem::replace(&mut cur, word.to_string())); } else { cur = cand; }
-        }
-        if !cur.is_empty() { lines.push(cur); }
-        lines
-    }
+    pub fn wrap(&self, f: FontId, px: f32, s: &str, max_w: f32) -> Vec<String> { wrap_by(s, max_w, &|t| self.measure(f, px, t)) }
 
     /// review rewrite (Claude): the whole string rasterised once into a white RGBA texture (alpha = coverage), cached
     fn text_texture(&mut self, f: FontId, px: f32, s: &str) -> Option<(*mut SDL_Texture, f32, f32)> {
@@ -257,3 +248,63 @@ impl Drop for Gfx {
 }
 
 fn sdl_error() -> String { unsafe { std::ffi::CStr::from_ptr(SDL_GetError()).to_string_lossy().into_owned() } }
+
+/// `s` in lines of at most `max_w`, broken at white space; a word that is wider by itself (a path) is broken after its last
+/// '\\', '/', '_', '-' or '.' that fits, else in the middle (0.4.3: a long path ran out of the window at both sides)
+pub fn wrap_by(s: &str, max_w: f32, width: &dyn Fn(&str) -> f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+        if width(&cand) <= max_w { cur = cand; continue; }
+        if !cur.is_empty() { lines.push(std::mem::take(&mut cur)); }
+        let mut rest = word;
+        while width(rest) > max_w {
+            let mut fits = rest.chars().next().map_or(0, |c| c.len_utf8());   // at least one character, whatever the width
+            let mut nice = 0;
+            for (i, c) in rest.char_indices() {
+                let end = i + c.len_utf8();
+                if width(&rest[..end]) > max_w { break; }
+                fits = end;
+                if "\\/_-.".contains(c) { nice = end; }
+            }
+            // a break point near the start would leave a ragged line: only one in the second half counts
+            let at = if nice * 2 >= fits { nice } else { fits };
+            lines.push(rest[..at].to_string());
+            rest = &rest[at..];
+        }
+        cur = rest.to_string();
+    }
+    if !cur.is_empty() { lines.push(cur); }
+    lines
+}
+
+/// `lines`, at most `max`: the last one kept then ends with "…"
+pub fn at_most(mut lines: Vec<String>, max: usize) -> Vec<String> {
+    if lines.len() > max {
+        lines.truncate(max);
+        if let Some(l) = lines.last_mut() { l.push('…'); }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod wrap_test {
+    use super::{at_most, wrap_by};
+    #[test]
+    fn long_words_are_broken() {
+        let w = |s: &str| s.chars().count() as f32;
+        assert_eq!(wrap_by("one two three", 7.0, &w), ["one two", "three"]);
+        assert!(wrap_by("  ", 7.0, &w).is_empty());
+        // an error text with a long path
+        let e = "FileNotFoundError: [Errno 2] No such file or directory: 'C:\\\\Users\\\\x\\\\Downloads\\\\renowhere-0.4.2-windows-x64\\\\renowhere-data\\\\build-cache\\\\tools\\\\ghidra\\\\ghidra_12.2_PUBLIC\\\\Ghidra\\\\Debug\\\\Debugger-agent-dbgeng\\\\pypkg'";
+        let l = wrap_by(e, 60.0, &w);
+        assert!(l.iter().all(|x| w(x) <= 60.0), "{l:?}");
+        assert_eq!(l.concat().replace(' ', ""), e.replace(' ', ""), "nothing is lost");
+        assert!(l.len() > 3);
+        assert_eq!(wrap_by("aa\u{e4}\u{e4}bb", 2.0, &w), ["aa", "\u{e4}\u{e4}", "bb"]);
+        assert_eq!(wrap_by("ab", 0.5, &w), ["a", "b"], "narrower than a letter: still ends");
+        assert_eq!(at_most(l.clone(), 2)[1], format!("{}…", l[1]));
+        assert_eq!(at_most(l.clone(), 99), l);
+    }
+}

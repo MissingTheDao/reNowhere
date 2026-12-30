@@ -171,10 +171,10 @@ the original.
 
 - **Windows:** the first build may show a Windows Firewall prompt for Java (used by the decompile step). Choose Cancel
   or Deny; nothing needs network access there.
-- **Windows:** when the data folder's path has characters the build tools cannot handle (letters outside plain
-  English, a typographic apostrophe, & or !), the build files go to `C:\renowhere-build-<number>`; the launcher shows
-  that folder. The game, saves and settings stay in the data folder. Delete the build folder yourself when you remove
-  reNowhere.
+- **Windows:** when the data folder's path is longer than 86 characters, or has characters the build tools cannot handle
+  (letters outside plain English, a typographic apostrophe, & or !), the build files go to
+  `%LOCALAPPDATA%\reNowhere\build-<number>`; the launcher shows that folder. The game, saves and settings stay in the data
+  folder. Delete the build folder yourself when you remove reNowhere.
 - **Linux:** the same for a data folder with letters outside plain English in its path (an umlaut in the home folder's
   name, for example): the build files go to `~/.cache/renowhere-build-<number>` (or a private folder in `/var/tmp`), and
   the launcher shows it.

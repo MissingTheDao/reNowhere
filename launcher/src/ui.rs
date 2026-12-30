@@ -44,6 +44,7 @@ const P: (f32, f32, f32, f32) = (70.0, 190.0, 820.0, 380.0);
 /// the top of row i of the Own tools screen
 fn own_row_y(i: usize) -> f32 { P.1 + 80.0 + i as f32 * 30.0 }
 
+const SLOW_HELP: &str = "Your browser may be faster: Open folder, the links are in MISSING.txt there. Put the finished file into that folder, and the setup goes on with it by itself.";
 const OWN_HELP: &str = "Use tools you installed yourself instead of downloading them. A version other than the pinned one is allowed; the build warns about it.";
 
 struct Tex { t: *mut SDL_Texture, w: f32, h: f32 }
@@ -96,6 +97,52 @@ struct App<'a> {
     build_failed: bool,
     /// a new install: Modern or Original is asked before Ready (crate::look)
     ask_look: bool,
+    /// the running download's speed, and whether it is slow enough for the hint about the browser
+    speed: Speed,
+    slow: bool,
+}
+
+/// the speed of a download over the last seconds, from the bytes seen so far
+#[derive(Default)]
+struct Speed { file: String, seen: std::collections::VecDeque<(f64, u64)> }
+
+impl Speed {
+    /// seconds the speed is measured over
+    const OVER: f64 = 15.0;
+    /// `now` in seconds; another file, or fewer bytes than before, starts anew
+    fn add(&mut self, now: f64, file: &str, done: u64) {
+        if self.file != file || self.seen.back().is_some_and(|b| done < b.1) { self.file = file.to_string(); self.seen.clear(); }
+        if self.seen.back().is_some_and(|b| now - b.0 < 0.5) { return; }
+        self.seen.push_back((now, done));
+        while self.seen.len() > 2 && now - self.seen[1].0 >= Self::OVER { self.seen.pop_front(); }
+    }
+    /// bytes a second, after the first three seconds
+    fn rate(&self) -> Option<f64> {
+        let (a, b) = (self.seen.front()?, self.seen.back()?);
+        (b.0 - a.0 >= 3.0).then(|| (b.1 - a.1) as f64 / (b.0 - a.0))
+    }
+    /// measured over the whole time, and the rest would take more than five minutes at under 2 MB/s
+    fn slow(&self, total: u64) -> bool {
+        let (Some(a), Some(b), Some(r)) = (self.seen.front(), self.seen.back(), self.rate()) else { return false };
+        b.0 - a.0 >= Self::OVER * 0.9 && total > b.1 && r < 2e6 && (total - b.1) as f64 > r * 300.0
+    }
+}
+
+/// "120 / 570 MB, 2.4 MB/s, about 3 min left"
+fn download_text(done: u64, total: u64, rate: Option<f64>) -> String {
+    let mut s = format!("{:.0} / {:.0} MB", done as f64 / 1e6, total as f64 / 1e6);
+    match rate {
+        Some(r) if r >= 1000.0 => {
+            s += &if r >= 1e5 { format!(", {:.1} MB/s", r / 1e6) } else { format!(", {:.0} KB/s", r / 1e3) };
+            if done < total {
+                let left = (total - done) as f64 / r;
+                s += &if left < 60.0 { ", less than a minute left".into() } else if left < 5400.0 { format!(", about {:.0} min left", left / 60.0) } else { format!(", about {:.0} h left", left / 3600.0) };
+            }
+        }
+        Some(_) if done < total => s += ", waiting for the server",
+        _ => {}
+    }
+    s
 }
 
 impl<'a> App<'a> {
@@ -192,6 +239,7 @@ impl<'a> App<'a> {
     fn buttons(&self) -> Vec<(&'static str, Act)> {
         match self.screen {
             Screen::Choose => vec![("Disc image…", Act::PickIso), ("Disc folder…", Act::PickFolder), ("Own tools…", Act::OwnTools), ("Quit", Act::Quit)],
+            Screen::Building if self.slow => vec![("Open folder", Act::OpenDownloads)],
             Screen::Copying | Screen::Building | Screen::Art => vec![],
             Screen::Upscale => upscale_buttons(self.upscaler, self.partial, self.texpack_n, self.pack_pc, self.eta()),
             Screen::Model => vec![("Download", Act::Download), ("Choose file…", Act::PickModel), ("Skip", Act::Skip)],
@@ -558,6 +606,19 @@ impl<'a> App<'a> {
         let acts: Vec<Act> = self.buttons().iter().map(|b| b.1).collect();
         self.sel = sel_after(&self.last_acts, &acts, self.sel);
         self.last_acts = acts;
+        let (d, t, f) = self.prog.lock().map(|p| (p.done, p.total, p.file.clone())).unwrap_or_default();
+        if matches!(self.screen, Screen::Building | Screen::Downloading) && (self.screen == Screen::Downloading || f.starts_with("Downloading")) {
+            if self.speed.file != f { self.slow = false; }
+            self.speed.add(self.t0.elapsed().as_secs_f64(), &f, d);
+            // once shown it stays until the file is there
+            if !self.slow && self.screen == Screen::Building && self.speed.slow(t) {
+                self.slow = true;
+                self.frames = 0;   // LAUNCHER_SHOTS: a picture of the page with its hint too
+            }
+        } else {
+            self.speed = Speed::default();
+            self.slow = false;
+        }
         if self.checking && self.tool_status.lock().map(|g| g.is_some()).unwrap_or(true) { self.checking = false; }
         match self.screen {
             Screen::Copying => {
@@ -642,6 +703,7 @@ impl<'a> App<'a> {
             let prog: Shared = Default::default();
             let r = (|| -> Result<Vec<crate::owntools::Status>, String> {
                 let tree = crate::build::source_tree().ok_or("The game's source files are missing next to the launcher.")?;
+                crate::build::prepare_cache(&paths)?;
                 let tree = crate::build::writable_tree(&paths, &tree, &prog)?;
                 let py = crate::build::python(&paths, &tree, &prog)?;
                 crate::owntools::check(&py, &tree, &args)
@@ -681,27 +743,36 @@ impl<'a> App<'a> {
         let g = &mut self.g;
         g.text_centered(FontId::Title, 30.0, head, 480.0, P.1 + 45.0, LGOLD);
         // a long text (an error) in a smaller size, so it stays above the buttons
-        let (px, step) = if g.wrap(FontId::Body, 21.0, &body, P.2 - 140.0).len() > 6 { (17.0, 23.0) } else { (21.0, 30.0) };
+        let count = |px: f32| body.split('\n').map(|p| g.wrap(FontId::Body, px, p, P.2 - 140.0).len()).sum::<usize>();
+        let (px, step, most) = if count(21.0) <= 6 { (21.0, 30.0, 6) } else if count(17.0) <= 8 { (17.0, 23.0, 8) } else { (14.0, 19.0, 9) };
         let mut y = P.1 + 100.0;
+        let mut left = most;
         for part in body.split('\n') {
-            for l in g.wrap(FontId::Body, px, part, P.2 - 140.0) { g.text_centered(FontId::Body, px, &l, 480.0, y, TEXT); y += step; }
+            let ls = crate::gfx::at_most(g.wrap(FontId::Body, px, part, P.2 - 140.0), left);   // the whole text is in the log
+            left -= ls.len();
+            for l in ls { g.text_centered(FontId::Body, px, &l, 480.0, y, TEXT); y += step; }
             y += 10.0;   // between two paragraphs
         }
         let (bx, by, bw, bh) = (180.0, P.1 + 170.0, 600.0, 22.0);
         match self.screen {
             Screen::Copying | Screen::Building | Screen::Upscaling | Screen::Downloading => {
                 let (d, t, f) = self.prog.lock().map(|p| (p.done, p.total, p.file.clone())).unwrap_or_default();
+                let rate = self.speed.rate();
                 g.bar(bx, by, bw, bh, if t > 0 { d as f32 / t as f32 } else { 0.0 });
                 if t == 0 && self.screen == Screen::Building {   // a stage without step counts: the moving bar
                     let ph = (self.t0.elapsed().as_secs_f32() % 2.0) / 2.0;
                     let tri = if ph < 0.5 { ph * 2.0 } else { 2.0 - ph * 2.0 };
                     g.fill(bx + 2.0 + (bw - 124.0) * tri, by + 2.0, 120.0, bh - 4.0, GOLD, 255);
                 }
-                let line = if self.screen == Screen::Building { if t == 0 { f.clone() } else if f.starts_with("Downloading") { format!("{f}: {:.0} / {:.0} MB", d as f64 / 1e6, t as f64 / 1e6) } else { format!("{f}: {d} / {t}") } } else if self.screen == Screen::Upscaling { if t == 0 { format!("{f}: starting…") } else { format!("{f}: {d} / {t}") } } else { format!("{:.1} / {:.1} MB  {}", d as f64 / 1e6, t as f64 / 1e6, f) };
+                let line = if self.screen == Screen::Building { if t == 0 { f.clone() } else if f.starts_with("Downloading") { format!("{f}: {}", download_text(d, t, rate)) } else { format!("{f}: {d} / {t}") } } else if self.screen == Screen::Upscaling { if t == 0 { format!("{f}: starting…") } else { format!("{f}: {d} / {t}") } } else if self.screen == Screen::Downloading { format!("{}  {f}", download_text(d, t, rate)) } else { format!("{:.1} / {:.1} MB  {}", d as f64 / 1e6, t as f64 / 1e6, f) };
                 g.text_centered(FontId::Body, 18.0, &line, 480.0, by + 35.0, WHITE);
                 // a warning about the player's own tools (a version other than the pinned one)
                 let warn = if self.screen == Screen::Building { self.prog.lock().ok().and_then(|p| p.warn.last().cloned()) } else { None };
-                if let Some(w) = warn {
+                if self.slow {
+                    for (i, l) in g.wrap(FontId::Body, 16.0, SLOW_HELP, P.2 - 140.0).iter().enumerate() {
+                        g.text_centered(FontId::Body, 16.0, l, 480.0, by + 64.0 + 19.0 * i as f32, GOLD);
+                    }
+                } else if let Some(w) = warn {
                     for (i, l) in g.wrap(FontId::Body, 16.0, &w, P.2 - 140.0).iter().take(3).enumerate() {
                         g.text_centered(FontId::Body, 16.0, l, 480.0, by + 60.0 + 20.0 * i as f32, GOLD);
                     }
@@ -967,7 +1038,8 @@ pub fn run(paths: &Paths) -> Outcome {
     let mut app = App { g, paths, screen: Screen::Choose, sel: 0, bg: None, logo: None, frame: None,
         prog: Arc::new(Mutex::new(Progress::default())), ps1_import: false, art_done: Arc::new(Mutex::new(None)), child: Arc::new(Mutex::new(None)), cancel: Default::default(),
         t0: std::time::Instant::now(), texpack_n: 0, upscaler: false, bench: Arc::new(Mutex::new(None)), bench_started: false, partial: false, pack_pc: false, last_acts: Vec::new(), screen_t: std::time::Instant::now(), frames: 0, shot_n: 0, auto: 0, langs: Vec::new(), lang: None, adding: false, seq_at: 0,
-        ret: Screen::Choose, tool_status: Arc::new(Mutex::new(None)), checking: false, pick_tool: None, build_failed: false, ask_look: crate::look::asks(paths) };
+        ret: Screen::Choose, tool_status: Arc::new(Mutex::new(None)), checking: false, pick_tool: None, build_failed: false, ask_look: crate::look::asks(paths),
+        speed: Speed::default(), slow: false };
     // test aid: LAUNCHER_PICK=<iso or folder> picks the disc at once
     if let Ok(p) = std::env::var("LAUNCHER_PICK") { app.picked(p); }
     // --setup on an installed game: its picture and title art are there already
@@ -1006,7 +1078,7 @@ pub fn run(paths: &Paths) -> Outcome {
         }
         // test aid: LAUNCHER_AUTOPRESS=1 presses the first (or a LAUNCHER_PREFER) button of every screen after 40 frames on it
         if std::env::var("LAUNCHER_AUTOPRESS").is_ok() {
-            app.auto += 1;
+            app.auto = if app.screen == Screen::Building { 0 } else { app.auto + 1 };   // never the slow download's Open folder
             // a failed build ends the test there (N150 S5-10: pressing Retry every 1.4 s hid the error in a loop)
             if app.auto >= 40 && autopress_stops(&app.screen, app.build_failed) { eprintln!("[launcher] test: the build failed, stopping (no automatic Retry)"); return Outcome::Quit; }
             // not while the GPU speed test runs; LAUNCHER_PREFER=<label>,<label>.. presses a listed button instead of the first
@@ -1186,5 +1258,36 @@ mod upscale_offer_tests {
         assert_eq!(disk_text(1_530_208.0), "about 50 MB", "the level-4 PS1 subset (pack 53 MB)");
         assert_eq!(disk_text(60_000_000.0), "about 2.1 GB");
         assert_eq!(disk_text(1000.0), "about 10 MB");
+    }
+}
+
+#[cfg(test)]
+mod speed_test {
+    use super::{download_text, Speed};
+    #[test]
+    fn speed_and_time_left() {
+        let mut s = Speed::default();
+        assert_eq!(s.rate(), None);
+        // 0.5 MB/s for 20 s, looked at 60 times a second
+        for i in 0..1200u64 { s.add(i as f64 / 60.0, "a", i * 500_000 / 60); }
+        assert!((s.rate().unwrap() - 5e5).abs() < 1e4, "{:?}", s.rate());
+        assert!(s.seen.len() < 40);
+        assert!(s.slow(570_000_000));
+        assert!(!s.slow(50_000_000), "soon done all the same");
+        assert!(!s.slow(0), "an unknown size");
+        assert_eq!(download_text(120_000_000, 570_000_000, Some(2.5e6)), "120 / 570 MB, 2.5 MB/s, about 3 min left");
+        assert_eq!(download_text(0, 570_000_000, Some(40_000.0)), "0 / 570 MB, 40 KB/s, about 4 h left");
+        assert_eq!(download_text(1_000_000, 570_000_000, None), "1 / 570 MB");
+        assert_eq!(download_text(1_000_000, 570_000_000, Some(0.0)), "1 / 570 MB, waiting for the server");
+        // another file, and a download that began anew, start over
+        s.add(21.0, "b", 5);
+        assert_eq!(s.seen.len(), 1);
+        s.add(22.0, "b", 9);
+        s.add(23.0, "b", 1);
+        assert_eq!(s.seen.len(), 1);
+        // fast: no hint, however much is left
+        let mut f = Speed::default();
+        for i in 0..40u64 { f.add(i as f64, "a", i * 5_000_000); }
+        assert!(!f.slow(u64::MAX / 2));
     }
 }

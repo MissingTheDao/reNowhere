@@ -24,6 +24,53 @@ pub fn build_root(paths: &Paths) -> PathBuf {
     { build_root_for(&paths.root, cfg!(windows), &plain_user_base()) }
 }
 
+/// Windows opens no path of 260 characters or more (without a setting only an administrator changes), and the build's CMake,
+/// make and Java know no way around it. The longest path the build makes below its cache folder: CMake's compiler checks and
+/// objects of SDL, 155 below build-cache, and Ghidra's longest file that is unpacked (tools/build_game.py leaves out the
+/// parts with longer names), 137
+pub const BUILD_INNER: usize = 160;
+/// the longest cache folder that leaves room for it; build_game.py MAX_CACHE is the same
+pub const MAX_CACHE: usize = 259 - 1 - BUILD_INNER;
+/// the longest data folder that can hold the build itself. 0.4.2 could not unpack Ghidra below a longer one, so every
+/// finished build stays where it is
+const MAX_BUILD_ROOT: usize = MAX_CACHE - "\\build-cache".len();
+
+/// before anything is downloaded: the build folder is short enough, and what an earlier version left in the data folder
+/// (a build that stopped at a path too long) moves there, its downloads included
+pub fn prepare_cache(paths: &Paths) -> Result<(), String> {
+    let cache = cache_dir(paths);
+    let n = crate::setup::path_len(&cache);
+    if cfg!(windows) && n > MAX_CACHE {
+        return Err(format!("The folder for the build files has a path that is too long for Windows ({n} characters, at most {MAX_CACHE} work): {}. Move reNowhere to a shorter place, for example {PLAIN_EXAMPLE}, and start it again.", cache.display()));
+    }
+    if cfg!(windows) { adopt_cache(&paths.root.join("build-cache"), &cache); }
+    Ok(())
+}
+
+/// the build cache `old` of an earlier version becomes `new`; when it cannot be moved (another drive, `new` exists), its
+/// finished and partial downloads are taken over. `old` holds only what the build made or downloaded; it is removed when
+/// nothing of it is needed any more
+fn adopt_cache(old: &Path, new: &Path) {
+    if old == new || !old.is_dir() { return; }
+    if let Some(d) = new.parent() { let _ = fs::create_dir_all(d); }
+    if !new.exists() && fs::rename(old, new).is_ok() {
+        // cargo's and CMake's files name the old place
+        let _ = fs::remove_dir_all(new.join("target"));
+        eprintln!("[launcher] build files moved: {} -> {}", old.display(), new.display());
+        return;
+    }
+    let (from, to) = (old.join("downloads"), new.join("downloads"));
+    let mut all = fs::create_dir_all(&to).is_ok();
+    for e in fs::read_dir(&from).into_iter().flatten().flatten().filter(|e| e.path().is_file()) {
+        let (a, b) = (e.path(), to.join(e.file_name()));
+        if b.exists() { continue; }
+        let tmp = to.join(format!("{}.moving", e.file_name().to_string_lossy()));
+        all &= fs::rename(&a, &b).is_ok() || (fs::copy(&a, &tmp).is_ok() && fs::rename(&tmp, &b).is_ok());
+    }
+    if all { let _ = fs::remove_dir_all(old); }
+    eprintln!("[launcher] downloads taken over: {} -> {} ({})", from.display(), to.display(), if all { "all" } else { "not all" });
+}
+
 /// the example folder of the messages that ask for a plain data folder
 pub const PLAIN_EXAMPLE: &str = if cfg!(windows) { "C:\\Games\\reNowhere" } else { "~/Games/reNowhere" };
 
@@ -81,6 +128,13 @@ pub fn tool_pin(tree: &Path, name: &str) -> Option<(String, String)> {
     Some((field("url")?, field("sha256")?))
 }
 
+/// the `size` of a tool in tools/build_tools.json, 0 when it has none
+fn tool_size(tree: &Path, name: &str) -> u64 {
+    let text = fs::read_to_string(tree.join("tools").join("build_tools.json")).unwrap_or_default();
+    let entry = text.split(&format!("\"{name}\":")).nth(1).and_then(|t| t.split('}').next()).unwrap_or("");
+    entry.split("\"size\": ").nth(1).map_or(0, |v| v.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0))
+}
+
 /// the Python that runs the driver: python3 on Linux (a listed prerequisite); on Windows the pinned embeddable package,
 /// downloaded once into the cache (net.rs, unzip.rs: no curl.exe or tar.exe)
 pub fn python(paths: &Paths, tree: &Path, p: &Shared) -> Result<PathBuf, String> {
@@ -99,16 +153,16 @@ pub fn python(paths: &Paths, tree: &Path, p: &Shared) -> Result<PathBuf, String>
     fs::create_dir_all(&dl).map_err(|e| e.to_string())?;
     let (zip, part) = (dl.join(&name), dl.join(format!("{name}.part")));
     if crate::sha256::file_hex(&zip).ok().as_deref() != Some(sha.as_str()) {
-        let _ = fs::remove_file(&part);
+        // a part of an earlier attempt stays: net.rs goes on with it
         if let Ok(mut g) = p.lock() { g.file = "Downloading Python".into(); g.total = 0; }
-        // 0.4.0: in process (net.rs: WinHTTP on Windows), no System32\curl.exe
-        let dl_err = crate::net::download(&url, &part, &mut |done, _| { if let Ok(mut g) = p.lock() { g.done = done; } }).err();
+        let size = tool_size(tree, "python-windows");
+        let dl_err = crate::net::download(&url, &part, &mut |done, total| { if let Ok(mut g) = p.lock() { g.done = done; g.total = total.unwrap_or(size); } }).err();
         // offline: the same file put into the downloads folder by hand is used (sha256 checked above)
         let offline = |why: &str| {
             if let Ok(mut g) = p.lock() { g.missing = vec![name.clone()]; }
             format!("{why} Without a download: put {name} (sha256 {sha}, from {url}) into {}, or use your own Python (Own tools).", dl.display())
         };
-        if let Some(e) = dl_err { let _ = fs::remove_file(&part); return Err(offline(&format!("The Python download failed ({e}). Check the connection."))); }
+        if let Some(e) = dl_err { return Err(offline(&format!("The Python download failed ({e}). Check the connection."))); }
         if crate::sha256::file_hex(&part).map_err(|e| e.to_string())? != sha {
             let _ = fs::remove_file(&part);
             return Err(offline("The Python download does not match its checksum."));
@@ -169,6 +223,7 @@ pub fn kill_tree(c: &mut Child) {
 pub fn run_build(paths: &Paths, delete_cache: bool, p: Shared, child: Arc<Mutex<Option<Child>>>) {
     let r = (|| -> Result<(), String> {
         let tree = source_tree().ok_or("The game's source files are missing next to the launcher.")?;
+        prepare_cache(paths)?;
         // the build folder (outside the data folder for a path the build tools cannot use) must be creatable; one under
         // the shared /var/tmp must be our own (check_shared_build_root)
         #[cfg(unix)]
@@ -348,6 +403,14 @@ mod tests {
     }
 
     #[test]
+    fn pinned_sizes() {
+        let tree = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        assert_eq!(tool_size(tree, "python-windows"), 11441267);
+        assert_eq!(tool_size(tree, "ghidra"), 569712708);
+        assert_eq!(tool_size(tree, "none"), 0);
+    }
+
+    #[test]
     fn same_source_follows_the_tree_manifest() {
         let base = env::temp_dir().join(format!("rn-same-source-{}", std::process::id()));
         let (tree, game) = (base.join("port4"), base.join("game"));
@@ -415,19 +478,22 @@ pub fn plain_build_path(path: &str) -> bool {
 }
 
 /// the folder the build files (cache, tools, the source copy, logs) go under: `root` itself unless on Windows its path is
-/// not plain (plain_build_path), then `<base>\reNowhere\build-<8 hex of the sha256 of the lower-cased path>`, base =
+/// not plain (plain_build_path) or too long (MAX_BUILD_ROOT, 0.4.3), then `<base>\reNowhere\build-<8 hex of the sha256 of the lower-cased path>`, base =
 /// plain_user_base (0.4.0: no longer the drive's root)
 /// (N150 S5-10 2026-12-02: 8.3 short names were turned back into long ones by the bat / Java, and Ghidra's log4j failed
 /// on "Bob’s"; DM: the whole build cache outside the data folder for such paths)
 #[cfg_attr(unix, allow(dead_code))]   // Windows only (unix: build_root_unix)
 pub fn build_root_for(root: &std::path::Path, windows: bool, base: &str) -> std::path::PathBuf {
     let text = root.to_string_lossy();
-    if !windows || (root.to_str().is_some() && plain_build_path(&text)) { return root.to_path_buf(); }
+    if !windows || (root.to_str().is_some() && plain_build_path(&text) && text.len() <= MAX_BUILD_ROOT) { return root.to_path_buf(); }
     let mut h = crate::sha256::Sha256::new();
     h.update(text.to_lowercase().as_bytes());
     // 0.4.0 (rule of 2026-12-06: nothing directly under C:\): under a plain per-user folder (plain_user_base)
     std::path::PathBuf::from(format!("{base}\\reNowhere\\build-{}", &crate::sha256::hex(&h.finish())[..8]))
 }
+
+/// room for \reNowhere\build-<8 hex>\build-cache behind it
+const MAX_USER_BASE: usize = MAX_CACHE - "\\reNowhere\\build-01234567\\build-cache".len();
 
 /// Windows: the plain folder the build fallbacks go under (0.4.0 goal "No folders directly under C:\", rule of
 /// 2026-12-06): %LOCALAPPDATA% when its path is plain (plain_build_path), else %ProgramData% (a user name with a space or
@@ -435,7 +501,7 @@ pub fn build_root_for(root: &std::path::Path, windows: bool, base: &str) -> std:
 /// and c-test 6); never a drive's root. Hand-written (perf04 2026-12-19, lane B; a few lines, the local model was away)
 #[cfg_attr(unix, allow(dead_code))]   // Windows only
 pub fn plain_user_base() -> String {
-    let plain = |k: &str| env::var(k).ok().filter(|p| plain_build_path(p) && p.trim_end_matches(['\\', '/']).len() > 3);
+    let plain = |k: &str| env::var(k).ok().filter(|p| plain_build_path(p) && (4..=MAX_USER_BASE).contains(&p.trim_end_matches(['\\', '/']).len()));
     plain("LOCALAPPDATA").or_else(|| plain("ProgramData")).unwrap_or_else(|| "C:\\ProgramData".into())
 }
 
@@ -606,6 +672,38 @@ mod build_root_tests {
     use super::*;
     use std::path::Path;
 
+    /// an update of an install that stopped half way: its files move to the new build folder, or, when that exists
+    /// already, its downloads do; nothing fetched is fetched again
+    #[test]
+    fn an_old_cache_is_taken_over() {
+        let t = env::temp_dir().join(format!("rn-adopt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let (old, new) = (t.join("data/build-cache"), t.join("base/build-1/build-cache"));
+        let fill = || {
+            for (f, c) in [("downloads/g.zip", "whole"), ("downloads/j.zip.part", "pa"), ("target/release/x", "x"), ("tools/ghidra/y", "y")] {
+                fs::create_dir_all(old.join(f).parent().unwrap()).unwrap();
+                fs::write(old.join(f), c).unwrap();
+            }
+        };
+        let read = |f: &str| fs::read_to_string(new.join(f)).unwrap_or_default();
+        fill();
+        adopt_cache(&old, &new);
+        assert!(!old.exists() && !new.join("target").exists());
+        assert_eq!((read("downloads/g.zip"), read("downloads/j.zip.part"), read("tools/ghidra/y")), ("whole".into(), "pa".into(), "y".into()));
+        // the new folder is there already, with one of the files
+        fill();
+        fs::write(new.join("downloads/g.zip"), "newer").unwrap();
+        fs::remove_file(new.join("downloads/j.zip.part")).unwrap();
+        adopt_cache(&old, &new);
+        assert!(!old.exists());
+        assert_eq!((read("downloads/g.zip"), read("downloads/j.zip.part")), ("newer".into(), "pa".into()));
+        // nothing old, or the same folder: untouched
+        adopt_cache(&old, &new);
+        adopt_cache(&new, &new);
+        assert_eq!(read("downloads/g.zip"), "newer");
+        fs::remove_dir_all(&t).unwrap();
+    }
+
     #[test]
     fn plain_paths() {
         for p in ["C:\\Games\\reNowhere", "C:\\rn test\\data", "/home/u/renowhere", "C:\\x\\re(Nowhere)_[1]~+=@", "C:\\Games\\reNowhere\\"] {
@@ -628,6 +726,19 @@ mod build_root_tests {
         // the same folder in another letter case: the same build folder; another folder: another one
         assert_eq!(build_root_for(Path::new("C:\\RN TEST\\BOB\u{2019}S STUFF\\RENOWHERE-DATA"), true, "C:"), bob);
         assert_ne!(build_root_for(Path::new("C:\\rn test\\J\u{fc}rgen\\renowhere-data"), true, "C:"), bob);
+        // 0.4.3: a path too long for the build. Two folders of the zip's name under Downloads, a user name of 12 letters
+        let zip = |user: &str| format!("C:\\Users\\{user}\\Downloads\\renowhere-0.4.3-windows-x64\\renowhere-0.4.3-windows-x64\\renowhere-data");
+        let base = |user: &str| format!("C:\\Users\\{user}\\AppData\\Local");
+        for user in ["m", "abcdefghijkl", "abcdefghijklmnopqrst"] {
+            let r = build_root_for(Path::new(&zip(user)), true, &base(user));
+            assert!(r.to_string_lossy().starts_with(&base(user)), "{r:?}");
+            let longest = crate::setup::path_len(&r) + "\\build-cache\\".len() + BUILD_INNER;
+            assert!(longest <= 259, "{user}: {longest}");
+        }
+        // the longest folder 0.4.2 could unpack Ghidra in (its longest name: 147) keeps its finished build
+        let old = format!("C:\\{}", "x".repeat(259 - 147 - "\\build-cache\\tools\\ghidra\\".len() - 3));
+        assert_eq!(build_root_for(Path::new(&old), true, "C:"), Path::new(&old));
+        assert_ne!(build_root_for(Path::new(&format!("{old}x")), true, "C:"), Path::new(&format!("{old}x")));
         let j = build_root_for(Path::new("C:\\J\u{fc}rgen"), true, "C:\\Users\\bob\\AppData\\Local");
         assert!(j.to_string_lossy().starts_with("C:\\Users\\bob\\AppData\\Local\\reNowhere\\build-"), "{j:?}");
     }

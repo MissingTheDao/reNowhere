@@ -70,7 +70,9 @@ The game is built on this computer by `tools/build_game.py`, which downloads pin
   --tool ...` only checks. The own folders are never changed or deleted.
 - **Offline files.** A pinned archive put into `<data root>/build-cache/downloads` is used without downloading when its
   sha256 matches. When a download fails, the error screen lists the missing files and *Open folder* opens that folder;
-  `MISSING.txt` there names each file with its sha256 and official link.
+  `MISSING.txt` there names each file with its sha256 and official link. The same works while the setup downloads: it goes
+  on with a file as soon as it lies in that folder (a slow download shows *Open folder* by itself).
+- **Broken downloads** go on where they stopped, also after the launcher was closed.
 
 ## Frame and colours
 The launcher draws the same frame as the game's title and pause menus (2026-11-27): the
@@ -112,11 +114,13 @@ sha256 `36a340b5…bcbc` checked, then renamed), Choose file (same check) or Ski
   Details shows "reNowhere launcher" and the version; the release notes list each file's SHA-256.
 - No console window: the launcher and the game are Windows GUI programs. Their messages go to `launcher.log` in the data
   folder (the previous run's in `launcher.prev.log`); started from a terminal, they print there instead.
-- Downloads (Python for the build, the optional upscale model) and unpacking are built in (WinHTTP and an own zip reader):
-  no System32 `curl.exe` / `tar.exe` needed, so it also runs under stock Wine.
-- Nothing is created directly under `C:\`: a data folder whose path the build tools cannot use (spaces or non-ASCII
-  letters) gets its build files under `%LOCALAPPDATA%\reNowhere\build-<hash>` (or `%ProgramData%` when the user name
-  itself is not plain).
+- Downloads go through Windows' own `curl.exe` (Windows 10 1803 and later) or, where there is none, WinHTTP. One that is slow
+  (under 3 MB/s) tries the other way for a few seconds and goes on with the faster one; `downloads.log` in the downloads folder
+  names both speeds. Unpacking is built in. So it also runs under stock Wine, which has neither `curl.exe` nor `tar.exe`.
+- Nothing is created directly under `C:\`: a data folder whose path the build tools cannot use (non-ASCII letters, or more
+  than 86 characters: Windows' limit is 259 for the longest file of the build) gets its build files under
+  `%LOCALAPPDATA%\reNowhere\build-<hash>` (or `%ProgramData%` when the user name itself is not plain). The game, saves and
+  settings stay in the data folder. The Ready page names the folder; it can be deleted when reNowhere is no longer used.
 - A mounted ISO (double-click in Explorer) is a drive letter: "Disc folder…" on `E:\` works as well as the image.
 
 ## Development

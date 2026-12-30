@@ -2,6 +2,7 @@
 """Tests for the build tools' file handling (2026-12-02, N150 rc1: WinError 5 deleting a read-only bugs.exe copy):
 rmtree_rw deletes a tree with read-only files and folders (POSIX refuses through the folder, Windows through the file),
 and the decompile's copy of the game exe does not keep a read-only mode. Run: python3 tools/test_build_files.py"""
+import time
 import contextlib, io, os, re, shutil, stat, sys, tempfile, unittest, unittest.mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build_game, decompile_game
@@ -206,6 +207,46 @@ class T(unittest.TestCase):
             self.assertIn(text, str(e.exception))
             self.assertFalse(os.path.exists(os.path.join(self.t, 'downloads', 'g.zip')))
             self.assertTrue(os.path.isfile(os.path.join(self.t, 'downloads', 'MISSING.txt')))
+
+    @unittest.skipIf(os.name == 'nt', 'the stand-in is a script with a shebang')
+    def test_windows_download_goes_on_with_its_part(self):
+        # two bytes an attempt, broken every time: more attempts than the three that may bring nothing
+        self.windows_fetch('f = open(sys.argv[3], "ab"); n = f.tell(); f.write(b"tool bytes"[n:n+2]); f.close()\nif n < 8: sys.exit("broke off")')
+        # a part that belongs to something else: once more from the start
+        self.t = tempfile.mkdtemp(dir=self.t)
+        os.makedirs(os.path.join(self.t, 'downloads'))
+        with open(os.path.join(self.t, 'downloads', 'g.zip.part'), 'wb') as f: f.write(b'oth')
+        z = self.windows_fetch('f = open(sys.argv[3], "ab"); f.write(b"tool bytes"[f.tell():]); f.close()')
+        with open(z, 'rb') as f: self.assertEqual(f.read(), b'tool bytes')
+        self.assertFalse(os.path.exists(os.path.join(self.t, 'downloads', 'MISSING.txt')))
+        # complete, but stopped before its check: no download
+        self.t = tempfile.mkdtemp(dir=self.t)
+        os.makedirs(os.path.join(self.t, 'downloads'))
+        with open(os.path.join(self.t, 'downloads', 'g.zip.part'), 'wb') as f: f.write(b'tool bytes')
+        self.assertTrue(os.path.isfile(self.windows_fetch('sys.exit("not needed")')))
+
+    @unittest.skipIf(os.name == 'nt', 'the stand-in is a script with a shebang')
+    def test_a_file_put_there_by_hand_ends_the_download(self):
+        # the download would take a minute; MISSING.txt is there meanwhile, and the player's file (first a wrong one) is taken
+        z = os.path.join(self.t, 'downloads', 'g.zip')
+        t0 = time.time()
+        self.windows_fetch('import time\nd = os.path.dirname(sys.argv[3])\nassert "example.invalid" in open(os.path.join(d, "MISSING.txt")).read()\n'
+                           'open(sys.argv[3], "wb").write(b"t")\nopen(%r, "wb").write(b"0123456789"); time.sleep(0.5)\nopen(%r, "wb").write(b"tool bytes"); time.sleep(60)' % (z, z))
+        self.assertLess(time.time() - t0, 30)
+        with open(z, 'rb') as f: self.assertEqual(f.read(), b'tool bytes')
+        self.assertEqual(os.listdir(os.path.dirname(z)), ['g.zip'])
+
+    def test_unpacking_leaves_out_what_the_build_does_not_need(self):
+        import zipfile
+        b = build_game.Build.__new__(build_game.Build)
+        b.cache, b.own = self.t, {}
+        b.tools = {'ghidra': {'url': 'https://example.invalid/g.zip', 'unpack': 'zip', 'leave_out': ['Ghidra/Debug/', 'docs/']}}
+        os.makedirs(os.path.join(self.t, 'downloads'))
+        with zipfile.ZipFile(os.path.join(self.t, 'downloads', 'g.zip'), 'w') as z:
+            for n in ('g/Ghidra/Debug/x/long', 'g/Ghidra/Features/a', 'g/docs/b', 'g/support/docs/c'): z.writestr(n, n)
+        with contextlib.redirect_stdout(io.StringIO()): b.unpack()
+        r = b.root('ghidra')
+        self.assertEqual(sorted(os.path.relpath(os.path.join(d, f), r) for d, _, fs in os.walk(r) for f in fs), ['Ghidra/Features/a', 'support/docs/c'])
 
     def linux_build(self, sdl=True, tool=(), pinned=True):
         """a Build with a stand-in SDL3 and (pinned) an unpacked Zig, in a folder whose name has a space and a quote"""

@@ -76,6 +76,25 @@ def install_hint(what, release='/etc/os-release'):
     return ''
 
 
+# Windows: the longest cache folder that leaves room for the build's longest path below it (launcher build::MAX_CACHE is the
+# same, and moves the build elsewhere; this check is for this script started by hand)
+MAX_CACHE = 98
+
+
+def verbatim(path, windows=None):
+    """Windows: the \\\\?\\ form of an absolute path, which may be longer than 259 characters"""
+    if not (WIN if windows is None else windows) or path.startswith('\\\\?\\'):
+        return path
+    return '\\\\?\\UNC\\' + path[2:] if path.startswith('\\\\') else '\\\\?\\' + path
+
+
+def left_out(name, tool):
+    """an entry of a tool's archive that the build does not need (build_tools.json `leave_out`: folders below the archive's
+    one top folder): the longest names of Ghidra's archive are there"""
+    rest = name.replace('\\', '/').partition('/')[2]
+    return any(rest.startswith(p) for p in tool.get('leave_out', ()))
+
+
 # downloads over HTTPS only, redirects included (QA S4, 2026-12-02; every file is sha256-checked as well)
 CURL_HTTPS = ['--proto', '=https', '--proto-redir', '=https']
 
@@ -207,6 +226,25 @@ def gen_matches(manifest):
 
 def key_of(*parts):
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+class HandFile:
+    """a pinned file the player puts into the downloads folder while the setup downloads it: looked at when its size is right
+    and it has changed since the last look"""
+    def __init__(self, path, tool):
+        self.path, self.tool, self.last, self.found = path, tool, None, False
+
+    def ready(self):
+        try:
+            st = os.stat(self.path)
+            now = (st.st_size, st.st_mtime_ns)
+            if self.tool.get('size') not in (None, st.st_size) or now == self.last:
+                return False
+            self.found = sha_file(self.path) == self.tool['sha256']
+            self.last = now
+        except OSError:   # not there, or the browser still holds it
+            return False
+        return self.found
 
 
 class Build:
@@ -418,6 +456,9 @@ class Build:
 
     def preflight(self):
         self.check_own()
+        if WIN and len(self.cache) > MAX_CACHE:
+            raise Fail("the build folder's path is too long for Windows (%d characters, at most %d work): %s\n"
+                       'Use a shorter one, for example %s' % (len(self.cache), MAX_CACHE, self.cache, PLAIN_EXAMPLE))
         free = shutil.disk_usage(self.cache).free
         # the target folder of an earlier (failed) build is reused or overwritten by cargo: its size counts as free (N150
         # S5-10: after a failed build, every retry stopped at "4.4 GiB, 5 GiB needed"); only when it is on the same drive
@@ -454,14 +495,21 @@ class Build:
     def fetch(self):
         dl = os.path.join(self.cache, 'downloads')
         os.makedirs(dl, exist_ok=True)
-        for name, t in self.fetched().items():
+        rows = self.missing(dl)   # the list with the links is there from the start: a player can fetch a file with the browser
+        self.write_missing(dl, rows)
+        for name, t in list(self.fetched().items()):
             target = os.path.join(dl, os.path.basename(t['url']))
             if os.path.exists(target) and sha_file(target) == t['sha256']:
                 continue
             part = target + '.part'
-            # Windows: always the launcher's own downloader (WinHTTP; launcher/src/net.rs), also where curl.exe exists, so every
-            # Windows runs the same path (stock Wine and Windows before 10 have no curl.exe; RC step 9, 2026-12-22). curl: Linux,
-            # and this script started by hand
+            size = t.get('size', 0)
+            if size and os.path.isfile(part) and os.path.getsize(part) >= size:   # stopped between the last byte and the check
+                if sha_file(part) == t['sha256']:
+                    os.replace(part, target)
+                    continue
+                os.remove(part)
+            # Windows: always the launcher's downloader (launcher/src/net.rs: Windows' curl.exe, or WinHTTP where there is none).
+            # curl from here: Linux, and this script started by hand
             own = os.environ.get('RENOWHERE_FETCH') if WIN else None
             if not own and not shutil.which('curl'):
                 if self.without_zig(name):
@@ -471,23 +519,48 @@ class Build:
                 ['curl', '-L', *CURL_HTTPS, '--fail', '--retry', '3', '-C', '-', '-s', '-S', '-o', part, t['url']]
             if name == 'zig-linux':   # there may be a way without it (without_zig): a dead connection is given up soon
                 cmd[1:1] = ['--connect-timeout', '15', '--speed-limit', '1000', '--speed-time', '30']
-            for attempt in range(3 if own else 1):   # curl retries by itself
+            by_hand = HandFile(target, t)
+            part_size = lambda: os.path.getsize(part) if os.path.exists(part) else 0
+            empty, fresh = 0, part_size() == 0
+            while True:   # a broken download goes on with its part as long as every attempt brings something
+                before = part_size()
                 p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 while p.poll() is None:
-                    say('PROGRESS fetch %d %d %s' % (os.path.getsize(part) if os.path.exists(part) else 0, t.get('size', 0), name))
+                    say('PROGRESS fetch %d %d %s' % (part_size(), size, name))
+                    if by_hand.ready():
+                        import decompile_game
+                        decompile_game.kill_tree(p)   # Windows: the launcher's curl.exe with it
+                        p.wait()
+                        break
                     time.sleep(1)
                 with p.stderr:
                     err = p.stderr.read().decode(errors='replace').strip()[:200]
-                if not p.returncode:
+                if by_hand.found:
                     break
+                if not p.returncode:
+                    if sha_file(part) == t['sha256']:
+                        break
+                    # a part from another time or another file: once more from the start
+                    os.remove(part)
+                    if fresh:
+                        self.offline(dl, '%s: the download does not match its checksum' % name)
+                    fresh, empty = True, 0
+                    continue
+                empty = 0 if part_size() > before else empty + 1
+                if empty >= (3 if own else 1):   # curl retries by itself
+                    break
+            if by_hand.found:
+                say('PROGRESS fetch %d %d %s' % (size, size, name))
+                if os.path.exists(part):
+                    os.remove(part)
+                continue
             if p.returncode:
                 if self.without_zig(name):
                     continue
                 self.offline(dl, '%s: download failed (exit %d: %s)' % (name, p.returncode, err))
-            if sha_file(part) != t['sha256']:
-                os.remove(part)
-                self.offline(dl, '%s: the download does not match its checksum' % name)
             os.replace(part, target)
+        if os.path.isfile(os.path.join(dl, 'MISSING.txt')):
+            os.remove(os.path.join(dl, 'MISSING.txt'))
 
     def without_zig(self, name):
         """Zig could not be downloaded: the system's cc, when there is one, links the game instead (with the package's SDL3).
@@ -498,18 +571,29 @@ class Build:
         say('TOOL linker warn cc Zig could not be downloaded, so your system\'s C compiler links the game instead.')
         return True
 
-    def offline(self, dl, why):
-        """a download failed: list every pinned file still missing (MISSING lines and downloads/MISSING.txt: name,
-        sha256, official URL), so the player can fetch them elsewhere and put them into the downloads folder, then stop"""
+    def missing(self, dl):
+        """(file, sha256, URL) of every pinned download that is not in the downloads folder"""
         rows = []
         for name, t in self.fetched().items():
             f = os.path.join(dl, os.path.basename(t['url']))
             if not (os.path.isfile(f) and sha_file(f) == t['sha256']):
                 rows.append((os.path.basename(t['url']), t['sha256'], t['url']))
+        return rows
+
+    @staticmethod
+    def write_missing(dl, rows):
         with open(os.path.join(dl, 'MISSING.txt'), 'w', newline='\n', encoding='utf-8') as f:
-            f.write('Put these files into this folder (%s), then build again. Each must match its sha256.\n\n' % dl)
+            f.write('You can fetch these files with your browser and put them into this folder:\n%s\n'
+                    'A running setup goes on with a file as soon as it is here; after an error press Retry.\n'
+                    'Each must match its sha256.\n\n' % dl)
             for r in rows:
                 f.write('%s\n  sha256 %s\n  from   %s\n\n' % r)
+
+    def offline(self, dl, why):
+        """a download failed: list every pinned file still missing (MISSING lines and downloads/MISSING.txt: name,
+        sha256, official URL), so the player can fetch them elsewhere and put them into the downloads folder, then stop"""
+        rows = self.missing(dl)
+        self.write_missing(dl, rows)
         for r in rows:
             say('MISSING', *r)
         raise Fail('%s. Without a download: put the files listed in %s into %s, or use your own tools; then build again'
@@ -520,7 +604,7 @@ class Build:
         for i, (name, t) in enumerate(tools.items()):
             say('PROGRESS unpack %d %d %s' % (i, len(tools), name))
             src = os.path.join(self.cache, 'downloads', os.path.basename(t['url']))
-            dest = os.path.join(self.cache, 'tools', name)
+            dest = verbatim(os.path.join(self.cache, 'tools', name))
             rmtree_rw(dest, ignore_errors=True)
             os.makedirs(dest)
             if t['unpack'] == 'zip':
@@ -528,6 +612,8 @@ class Build:
                     for m in z.infolist():
                         if os.path.isabs(m.filename) or '..' in m.filename.replace('\\', '/').split('/'):
                             raise Fail('%s: unsafe path in the archive: %s' % (name, m.filename))
+                        if left_out(m.filename, t):
+                            continue
                         z.extract(m, dest)
                         mode = (m.external_attr >> 16) & 0o777
                         if mode & 0o111 and not WIN:

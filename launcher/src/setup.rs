@@ -75,9 +75,20 @@ pub fn lock_instance(root: &Path) -> Result<File, String> {
     }
 }
 
+/// the length of a path as Windows counts it (UTF-16 units)
+pub fn path_len(p: &Path) -> usize { p.to_string_lossy().encode_utf16().count() }
+
+/// Windows' limit is 259 characters. The game's own files take up to 70 below the data folder (the build's, which take more,
+/// go elsewhere: crate::build::build_root_for)
+pub const MAX_DATA_ROOT: usize = 180;
+
 /// QA X5 (2026-12-02): the data folder must be an absolute path; an empty or relative one (RENOWHERE_HOME="", no
 /// APPDATA / HOME) would create and delete the stores relative to the current folder
 pub fn root_problem(root: &Path) -> Option<String> {
+    let n = path_len(root);
+    if cfg!(windows) && n > MAX_DATA_ROOT {
+        return Some(format!("The folder reNowhere is in has a path that is too long for Windows ({n} characters, at most {MAX_DATA_ROOT} work): {}\n\nMove reNowhere to a shorter place, for example {}, and start it again.", root.display(), crate::build::PLAIN_EXAMPLE));
+    }
     (!root.is_absolute()).then(|| format!("The data folder is not a full path ({:?}). Set RENOWHERE_HOME to a full path, or start reNowhere from a normal user session.", root.display().to_string()))
 }
 
@@ -613,12 +624,10 @@ pub fn download_model(paths: &Paths, p: Shared) {
     let r = (|| -> Result<(), String> {
         fs::create_dir_all(dest.parent().ok_or("bad path")?).map_err(|e| e.to_string())?;
         fs::create_dir_all(part.parent().ok_or("bad path")?).map_err(|e| e.to_string())?;
-        let _ = fs::remove_file(&part);
+        // the part of an earlier attempt stays: net.rs goes on with it
         if let Ok(mut g) = p.lock() { g.total = MODEL_SIZE; g.file = "huggingface.co/Kim2091/UltraSharp".into(); }
-        // 0.4.0: in process (net.rs: WinHTTP on Windows), no System32\curl.exe
         if let Err(e) = crate::net::download(MODEL_URL, &part, &mut |done, _| { if let Ok(mut g) = p.lock() { g.done = done; } }) {
-            let _ = fs::remove_file(&part);
-            return Err(format!("The download failed ({e}). Check the connection, or download the file yourself and use \"Choose file\"."));
+            return Err(format!("The download failed ({e}). Check the connection (a new try goes on where this one stopped), or download the file yourself and use \"Choose file\"."));
         }
         let h = crate::sha256::file_hex(&part).map_err(|e| e.to_string())?;
         if h != MODEL_SHA256 { let _ = fs::remove_file(&part); return Err("The downloaded model does not match the expected file (sha256).".into()); }
