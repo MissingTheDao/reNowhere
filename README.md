@@ -134,6 +134,10 @@ of this repository. So far that is one: the function that draws each frame.
 
 The release packages carry exactly this tree next to the launcher.
 
+## Testers wanted
+
+We can only try this on a few computers. If you have an NVIDIA card, Windows 10, a Steam Deck or a controller we don't know, tell us how it runs: [open an issue](https://github.com/MissingTheDao/reNowhere/issues) with your system, graphics card, controller and the newest log. "Everything works" helps us too. The log can contain folder names with your user name, so please have a look at it first.
+
 ## How it was made
 
 reNowhere was written mostly by AI (Anthropic's Claude and a local language model) under the direction of its
