@@ -12,16 +12,22 @@ pub enum DsEvent {
     Store { data: u32, bytes: Vec<u8> },
     Write { data: u32, off: u32, bytes: Vec<u8> },
     Voice { id: usize, data: u32, size: u32, channels: u16, bits: u16, block_align: u16, playing: bool, looping: bool, restart: bool, start_pos: u32, volume: i32, pan: i32, freq: u32 },
+    /// a released buffer: its voice is never heard again
+    Gone { id: usize },
+    /// samples no buffer uses any more
+    Drop { data: u32 },
 }
 
-/// DSEVLOG (diagnostics): one line per event (kind, buffer, region, voice state, a hash of the bytes)
-pub fn ev_line(e: &DsEvent) -> String {
+/// DSEVLOG (diagnostics): one line per event (kind, buffer, region, voice state, a hash of the bytes); none for what only gives
+/// memory back, which is nothing the game did
+pub fn ev_line(e: &DsEvent) -> Option<String> {
     let h = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
-    match e {
+    Some(match e {
+        DsEvent::Gone { .. } | DsEvent::Drop { .. } => return None,
         DsEvent::Store { data, bytes } => format!("store {data:#x} {} {:016x}", bytes.len(), h(bytes)),
         DsEvent::Write { data, off, bytes } => format!("write {data:#x} {off:#x} {} {:016x}", bytes.len(), h(bytes)),
         DsEvent::Voice { id, data, playing, looping, restart, start_pos, volume, pan, freq, .. } => format!("voice {id} {data:#x} {playing} {looping} {restart} {start_pos:#x} {volume} {pan} {freq}"),
-    }
+    })
 }
 
 /// the mixer is paused (silence, voice positions kept): the loading picture's hold stops the game, and the audio with it
@@ -51,7 +57,7 @@ pub fn ring_for(device: Option<u32>) -> usize {
 #[derive(Default)]
 pub struct Sender {
     stores: HashMap<u32, u32>, // data -> size
-    sent: Vec<Option<(bool, bool, u64, u32, i32, i32, u32)>>, // (playing, looping, play_start, start_pos, volume, pan, freq)
+    sent: HashMap<usize, (bool, bool, u64, u32, i32, i32, u32)>, // (playing, looping, play_start, start_pos, volume, pan, freq)
 }
 
 impl Sender {
@@ -59,10 +65,10 @@ impl Sender {
         let mut events = Vec::new();
 
         // stores freed by a last Release (their address may come back with other samples)
-        for d in ds.dropped.drain(..) { self.stores.remove(&d); }
+        for d in ds.dropped.drain(..) { if self.stores.remove(&d).is_some() { events.push(DsEvent::Drop { data: d }); } }
         // Process stores (data buffers)
-        for buffer in &ds.buffers {
-            if buffer.primary || buffer.dead { continue; }
+        for (_, buffer) in ds.buffers.iter() {
+            if buffer.primary || buffer.dead || buffer.lost { continue; }
             let data = buffer.data;
             let size = buffer.size;
             
@@ -92,8 +98,8 @@ impl Sender {
         }
 
         // Process write events for dirty regions (drained)
-        for buffer in ds.buffers.iter_mut() {
-            if buffer.primary || buffer.dead { buffer.dirty.clear(); continue; }
+        for (_, buffer) in ds.buffers.iter_mut() {
+            if buffer.primary || buffer.dead || buffer.lost { buffer.dirty.clear(); continue; }
             let (data, size) = (buffer.data, buffer.size);
             for (off, len) in buffer.dirty.drain(..) {
                 if off >= size { continue; }
@@ -103,18 +109,23 @@ impl Sender {
         }
 
         // Process voice events
-        if self.sent.len() < ds.buffers.len() { self.sent.resize(ds.buffers.len(), None); }
-        for (i, buffer) in ds.buffers.iter().enumerate() {
+        let mut gone = Vec::new();
+        for (i, buffer) in ds.buffers.iter() {
+            if buffer.dead { gone.push(i); }
             if buffer.primary { continue; }
             let current = (buffer.playing, buffer.looping, buffer.play_start, buffer.start_pos, buffer.volume, buffer.pan, buffer.freq);
-            let old = self.sent[i];
+            let old = self.sent.get(&i).copied();
             if old == Some(current) { continue; }
             // (re)started: Play / SetCurrentPosition set play_start; a voice first seen playing starts too
             let restart = old.map_or(buffer.playing, |o| o.2 != buffer.play_start || (buffer.playing && !o.0));
             events.push(DsEvent::Voice { id: i, data: buffer.data, size: buffer.size, channels: buffer.channels, bits: buffer.bits,
                 block_align: buffer.block_align, playing: buffer.playing, looping: buffer.looping, restart, start_pos: buffer.start_pos,
                 volume: buffer.volume, pan: buffer.pan, freq: buffer.freq });
-            self.sent[i] = Some(current);
+            self.sent.insert(i, current);
+        }
+        for id in gone {
+            ds.buffers.remove(id);
+            if self.sent.remove(&id).is_some() { events.push(DsEvent::Gone { id }); }
         }
         events
     }
@@ -122,7 +133,7 @@ impl Sender {
 
 pub struct Mirror {
     stores: HashMap<u32, Vec<u8>>,
-    voices: Vec<Option<V>>,
+    voices: std::collections::BTreeMap<usize, V>,   // mixed in the order of their numbers
     bank: KernelBank,
 }
 
@@ -146,7 +157,7 @@ impl Mirror {
     pub fn new() -> Mirror {
         Mirror {
             stores: HashMap::new(),
-            voices: Vec::new(),
+            voices: Default::default(),
             bank: KernelBank::new(),
         }
     }
@@ -166,14 +177,15 @@ impl Mirror {
                 }
             }
             DsEvent::Voice { id, data, size, channels, bits, block_align, playing, looping, restart, start_pos, volume, pan, freq } => {
-                if id >= self.voices.len() { self.voices.resize_with(id + 1, || None); }
-                let v = self.voices[id].get_or_insert_with(|| V { data, size, ch2: channels == 2, bits, align: block_align.max(2) as u32,
+                let v = self.voices.entry(id).or_insert_with(|| V { data, size, ch2: channels == 2, bits, align: block_align.max(2) as u32,
                     playing: false, looping, volume, pan, freq, rs: Resampler::default(), pos: start_pos, fresh: true });
                 v.data = data; v.size = size; v.ch2 = channels == 2; v.bits = bits; v.align = block_align.max(2) as u32;
                 v.playing = playing; v.looping = looping; v.volume = volume; v.pan = pan; v.freq = freq;
                 // a restart plays from start_pos with a primed resampler; Stop keeps the position
                 if restart { v.pos = start_pos; v.fresh = true; }
             }
+            DsEvent::Gone { id } => { self.voices.remove(&id); }
+            DsEvent::Drop { data } => { self.stores.remove(&data); }
         }
     }
 
@@ -181,7 +193,7 @@ impl Mirror {
         out.iter_mut().for_each(|x| *x = 0.0);
         if PAUSED.load(std::sync::atomic::Ordering::Relaxed) { return; }   // silence, no voice advances
         let bank = &self.bank;
-        for v in self.voices.iter_mut().flatten() {
+        for v in self.voices.values_mut() {
             if !v.playing || v.bits != 16 || v.size == 0 { continue; }
             let Some(store) = self.stores.get(&v.data) else { continue };
             // a one-shot that played to its end
@@ -274,6 +286,48 @@ mod tests {
         assert_eq!(events.len(), 2); // Store and Voice
         let events2 = sender.diff(&mut ds, &mem);
         assert_eq!(events2.len(), 0);
+    }
+
+    /// a level's worth of samples and 1,000 effects, each played and released, as the game does it: nothing of them stays on either
+    /// side; a duplicate still playing keeps its samples and is heard; a new buffer at the old address is sent again
+    #[test]
+    fn released_sounds_leave_every_list() {
+        let (mut ds, mut mem) = (DSound::new(), Mem::default());
+        mem.add(0x1000, vec![0; 0x5000]); mem.add(0x10000, vec![0x40; 0x200000]);
+        let mut next = 0x10000u32;
+        let mut alloc = |_m: &mut Mem, n: u32| { let a = next; next += (n + 15) & !15; a };
+        ds.create(&mut mem, &mut alloc, 0x1000);
+        let (dev, desc, fmt) = (mem.u32(0x1000), 0x2000, 0x3000);
+        mem.set_u32(desc + 8, 0x1000); mem.set_u32(desc + 0x10, fmt);
+        mem.set_u16(fmt, 1); mem.set_u16(fmt + 2, 2); mem.set_u32(fmt + 4, 44100); mem.set_u32(fmt + 8, 176400); mem.set_u16(fmt + 0xc, 4); mem.set_u16(fmt + 0xe, 16);
+        let (mut sender, mut mirror) = (Sender::default(), Mirror::new());
+        ds.call(&mut mem, &mut alloc, dev, 0x0c, &[dev, desc, 0x1004, 0], 0, 100);
+        let first = mem.u32(0x1004);
+        let mut most = 0;
+        for n in 0..1000u64 {
+            ds.call(&mut mem, &mut alloc, dev, 0x14, &[dev, first, 0x1008], n, 100);
+            let v = mem.u32(0x1008);
+            ds.call(&mut mem, &mut alloc, v, 0x30, &[v, 0, 0, 0], n, 100);
+            for e in sender.diff(&mut ds, &mem) { mirror.apply(e); }
+            most = most.max(mirror.voices.len());
+            ds.call(&mut mem, &mut alloc, v, 0x08, &[v], n, 100);
+            for e in sender.diff(&mut ds, &mem) { mirror.apply(e); }
+        }
+        assert_eq!(most, 2, "the effect was there while it played");
+        assert_eq!((ds.buffers.count(), sender.sent.len(), mirror.voices.len(), mirror.stores.len()), (1, 1, 1, 1));
+        // the first buffer goes while a duplicate plays: the samples stay
+        ds.call(&mut mem, &mut alloc, dev, 0x14, &[dev, first, 0x1008], 0, 100);
+        let v = mem.u32(0x1008);
+        ds.call(&mut mem, &mut alloc, v, 0x30, &[v, 0, 0, 1], 0, 100);
+        ds.call(&mut mem, &mut alloc, first, 0x08, &[first], 0, 100);
+        for e in sender.diff(&mut ds, &mem) { mirror.apply(e); }
+        let mut out = vec![0.0; 400]; mirror.mix(&mut out); mirror.mix(&mut out);
+        assert!(out[300] > 0.4, "the duplicate is heard: {}", out[300]);
+        ds.call(&mut mem, &mut alloc, v, 0x08, &[v], 0, 100);
+        let ev = sender.diff(&mut ds, &mem);
+        assert!(ev.iter().all(|e| match e { DsEvent::Gone { .. } | DsEvent::Drop { .. } => ev_line(e).is_none(), _ => ev_line(e).is_some() }));
+        for e in ev { mirror.apply(e); }
+        assert_eq!((ds.buffers.count(), sender.sent.len(), sender.stores.len(), mirror.voices.len(), mirror.stores.len()), (0, 0, 0, 0, 0));
     }
 
     /// the delay from the audio thread's mix to the output, measured on the engine as rplay runs it: a stream of

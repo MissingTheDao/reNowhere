@@ -70,6 +70,16 @@ pub struct Toggles {
     pub title_logo_depth: bool,
     pub part_pool: bool,
     pub sound_fixes: bool,
+    /// faults of the PC version the PlayStation does not have, see `sim::game::better`
+    pub sound_sides: bool,
+    pub sound_levels: bool,
+    pub music_plays_on: bool,
+    pub pause_darkens: bool,
+    pub no_strays: bool,
+    /// the pad's motors, which the PC version forgot: 0 = off, 1 = weak, 2 = as on the PlayStation
+    pub rumble: u8,
+    /// the letters of our menus and texts: 0 = no shadow, 1 = a dark edge, 2 = that and shaded from light to dark (`lettering`)
+    pub letter_shadow: u8,
     pub analog_walk: bool,
     pub jump_buffer: bool,
     pub right_stick: RightStick,
@@ -165,6 +175,13 @@ impl Toggles {
             title_logo_depth: false,
             part_pool: false,
             sound_fixes: false,
+            sound_sides: false,
+            sound_levels: false,
+            music_plays_on: false,
+            pause_darkens: false,
+            no_strays: false,
+            rumble: 0,
+            letter_shadow: 2,
             analog_walk: false,
             jump_buffer: false,
             right_stick: RightStick::Off,
@@ -247,6 +264,13 @@ impl Toggles {
             title_logo_depth: true,
             part_pool: true,
             sound_fixes: true,
+            sound_sides: true,
+            sound_levels: true,
+            music_plays_on: true,
+            pause_darkens: true,
+            no_strays: true,
+            rumble: 2,
+            letter_shadow: 1,
             analog_walk: true,
             jump_buffer: true,
             right_stick: RightStick::Analog,
@@ -535,6 +559,8 @@ impl PortSettings {
             "fsr" => { if let Ok(n) = v.parse::<u32>() { if n == 0 || (25..=100).contains(&n) { t.fsr = n; } } }
             "msaa" => { if let Ok(n) = v.parse::<u32>() { if (1..=16).contains(&n) { t.msaa = n; } } }
             "fade_in" => { if let Ok(f) = v.parse::<f32>() { if f.is_finite() && (f == -1.0 || (0.0..=10.0).contains(&f)) { t.fade_in = f; } } }
+            "rumble" => { if let Ok(n @ 0..=2) = v.parse::<u8>() { t.rumble = n; } }
+            "letter_shadow" => { if let Ok(n @ 0..=2) = v.parse::<u8>() { t.letter_shadow = n; } }
             "right_stick" => { if let Some(x) = RightStick::from_name(v) { t.right_stick = x; } }
             "shadows" => { if let Some(x) = Shadows::from_name(v) { t.shadows = x; } }
             "language_screen" => { if let Some(x) = LangScreen::from_name(v) { t.language_screen = x; } }
@@ -548,7 +574,7 @@ impl PortSettings {
                     "decals" => &mut t.decals, "trans_layers" => &mut t.trans_layers, "sky_dome" => &mut t.sky_dome,
                     "quad_fix" => &mut t.quad_fix, "whole_quads" => &mut t.whole_quads,
                     "title_logo_depth" => &mut t.title_logo_depth, "part_pool" => &mut t.part_pool,
-                    "sound_fixes" => &mut t.sound_fixes, "analog_walk" => &mut t.analog_walk,
+                    "sound_fixes" => &mut t.sound_fixes, "sound_sides" => &mut t.sound_sides, "sound_levels" => &mut t.sound_levels, "music_plays_on" => &mut t.music_plays_on, "pause_darkens" => &mut t.pause_darkens, "no_strays" => &mut t.no_strays, "analog_walk" => &mut t.analog_walk,
                     "jump_buffer" => &mut t.jump_buffer, "cam_swap" => &mut t.cam_swap,
                     "button_icons" => &mut t.button_icons,
                     "font_menus" => &mut t.font_menus, "font_texts" => &mut t.font_texts, "restyled_menus" => &mut t.restyled_menus, "keep_layout" => &mut t.keep_layout, "port_pause_menu" => &mut t.port_pause_menu, "title_input_v2" => &mut t.title_input_v2, "pause_input_v2" => &mut t.pause_input_v2,
@@ -599,6 +625,13 @@ whole_quads={}
 title_logo_depth={}
 part_pool={}
 sound_fixes={}
+sound_sides={}
+sound_levels={}
+music_plays_on={}
+pause_darkens={}
+no_strays={}
+rumble={}
+letter_shadow={}
 analog_walk={}
 jump_buffer={}
 right_stick={}
@@ -669,6 +702,13 @@ wasd_layout={}
             if self.t.title_logo_depth { "1" } else { "0" },
             if self.t.part_pool { "1" } else { "0" },
             if self.t.sound_fixes { "1" } else { "0" },
+            if self.t.sound_sides { "1" } else { "0" },
+            if self.t.sound_levels { "1" } else { "0" },
+            if self.t.music_plays_on { "1" } else { "0" },
+            if self.t.pause_darkens { "1" } else { "0" },
+            if self.t.no_strays { "1" } else { "0" },
+            self.t.rumble,
+            self.t.letter_shadow,
             if self.t.analog_walk { "1" } else { "0" },
             if self.t.jump_buffer { "1" } else { "0" },
             self.t.right_stick.name(),
@@ -753,6 +793,7 @@ wasd_layout={}
             ("MSAA", t.msaa.to_string()),
             ("PERSP", b(t.perspective)),
             ("FADEIN", format!("{}", t.fade_in)),
+            ("RUMBLE", t.rumble.to_string()),
             ("PS1BLEND", b(t.ps1_blend)),
             ("PS1LIGHT", b(t.ps1_light)),
             ("FOG", b(t.fog)),
@@ -825,6 +866,11 @@ wasd_layout={}
             (sim::features::Feature::DrawDistance, me.t.draw_distance),
             (sim::features::Feature::WiderActivation, me.t.wider_activation),
             (sim::features::Feature::SoundFixes, me.t.sound_fixes),
+            (sim::features::Feature::SoundSides, me.t.sound_sides),
+            (sim::features::Feature::SoundLevels, me.t.sound_levels),
+            (sim::features::Feature::MusicPlaysOn, me.t.music_plays_on),
+            (sim::features::Feature::PauseDarkens, me.t.pause_darkens),
+            (sim::features::Feature::NoStrays, me.t.no_strays),
             (sim::features::Feature::LoadingHold, me.t.loading_hold),
             (sim::features::Feature::ShadowOverBugs, me.t.shadows == Shadows::Drop),
             (sim::features::Feature::GroundDepth, me.t.ground_depth),
@@ -867,6 +913,12 @@ pub const GAME_AFFECTING: &[(&str, GameEffect)] = &[
     // the replay of L01D1 leaves the recorded path at step 2561 (clock reads: the DS cursor instead of the ticks); clean on LB02;
     // its effect on what a player can do is unknown, so the menu text stays as it is
     ("sound_fixes", GameEffect::ChangesGameplay),
+    ("sound_sides", GameEffect::ChangesGameplay),
+    ("sound_levels", GameEffect::ChangesGameplay),
+    ("music_plays_on", GameEffect::ChangesGameplay),
+    ("pause_darkens", GameEffect::ChangesGameplay),
+    // fewer faces in the lists of a picture; nothing outlasts it
+    ("no_strays", GameEffect::AltersGameMemory),
     // together (not alone) they change the game's drawing state on L01D1 steps 7607-7617 (room table rectangles, draw-list
     // words, vertex pool): r_fog_post writes the engine's fog range, draw_distance doubles it; the replay stays in step. Both are
     // flagged, so gates force both off; identity sets keep one of them on (advisor 2026-12-17)
@@ -912,12 +964,14 @@ pub fn game_effect(key: &str) -> Option<GameEffect> {
 /// before 2026-12-18)
 /// 5 (2026-12-23): no new key; the menus' inputs follow a preset change in the session (menumode), so a replay of a recording made
 /// before keeps the inputs it started with
-pub const SETTINGS_VERSION: u32 = 5;
+/// 6 (2026-12-28): the four faults of the PC version the PlayStation does not have; an older recording plays with them
+pub const SETTINGS_VERSION: u32 = 6;
 
 /// the keys that changed meaning on 2026-12-18 (Original = the unfixed base game; advisor 2026-12-18): (key, the value it had
 /// before, the last settings_version without the key). Recordings made before carry none of them; a replay gives them these
 /// values. Only replays are migrated, never a player's own cfg.
-pub const MIGRATION: &[(&str, &str, u32)] = &[("restyled_menus", "1", 1), ("keep_layout", "1", 1), ("port_pause_menu", "1", 1), ("title_input_v2", "0", 2), ("pause_input_v2", "0", 3)];
+pub const MIGRATION: &[(&str, &str, u32)] = &[("restyled_menus", "1", 1), ("keep_layout", "1", 1), ("port_pause_menu", "1", 1), ("title_input_v2", "0", 2), ("pause_input_v2", "0", 3),
+    ("sound_sides", "0", 5), ("sound_levels", "0", 5), ("music_plays_on", "0", 5), ("pause_darkens", "0", 5), ("no_strays", "0", 5), ("rumble", "0", 5)];
 
 pub fn file_settings_version(text: &str) -> u32 {
     text.lines().filter_map(|l| l.trim().split_once('=')).find(|(k, _)| k.trim() == "settings_version")
@@ -1023,7 +1077,7 @@ pub fn migrate_player_text(text: &str) -> Option<PortSettings> {
     match named {
         Some(p) if cfg2 && REAPPLY_NAMED_PRESETS => { let mut s = PortSettings::parse(text); s.set_preset(p); Some(s) }
         // ps1_hud was written as 1 by a Custom made from Modern but did nothing in the releases: such a file keeps the counters it had
-        _ => { let mut s = PortSettings::parse(&migrate_recording_text(text).0); s.t.ps1_hud = false; Some(s) }
+        _ => { let mut s = PortSettings::parse(&migrate_recording_text(text).0); if file_settings_version(text) < 5 { s.t.ps1_hud = false; } Some(s) }
     }
 }
 
@@ -1086,6 +1140,7 @@ pub fn apply_boot() -> PortSettings {
     if !crate::menumode::old_recording() { crate::menudraw::set_glyph_style(s.glyphs); }
     crate::menudraw::latch_title_new_menus();   // the first title visit (also latched at every level load)
     crate::sdlwin::apply_input(&s);
+    crate::lettering::set_shadow(s.t.letter_shadow);
     s
 }
 
@@ -1148,8 +1203,9 @@ mod tests {
     fn migration_of_an_old_recording() {
         // a cfg written before 2026-12-18: no settings_version, none of the three keys
         let (text, added) = migrate_recording_text("cfg_version=2\npreset=original\n");
-        assert_eq!(added, ["restyled_menus", "keep_layout", "port_pause_menu", "title_input_v2", "pause_input_v2"]);
+        assert_eq!(added, ["restyled_menus", "keep_layout", "port_pause_menu", "title_input_v2", "pause_input_v2", "sound_sides", "sound_levels", "music_plays_on", "pause_darkens", "no_strays", "rumble"]);
         let s = PortSettings::parse(&text);
+        assert!(!s.t.sound_sides && !s.t.sound_levels && !s.t.music_plays_on && !s.t.pause_darkens, "the sound it was made with");
         assert!(s.t.restyled_menus && s.t.keep_layout && s.t.port_pause_menu, "the pre-2026-12-18 values");
         assert_eq!(file_settings_version("cfg_version=2\npreset=original"), 1);
         let (text, _) = migrate_recording_text("cfg_version=2\npreset=original");   // no final newline
@@ -1175,10 +1231,10 @@ mod tests {
     #[test]
     fn a_file_with_the_key_is_not_migrated() {
         let (text, added) = migrate_recording_text("cfg_version=2\npreset=original\nrestyled_menus=0\n");
-        assert_eq!(added, ["keep_layout", "port_pause_menu", "title_input_v2", "pause_input_v2"]);
+        assert_eq!(added, ["keep_layout", "port_pause_menu", "title_input_v2", "pause_input_v2", "sound_sides", "sound_levels", "music_plays_on", "pause_darkens", "no_strays", "rumble"]);
         // a settings_version 2 file (written 2026-12-18 before phase A) gets only the phase-A row: the old title input
         let (text2, added2) = migrate_recording_text("cfg_version=2\nsettings_version=2\npreset=modern\n");
-        assert_eq!(added2, ["title_input_v2", "pause_input_v2"]);
+        assert_eq!(added2, ["title_input_v2", "pause_input_v2", "sound_sides", "sound_levels", "music_plays_on", "pause_darkens", "no_strays", "rumble"]);
         let s = PortSettings::parse(&text2);
         assert!(s.t.restyled_menus && !s.t.title_input_v2, "Modern of settings_version 2 replays with the old title input");
         assert!(!PortSettings::parse(&text).t.restyled_menus);
@@ -1630,6 +1686,20 @@ mod a7_tests {
         assert_eq!((c.mouse_sens, c.button_layout), (100, 0));
         // the keys added since: the behaviour the file was written with (MIGRATION's values)
         assert_eq!((c.t.restyled_menus, c.t.keep_layout, c.t.port_pause_menu), (true, true, true));
+    }
+
+    /// a Custom file of 0.4.x: its counters stay as they are, and it sounds as before
+    #[test]
+    fn a_file_of_version_5_keeps_what_it_had() {
+        let mut old = PortSettings::fresh(); old.set_preset(Preset::Modern); old.t.fog = false;
+        let of = |hud: bool| { let mut o = old.clone(); o.t.ps1_hud = hud; o.to_text().replace(&format!("settings_version={SETTINGS_VERSION}\n"), "settings_version=5\n")
+            .lines().filter(|l| !["sound_sides", "sound_levels", "music_plays_on", "pause_darkens", "no_strays"].iter().any(|k| l.starts_with(k))).map(|l| format!("{l}\n")).collect::<String>() };
+        for hud in [true, false] {
+            let new = migrate_player_text(&of(hud)).expect("an older file");
+            assert_eq!((new.preset(), new.t.ps1_hud, new.t.fog), (Preset::Custom, hud, false));
+            assert!(!new.t.sound_sides && !new.t.sound_levels && !new.t.music_plays_on && !new.t.pause_darkens && !new.t.no_strays);
+        }
+        assert!(migrate_player_text("cfg_version=2\nsettings_version=5\npreset=modern\n").unwrap().t.sound_sides, "Modern gets what is new");
     }
 
     #[test]

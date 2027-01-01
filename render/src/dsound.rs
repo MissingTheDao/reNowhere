@@ -27,12 +27,33 @@ pub struct Buffer {
     pub dirty: Vec<(u32, u32)>,
     /// released for the last time: its object (and its data, when no live duplicate shares it) went back to the heap
     pub dead: bool,
+    /// the buffer the samples were made for, not a duplicate
+    pub first: bool,
+    /// the game cannot reach it any more (`DSound::forget_lost`): its samples are gone, only its address is still taken
+    pub lost: bool,
 }
+
+/// The buffers by their number. Numbers are given once and never again (the mixer and the object words in the game's memory
+/// carry them); a released buffer leaves the list as soon as the mixer has been told (dsmix::Sender::diff). The game makes a
+/// buffer for every effect it plays, 35,000 in two hours.
+#[derive(Default)]
+pub struct Buffers { all: std::collections::BTreeMap<usize, Buffer>, next: usize }
+impl Buffers {
+    pub fn push(&mut self, b: Buffer) -> usize { let i = self.next; self.next += 1; self.all.insert(i, b); i }
+    /// the number the next buffer gets
+    pub fn next(&self) -> usize { self.next }
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &Buffer)> { self.all.iter().map(|(i, b)| (*i, b)) }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut Buffer)> { self.all.iter_mut().map(|(i, b)| (*i, b)) }
+    pub fn remove(&mut self, i: usize) { self.all.remove(&i); }
+    pub fn count(&self) -> usize { self.all.len() }
+}
+impl std::ops::Index<usize> for Buffers { type Output = Buffer; fn index(&self, i: usize) -> &Buffer { &self.all[&i] } }
+impl std::ops::IndexMut<usize> for Buffers { fn index_mut(&mut self, i: usize) -> &mut Buffer { self.all.get_mut(&i).expect("a buffer in the list") } }
 
 #[derive(Default)]
 pub struct DSound {
     pub objects: HashMap<u32, Kind>,
-    pub buffers: Vec<Buffer>,
+    pub buffers: Buffers,
     pub log: bool,
     /// something the audio mirror copies changed since the last flush (advisor 2026-11-27: set by every call except
     /// the read-only ones; ds_flush skips its diff while clear)
@@ -47,6 +68,8 @@ pub struct DSound {
     pub to_free: Vec<u32>,
     /// sample stores freed since the mirror's last diff: a new buffer at the same address must be sent again
     pub dropped: Vec<u32>,
+    /// samples nobody can reach any more (address, size): the caller gives their memory back, their addresses stay taken
+    pub forgotten: Vec<(u32, u32)>,
 }
 
 /// The DirectSound model of this run (DM 2026-12-06): a replay (PADPLAY) runs the model its recording was made with
@@ -71,6 +94,9 @@ pub fn run_version() -> sim::dsmodel::Version {
     })
 }
 
+/// lost buffers the game has played all the same: must stay 0
+pub static LOST_PLAYED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub enum Kind {
     Device,
     Buffer(usize),
@@ -80,14 +106,55 @@ impl DSound {
     pub fn new() -> DSound {
         DSound {
             objects: HashMap::new(),
-            buffers: Vec::new(),
+            buffers: Buffers::default(),
             log: false,
             changed: true,
             ver: sim::dsmodel::Version::V1,
             extra_refs: HashMap::new(),
             to_free: Vec::new(),
             dropped: Vec::new(),
+            forgotten: Vec::new(),
         }
+    }
+
+    /// A fault of the original: of a sound that repeats it gives back only the first pair of ten buffers when the level goes, and loses the other
+    /// eight with the list they stood in. Every level left about half a megabyte of samples behind, for ever. They are found here: duplicates that
+    /// are silent and whose first buffer is released. Only asked before a new buffer with samples of its own is made, which is when the
+    /// next level loads: while a level goes, the first buffer of an ordinary sound is released shortly before its duplicates.
+    /// The addresses stay taken, so everything that comes later lies where it lies in the original's way.
+    fn forget_lost(&mut self, now: u64, per_step: u64) {
+        let owned: std::collections::HashSet<u32> = self.buffers.iter().filter(|(_, b)| b.first && !b.dead).map(|(_, b)| b.data).collect();
+        let ver = self.ver;
+        let mut lost: std::collections::BTreeMap<u32, (u32, bool)> = Default::default();   // samples -> size, all are silent
+        let known: Vec<usize> = self.buffers.iter().filter(|(_, b)| !b.dead && !b.lost && !b.primary && !owned.contains(&b.data)).map(|(i, _)| i).collect();
+        for &i in &known {
+            let mut m = self.model(i);
+            m.settle(ver, now, per_step);
+            let e = lost.entry(self.buffers[i].data).or_insert((self.buffers[i].size, true));
+            e.1 &= !m.playing;
+        }
+        for i in known {
+            let b = &mut self.buffers[i];
+            b.lost = lost[&b.data].1;
+        }
+        for (data, (size, silent)) in lost {
+            if silent { self.forgotten.push((data, size)); self.dropped.push(data); }
+        }
+    }
+
+    /// The lost buffers give their addresses back too: only when the area would else be full, after hundreds of levels.
+    pub fn free_lost(&mut self) {
+        let all: Vec<(usize, u32, u32)> = self.buffers.iter().filter(|(_, b)| b.lost).map(|(i, b)| (i, b.obj, b.data)).collect();
+        let mut samples = std::collections::BTreeSet::new();
+        for (i, obj, data) in all {
+            self.objects.remove(&obj);
+            self.extra_refs.remove(&obj);
+            self.to_free.push(obj);
+            samples.insert(data);
+            self.buffers[i].dead = true;   // leaves the list with the next word to the mixer
+        }
+        self.to_free.extend(samples);
+        self.changed = true;
     }
 
     pub fn create(
@@ -123,6 +190,7 @@ impl DSound {
         let Some(i) = kind else {
             // IDirectSound
             if off == 0x0c {
+                self.forget_lost(now, per_step);
                 let (desc, out) = (a(1), a(2));
                 let flags = mem.u32(desc + 4);
                 let bytes = mem.u32(desc + 8);
@@ -135,10 +203,10 @@ impl DSound {
                 let size = if bytes == 0 { 4096 } else { bytes };
                 let data = alloc(mem, size);
                 let o = alloc(mem, 16);
-                mem.set_u32(o, 0x0D5B0000 + self.buffers.len() as u32);
-                self.buffers.push(Buffer { obj: o, data, size, rate, channels, bits, block_align: block_align.max(1), avg_bytes,
-                    playing: false, looping: false, play_start: 0, start_pos: 0, volume: 0, pan: 0, freq: rate, primary, caps: flags, dirty: Vec::new(), dead: false });
-                self.objects.insert(o, Kind::Buffer(self.buffers.len() - 1));
+                mem.set_u32(o, 0x0D5B0000 + self.buffers.next() as u32);
+                let i = self.buffers.push(Buffer { obj: o, data, size, rate, channels, bits, block_align: block_align.max(1), avg_bytes,
+                    playing: false, looping: false, play_start: 0, start_pos: 0, volume: 0, pan: 0, freq: rate, primary, caps: flags, dirty: Vec::new(), dead: false, first: true, lost: false });
+                self.objects.insert(o, Kind::Buffer(i));
                 if out != 0 { mem.set_u32(out, o); }
             }
             if off == 0x14 {
@@ -148,13 +216,13 @@ impl DSound {
                 let Some(Kind::Buffer(si)) = self.objects.get(&src) else { return 0x8007_0057 };
                 let si = *si;
                 let o = alloc(mem, 16);
-                mem.set_u32(o, 0x0D5B0000 + self.buffers.len() as u32);
+                mem.set_u32(o, 0x0D5B0000 + self.buffers.next() as u32);
                 let s = &self.buffers[si];
                 let nb = Buffer { obj: o, data: s.data, size: s.size, rate: s.rate, channels: s.channels, bits: s.bits,
                     block_align: s.block_align, avg_bytes: s.avg_bytes, playing: false, looping: false, play_start: 0,
-                    start_pos: 0, volume: s.volume, pan: s.pan, freq: s.freq, primary: false, caps: s.caps, dirty: Vec::new(), dead: false };
-                self.buffers.push(nb);
-                self.objects.insert(o, Kind::Buffer(self.buffers.len() - 1));
+                    start_pos: 0, volume: s.volume, pan: s.pan, freq: s.freq, primary: false, caps: s.caps, dirty: Vec::new(), dead: false, first: false, lost: false };
+                let i = self.buffers.push(nb);
+                self.objects.insert(o, Kind::Buffer(i));
                 if out != 0 { mem.set_u32(out, o); }
             }
             return 0;   // Release, GetCaps, SetCooperativeLevel, ...: nothing to do
@@ -162,6 +230,7 @@ impl DSound {
         // the buffer rules are sim::dsmodel's, shared with the original's step-clock double (versioned, DM 2026-12-06):
         // every call first settles an ended one-shot (stopped, position 0), then applies the method
         let ver = self.ver;
+        if self.buffers[i].lost && off == 0x30 { eprintln!("[dsound] {obj:#x}: a lost buffer is played, silently"); LOST_PLAYED.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
         let mut m = self.model(i);
         if m.settle(ver, now, per_step) { self.changed = true; }
         let cur = m.cursor(now, per_step);
@@ -216,7 +285,7 @@ impl DSound {
                         self.extra_refs.remove(&obj);
                         self.objects.remove(&obj);
                         self.to_free.push(obj);
-                        if !self.buffers.iter().any(|o| !o.dead && o.data == data) { self.to_free.push(data); self.dropped.push(data); }
+                        if !self.buffers.iter().any(|(_, o)| !o.dead && o.data == data) { self.to_free.push(data); self.dropped.push(data); }
                         return 0;
                     }
                 }
@@ -321,7 +390,44 @@ mod tests {
         ds.call(&mut mem, &mut alloc, dup, 0x08, &[dup], 0, 100);
         assert_eq!(ds.to_free, vec![dup, data]);
         assert_eq!(ds.dropped, vec![data]);
-        assert!(ds.buffers.iter().all(|b| b.dead));
+        assert!(ds.buffers.iter().all(|(_, b)| b.dead));
+    }
+    /// two levels, each with one ordinary and one repeating sound as the game makes and releases them (10 and 2 of 10 buffers)
+    #[test]
+    fn what_the_game_loses_gives_its_memory_back() {
+        let mut ds = DSound::new();
+        let mut mem = Mem::default();
+        mem.add(0x1000, vec![0; 0x100000]);
+        let mut next = 0x8000u32;
+        let mut alloc = |_m: &mut Mem, n: u32| { let a = next; next += (n + 15) & !15; a };
+        ds.create(&mut mem, &mut alloc, 0x1000);
+        let dev = mem.u32(0x1000);
+        mem.set_u32(0x2008, 0x3000);
+        let mut make = |ds: &mut DSound, mem: &mut Mem, from: u32| {   // from 0: with samples of its own
+            let args = if from == 0 { (0x0c, [dev, 0x2000, 0x1004, 0]) } else { (0x14, [dev, from, 0x1004, 0]) };
+            ds.call(mem, &mut alloc, dev, args.0, &args.1, 0, 100);
+            mem.u32(0x1004)
+        };
+        let mut no = |_: &mut Mem, _: u32| -> u32 { unreachable!() };
+        let mut told = vec![];
+        for level in 0..3 {
+            let first = make(&mut ds, &mut mem, 0);
+            told.push(std::mem::take(&mut ds.forgotten).len());
+            let ordinary: Vec<u32> = std::iter::once(first).chain((1..10).map(|_| make(&mut ds, &mut mem, first))).collect();
+            let pair = [make(&mut ds, &mut mem, 0), make(&mut ds, &mut mem, 0)];
+            let repeating: Vec<u32> = pair.into_iter().chain((2..10).map(|i| make(&mut ds, &mut mem, pair[i % 2]))).collect();
+            assert!(ds.forgotten.is_empty(), "nothing of a level that is there is lost");
+            if level == 1 { ds.call(&mut mem, &mut no, repeating[3], 0x30, &[repeating[3], 0, 0, 1], 0, 100); }   // still heard
+            for b in ordinary.iter().chain(&repeating[..2]) { ds.call(&mut mem, &mut no, *b, 0x08, &[*b], 0, 100); }
+        }
+        make(&mut ds, &mut mem, 0);
+        told.push(ds.forgotten.len());
+        assert_eq!(told, [0, 2, 1, 2], "both halves of each repeating sound; not the one that is still heard");
+        assert_eq!(ds.buffers.iter().filter(|(_, b)| b.lost && !b.dead).count(), 20);
+        ds.to_free.clear();
+        ds.free_lost();
+        assert_eq!(ds.to_free.len(), 20 + 5);
+        assert!(ds.buffers.iter().all(|(_, b)| !b.lost || b.dead));
     }
     #[test]
     fn buffer_end_is_exact_in_real_time() {

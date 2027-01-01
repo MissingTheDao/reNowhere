@@ -4,6 +4,8 @@ use crate::pass::Outside;
 use crate::Sim;
 
 pub trait OutsideB: Outside {
+    /// What the menus of `game::menus` remember; None: the level's own things are the menus.
+    fn menus(&mut self) -> Option<&mut crate::game::menus::Menus> { None }
     fn handler_missing(&mut self, mem: &mut Mem, kind: u16, obj: u32);
     fn anim_start(&mut self, mem: &mut Mem, obj: u32, anim_ptr: u32, unk1: u32, unk2: u32, time: u32);
     /// A script condition id not ported yet (0x42a7d0 table 0x4ac550); returns the value to use.
@@ -319,6 +321,9 @@ pub trait OutsideB: Outside {
     fn speech_len(&mut self, _mem: &mut Mem, _lang: u32, _id: u32) -> Option<u32> { None }
     /// 0x406ee0: the frame pacer (waits for the next step; reads/writes only the pacer words 0x7c95ec..0x7c9608).
     fn pacer(&mut self, _mem: &mut Mem) {}
+    /// The corners from `first` up to `end` in the picture's store were just made; `maker`: 1 a room, 3 a thing, 4 a shadow, 5 a counter,
+    /// 6 a flat picture, of `thing` (0 = none), from the part or the run of corners `source`. The renderer's marks (game::picture::owner).
+    fn corners_made(&mut self, _mem: &mut Mem, _first: u32, _end: u32, _maker: u32, _thing: u32, _source: u32) {}
 }
 
 pub type Handler = fn(&mut Mem, &mut dyn OutsideB, &mut Sim, u32);

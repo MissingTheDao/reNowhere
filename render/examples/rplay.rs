@@ -177,6 +177,7 @@ fn main() {
     let mut ctl_tx: Option<std::sync::mpsc::Sender<Ctl>> = None;
     let mut gl_tx: Option<std::sync::mpsc::Sender<render::glhost::GlOut>> = None;
     let mut render_join = None;
+    let mut snap_join: Option<std::thread::JoinHandle<(u32, bool)>> = None;   // BBSNAPREC with NORENDER=1
     let mut gl = if threaded {
         let (gtx, grx) = std::sync::mpsc::channel::<render::glhost::GlOut>();
         let (ctx, crx) = std::sync::mpsc::channel::<Ctl>();
@@ -189,6 +190,32 @@ fn main() {
         GlHost::new(&slots, None)
     } else if norender {
         eprintln!("[renderer] none (NORENDER=1)");
+        // BBSNAPREC=<file> without a renderer (references of 0.4.2): what the render thread would be given goes into the same stream
+        // (rbbplay draws it later), with a time counted from the build, so two runs give the same bytes.
+        // BBSNAPREC_BUILDS=<from>-<to>: the snapshots of these builds [0x4b18fc] only (the textures always)
+        if let (Ok(path), true) = (sim::env_var!("BBSNAPREC"), hfr2) {
+            let (from, to) = sim::env_var!("BBSNAPREC_BUILDS").ok().and_then(|v| { let (a, b) = v.split_once('-')?; Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)) }).unwrap_or((0, u32::MAX));
+            let mut out = render::bbrec::Writer::create(path).unwrap_or_else(|e| { eprintln!("BBSNAPREC {path}: {e}"); std::process::exit(2) });
+            let (tx, rx) = std::sync::mpsc::channel::<render::glhost::GlOut>();
+            gl_tx = Some(tx);
+            snap_join = Some(std::thread::spawn(move || {
+                use render::{bbrec::Msg, glhost::GlOut};
+                let (mut n, mut ok) = (0u32, true);
+                while let Ok(o) = rx.recv() {
+                    let m = match o {
+                        GlOut::Tex { name, w, h, rgba } => Msg::Tex { name, w, h, rgba },
+                        GlOut::Del(name) => Msg::Del(name),
+                        GlOut::Rec { cam, base, xs, cam8, hz, build, snap: Some(snap) } if (from..=to).contains(&build) => {
+                            n += 1;
+                            Msg::Rec { t: build as f64 / 30.0, cam, base, xs, cam8, hz, build, title: Vec::new(), snap: Some(snap) }
+                        }
+                        _ => continue,
+                    };
+                    ok &= out.put(&m).is_ok();
+                }
+                (n, ok & out.flush().is_ok())
+            }));
+        }
         GlHost::new(&slots, None)
     } else {
         let mut r = unsafe { open_renderer(handles, w as u32, h as u32, true) };
@@ -197,7 +224,7 @@ fn main() {
     };
     gl.capture = false;
     gl.sink = gl_tx;
-    let mut host = RenderHost { inner: Host { pad, log: BTreeMap::new(), hs: hs.clone() }, gl, sim: Rc::new(Sim {}),
+    let mut host = RenderHost { inner: Host { pad, log: BTreeMap::new(), hs: hs.clone() }, gl, sim: Rc::new(Sim {}), menus: render::renderhost::own_menus(),
         io: render::loadio::LoadIo::new(std::path::PathBuf::from(sim::env_var!("GAMEDIR").unwrap_or("../run/game/bin".into())), render::loadio::HEAP_BASE, render::loadio::HEAP_SIZE) };
     let sim = host.sim.clone();
     // WIDE=<output w>,<output h>,<virtual w> (step4/WIDESCREEN.md): the drawing pass at a wider view
@@ -214,7 +241,7 @@ fn main() {
     // STAMPWATCH=<file> (DM 2026-12-15, pin move item 6): stamp-slot reader watch; turns the hooks on after the line above
     sim::stampwatch::arm();
     sim::sitehits::arm();   // SITEHITS=<file> SITEHITS_SITES=<tsv>: RT open-site hit counts (diagnostic, off by default)
-    if hfr2 && threaded { host.gl.rec_mode = true; }
+    if hfr2 && threaded || snap_join.is_some() { host.gl.rec_mode = true; }
     host.io.gen_pacer = true;
     host.io.gen_sound = sim::env_var!("NOSOUND").is_err();
     host.io.gen_sfx = host.io.gen_sound;   // module 5: the generated sound code (music)
@@ -359,6 +386,7 @@ fn main() {
         let dumps = dumps.clone();
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            if render::glhost::gives_up() { return; }   // a picture that could not be handed over: caught and said there
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let _ = std::fs::create_dir_all(&dumps);
             let p = dumps.join(format!("crash_{t}.log"));
@@ -538,6 +566,9 @@ fn main() {
     sim::stephash_port::finish();   // parity runner: flush the per-step hash stream
     render::menuhost::title_menu_write();   // a recording's <pad>.menu with the whole fed-input stream
     if !render::menuhost::title_events_ok() { eprintln!("[replay] FAILED: menu decisions differ from the recording's events; exit code 6"); std::process::exit(6); }
+    render::direct::report();
+    render::lists::report();
+    render::piecelog::finish();   // PIECELOG: its end record
     sim::taint::finish();   // TAINTCHECK: the last step's uses, the files flushed
     let stampwatch_collect_fail = sim::stampwatch::armed() && !sim::stampwatch::finish() && sim::stampwatch::collect();
     if sim::mem::MEM_HOOKS.load(std::sync::atomic::Ordering::Relaxed) { eprintln!("[callseq] CALL_SEQ/CALLS length mismatches: {}", sim::gen::CALLSEQ_MISMATCH.load(std::sync::atomic::Ordering::Relaxed)); }   // DM 2026-12-15: must be 0   // STAMPWATCH: summary file (the runner reads its last line)
@@ -559,6 +590,12 @@ fn main() {
         if let Some(l) = host.io.pad_lv.as_ref() { std::fs::write(format!("{p}.lv"), l).unwrap(); eprintln!("level sync {p}.lv: {} changes", l.len() / 8); }
     }
     let elapsed = started.elapsed();
+    if let Some(j) = snap_join.take() {
+        host.gl.sink = None;   // the writer ends with the last message
+        let (n, ok) = j.join().unwrap_or((0, false));
+        eprintln!("[snaprec] end: {n} snapshots, written {ok}");
+        if n == 0 || !ok { close_window(host); std::process::exit(7); }
+    }
     if let Some(c) = ctl_tx.as_ref() { let _ = c.send(Ctl::Quit); }
     if let Some(j) = render_join.take() { let _ = j.join(); }
     // "presents": calls that reached the swapchain, either thread (a blocking vsync present is one shown frame); "game
@@ -631,7 +668,7 @@ unsafe fn open_renderer(handles: retro_wgpu::present::WindowHandles, w: u32, h: 
     let mut errs = Vec::new();
     for b in backend_order(sim::env_var!("RENDERER").ok(), cfg!(windows)) {
         match unsafe { retro_gl11::render::GlRenderer::new_window(b, handles, w, h, vsync) } {
-            Ok(r) => { eprintln!("[renderer] {b:?}{}", if errs.is_empty() { String::new() } else { format!(" (fallback; failed: {})", errs.join("; ")) }); return r; }
+            Ok(mut r) => if let Err(e) = render::glhost::takes_pictures(&mut r) { errs.push(format!("{b:?}: {e}")); } else { eprintln!("[renderer] {b:?}{}", if errs.is_empty() { String::new() } else { format!(" (fallback; failed: {})", errs.join("; ")) }); return r; }
             Err(e) => errs.push(format!("{b:?}: {e}")),
         }
     }
@@ -719,7 +756,7 @@ fn render_thread(h: SendHandles, w: u32, hh: u32, slots: String, wide: Option<(u
     render::bigcores::pin("render thread");   // BBLIT big_cores (plan item 16)
     let mut gl = GlHost::new(&slots, Some(r)); gl.capture = false;
     let hs = Rc::new(RefCell::new(HostStep { step: 0, ticks: 0, music: None, load: None, voices: None }));
-    let mut host = RenderHost { inner: Host { pad: vec![], log: BTreeMap::new(), hs }, gl, sim: Rc::new(Sim {}),
+    let mut host = RenderHost { inner: Host { pad: vec![], log: BTreeMap::new(), hs }, gl, sim: Rc::new(Sim {}), menus: render::renderhost::own_menus(),
         io: render::loadio::LoadIo::new(std::path::PathBuf::from("."), render::loadio::HEAP_BASE, render::loadio::HEAP_SIZE) };
     host.io.wide = wide;
     host.io.win = Some((w, hh));

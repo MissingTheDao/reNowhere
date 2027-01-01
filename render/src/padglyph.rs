@@ -68,20 +68,20 @@ pub fn detect_set() -> u8 {
     }
 }
 
-fn active() -> bool {
-    sim::features::on(sim::features::Feature::ButtonIcons)
-        && (glyph_style() != 4 
-            || (GLYPH_STYLE.load(Relaxed) == 0 
-                && no_device_yet()
-                && pad_present()))
-}
+fn active() -> bool { sim::features::on(sim::features::Feature::ButtonIcons) && pad_in_use() }
+/// The prompts speak to a controller: one was used last, or one is connected and nothing was used yet. A style chosen in the settings decides by itself.
+pub fn pad_in_use() -> bool { glyph_style() != 4 || (GLYPH_STYLE.load(Relaxed) == 0 && no_device_yet() && pad_present()) }
 
 /// the icons laid out for key names: (glyph record address, button, glyph entry or 0, ms). The text restyle (menuhost::
 /// title_render_text) hands 0x44cfa0 only the non-letter records, moved down the buffer: remap() carries the marks along
 /// (with the record's glyph entry, checked at the draw). Marks live 250 ms (the text is laid out again every step).
 static MARKS: Mutex<Vec<(u32, u8, u32, u32)>> = Mutex::new(Vec::new());
-/// milliseconds since the first mark (the marks' age)
-fn now_ms() -> u32 { static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new(); T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u32 }
+/// milliseconds since the first mark (the marks' age); with a counted clock that one, read without moving it on: a mark's age is part of what
+/// the game lays out, and by the real clock two runs of the same inputs differed for a few steps
+fn now_ms() -> u32 {
+    if crate::sdlwin::vclock() { return crate::sdlwin::vclock_add(0).as_millis() as u32; }
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new(); T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u32
+}
 /// icons of the text pass being drawn (QUEUE) and of the last finished one (SHOWN, drawn every frame until the next pass:
 /// the game lays its text out once per step, the window shows many frames per step): (set, button, x0, y0, x1, y1) in
 /// game units

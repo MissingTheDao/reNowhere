@@ -63,6 +63,7 @@ ENV_SETTINGS = {
     'XDG_DATA_HOME', 'GAMEDIR', 'SAVES', 'RENOWHERE_GAME', 'RENOWHERE_HOME', 'RENOWHERE_SAVES', 'RENOWHERE_SRC',
     'RENOWHERE_NO_MENU', 'RENOWHERE_TEXDUMP', 'RENOWHERE_TEXCOLOUR', 'RENOWHERE_UPSCALE', 'TEXDUMP', 'TILE_CORE', 'SEAMCHECK',
     # launcher tests (the launcher's own test hooks)
+    'LAUNCHER_GALLERY', 'LAUNCHER_LANG', 'LAUNCHER_WINDOW', 'RENOWHERE_TEST_GAME',
     'LAUNCHER_AUTOPRESS', 'LAUNCHER_CANCEL_AFTER', 'LAUNCHER_PICK', 'LAUNCHER_PREFER', 'LAUNCHER_SEQ', 'LAUNCHER_SHOTS',
     'RENOWHERE_TEST_EU', 'RENOWHERE_TEST_EU_EXE', 'RENOWHERE_TEST_EU_GAME', 'RENOWHERE_TEST_HOME', 'RENOWHERE_TEST_ISO', 'RENOWHERE_TEST_PS1',
     'RENOWHERE_TEST_SRC',
@@ -73,7 +74,7 @@ ENV_SETTINGS = {
     # the perf harness's case folder (tests and captures; captures themselves are gated by FNCAP in DIAG)
     'FNCAP_DIR',
     # settings (renowhere.cfg and the launcher write them; feature toggles and their tuning values)
-    'A2C', 'ACTDIST', 'ANALOG', 'AUDIOLAT', 'AUDIORING', 'BBGPU', 'CAMSWAP', 'DECALS', 'DITHER', 'DUMPDIR', 'ENHANCE',
+    'A2C', 'ACTDIST', 'DRAW', 'MENU', 'RUMBLE', 'ANALOG', 'AUDIOLAT', 'AUDIORING', 'BBGPU', 'CAMSWAP', 'DECALS', 'DITHER', 'DUMPDIR', 'ENHANCE',
     'FADEIN', 'FIXSFX', 'FOG', 'FPS', 'FSR', 'FULLSCREEN', 'HAZE', 'HEAPSIZE', 'HFR', 'HFR2', 'HIRES', 'HUDASPECT',
     'HUDEDGES', 'JUMPBUF', 'MSAA', 'MUTE', 'NOSOUND', 'NOVSYNC', 'PADMAP', 'PERSP', 'PLAQUEDEPTH', 'PORTMENU', 'POSTAA',
     'PRESET', 'PS1BLEND', 'PS1LIGHT', 'PS1RES', 'QUADFIX', 'QUADSPLIT', 'RENDERER', 'RES', 'RSTICK', 'SECS', 'SHADOWACT',
@@ -145,7 +146,8 @@ def names_rule():
     words = [w.strip() for w in open(NAMES_FILE, encoding='utf-8') if w.strip() and not w.startswith('#')]
     def one(w):
         rx = re.escape(w).replace(r'\ ', r'[\s_-]*')
-        return (r'\b' if w[0].isalnum() else '') + rx + (r'\b' if w[-1].isalnum() else '')
+        # not \b: an underscore counts as part of a word there, and a function named after another game got through
+        return (r'(?<![A-Za-z0-9])' if w[0].isalnum() else '') + rx + (r'(?![A-Za-z0-9])' if w[-1].isalnum() else '')
     return re.compile('|'.join(one(w) for w in words), re.I)
 
 
@@ -162,8 +164,60 @@ def generated():
     return g
 
 
+# whatever lies there is the original's code, translated, whether the lists name it or not (0.5.0: 17 such files were missing in them)
+ALWAYS_GENERATED = ['sim/src/gen/fns/*', 'sim/src/gen/mod.rs', 'sim/src/gen/script.rs', 'sim/src/gen/stale.rs', '*/gen_*.rs', '*/x87gen.rs', '*/byaddr.*']
+# tests that hold the readable functions against the original's: they carry its code and tables and mean nothing without it. An empty
+# file stands in their place, so that the public tree still builds and its other tests run
+AGAINST_ORIGINAL = ['sim/src/game/twins*.rs', 'render/src/readable_*twins.rs']
+IN_THEIR_PLACE = '//! Tests against the original program; not part of the public tree.\n'
+
+
+# translated code is known by itself as well, not only by its name: what the tools write at the top of a file, and what a translated function
+# looks like. A file that bears such a mark and stands in no list stops the export. The files here say "generated" and hold nothing of the original
+BEARS_NO_ORIGINAL = ['render/src/delegate.rs', 'sim/src/perf/proxy.rs', 'sim/src/gen/selftest.rs', 'launcher/src/manifest.rs']
+TRANSLATED_HEAD = re.compile(r'^//[!/]? *(?:Generated\b|One module per generated function)', re.M)
+TRANSLATED_CODE = re.compile(r'^ *// c2rs (?:asm|notes?|stale)|\bmem\.[ui](?:8|16|32)\(0x[0-9a-f]+u32|^\s*0x[0-9a-f]{8} => Some\(\{ let r = ', re.M)
+TRANSLATED_FN = re.compile(r'\bfn [fs]_00[0-9a-f]{6}(?:_\w+)?\s*\(\s*(?:mem|m): &mut Mem, sim: &(?:mut )?Sim')
+
+
+def bears_original(rel, text):
+    """why this Rust file is taken for translated code, whatever its name; None: it is not"""
+    if not rel.endswith('.rs') or rel in BEARS_NO_ORIGINAL:
+        return None
+    if TRANSLATED_HEAD.search(text[:1500]):
+        return 'its first lines say that a tool made it'
+    m = TRANSLATED_FN.search(text) or TRANSLATED_CODE.search(text)
+    return 'translated code: %s' % m.group(0).strip()[:60] if m else None
+
+
+# the title's logo is traced on the player's computer; its pictures and outlines are never in the repository (render/src/titlelogo.rs has the sizes)
+LOGO_BYTES = {1224 * 288 * 4, 1632 * 384 * 4}
+
+
+def is_owners_logo(rel, size):
+    name = rel.lower()
+    return not name.endswith(('.rs', '.py')) and (re.search(r'title-?logo|(^|/)logo[-_.]', name) is not None or size in LOGO_BYTES)
+
+
+def content_check(gen):
+    """the marks are good only as long as they are found in every translated file there is"""
+    seen = missed = 0
+    for rel in tracked():
+        if rel.endswith('.rs') and reason(rel, gen) == 'generated' and os.path.getsize(os.path.join(PORT4, rel)):
+            seen += 1
+            if not bears_original('anywhere.rs', open(os.path.join(PORT4, rel), encoding='utf-8').read()):
+                missed += 1
+                print('translated, but without a known mark:', rel)
+    if missed or seen < 100:
+        sys.exit('the check by content knows %d of %d translated files; nothing exported' % (seen - missed, seen))
+
+
+def left_empty(rel):
+    return any(fnmatch.fnmatch(rel, p) for p in AGAINST_ORIGINAL)
+
+
 def reason(rel, gen):
-    if rel in gen:
+    if rel in gen or any(fnmatch.fnmatch(rel, p) for p in ALWAYS_GENERATED):
         return 'generated'
     if not any(fnmatch.fnmatch(rel, p) for p in PUBLIC):
         return 'not public'
@@ -220,6 +274,24 @@ GEN_IO_OPEN = re.compile(r"""open\([^()]*(?:\([^()]*\)[^()]*)*,\s*(['"])[wa]t?\+
 GEN_IO_SPLIT = re.compile(r"""\.r?split\(\s*['"]/['"](?:\s*,\s*1)?\s*\)\s*\[-1\]""")
 
 
+def text_writes(src):
+    """the lines of a script that write a text file without newline= and encoding=, however the call is written: over several lines, with
+    mode=, by a path's own open or write_text. Windows puts its own line ends into such a file, and the player's build refuses it"""
+    import ast
+    bad = []
+    for n in ast.walk(ast.parse(src)):
+        if not isinstance(n, ast.Call):
+            continue
+        name = n.func.id if isinstance(n.func, ast.Name) else n.func.attr if isinstance(n.func, ast.Attribute) else ''
+        with_ = {k.arg for k in n.keywords}
+        given = n.args[:2] + [k.value for k in n.keywords if k.arg == 'mode']
+        modes = [a.value for a in given if isinstance(a, ast.Constant) and isinstance(a.value, str) and re.fullmatch(r'[rt+]*[wax][t+]*|r[t]?\+[t]?', a.value)]
+        writes = name == 'write_text' or name in ('open', 'fdopen', 'NamedTemporaryFile', 'TemporaryFile') and modes
+        if writes and not {'newline', 'encoding'} <= with_:
+            bad.append(n.lineno)
+    return bad
+
+
 def gen_io_bad(line):
     """a text-mode output open without newline= and encoding=, or a hand split of a path on '/'"""
     return (any('newline=' not in m.group(2) or 'encoding=' not in m.group(2) for m in GEN_IO_OPEN.finditer(line))
@@ -251,6 +323,9 @@ def lint(outdir, files):
         if rel.startswith('tools/') and rel.endswith('.py'):
             # gen-io (DM 2026-12-07): tool output is the same bytes on every OS: every text-mode output open names
             # newline and encoding, and path labels go through genio.path_label (a hand split on '/' misses Windows paths)
+            script = open(os.path.join(outdir, 'port4', rel), encoding='utf-8').read()
+            for n in text_writes(script):
+                found['gen-io'].append((rel, n, script.split('\n')[n - 1].strip()[:120]))
             for n, line in enumerate(open(os.path.join(outdir, 'port4', rel), encoding='utf-8').read().split('\n'), 1):
                 if gen_io_bad(line):
                     found['gen-io'].append((rel, n, line.strip()[:120]))
@@ -289,7 +364,7 @@ def committed(keep):
 
 
 def main():
-    if len(sys.argv) < 2:
+    if len(sys.argv) < 2 or sys.argv[1].startswith('-'):   # a switch was once taken for the output folder
         sys.exit(__doc__)
     outdir, list_only = sys.argv[1], '--list' in sys.argv[2:]
     gen, keep, why = generated(), [], collections.Counter()
@@ -302,6 +377,14 @@ def main():
     if list_only:
         print('\n'.join(keep))
         return
+    content_check(gen)
+    logos = [rel for rel in keep if is_owners_logo(rel, os.path.getsize(os.path.join(PORT4, rel)))]
+    if logos:
+        sys.exit('pictures of the game\'s logo belong to its owners, nothing exported: ' + ', '.join(logos))
+    bad = [(rel, bears_original(rel, open(os.path.join(PORT4, rel), encoding='utf-8').read())) for rel in keep if rel.endswith('.rs') and not left_empty(rel)]
+    bad = [(rel, why) for rel, why in bad if why]
+    if bad:
+        sys.exit('translated code in files no list names:\n' + '\n'.join('  %s: %s' % b for b in bad))
     d = committed(set(keep))
     if d and '--allow-dirty' not in sys.argv[2:]:
         sys.exit('uncommitted changes in exported files (commit first): ' + ', '.join(d[:10]))
@@ -310,7 +393,10 @@ def main():
     for rel in keep:
         dst = os.path.join(outdir, 'port4', rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copy2(os.path.join(PORT4, rel), dst)
+        if left_empty(rel):
+            open(dst, 'w', encoding='utf-8', newline='\n').write(IN_THEIR_PLACE)
+        else:
+            shutil.copy2(os.path.join(PORT4, rel), dst)
     # tree manifest: tools/build_game.py checks it before a build (a damaged or edited tree stops early)
     import hashlib
     rows = ['%s  %s' % (hashlib.sha256(open(os.path.join(outdir, 'port4', r), 'rb').read()).hexdigest(), r) for r in sorted(keep)]
@@ -320,6 +406,7 @@ def main():
         rb = sys.argv[sys.argv.index('--release-bin') + 1]
         found['release-bin'].extend(release_bin(rb, diag_names(os.path.join(outdir, 'port4'))))
         found = collections.defaultdict(list, {k: v for k, v in found.items() if v})
+    print('left empty (tests against the original): %d' % sum(map(left_empty, keep)))
     print('exported %d files; excluded: %s' % (len(keep), ', '.join('%s %d' % kv for kv in sorted(why.items()))))
     print('lint: ' + (', '.join('%s %d' % (k, len(v)) for k, v in sorted(found.items())) or 'clean'))
     per_file = collections.Counter()

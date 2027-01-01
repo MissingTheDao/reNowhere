@@ -94,6 +94,7 @@ pub struct BbDraw {
     program: Option<rw::ProgramId>,
     vbuf: Option<rw::BufferId>,
     ibuf: Option<rw::BufferId>,
+    logo: Option<Logo>,
     sky: Option<(rw::TextureId, (u32, u32))>,
     /// the sky copy's levels 1..6 (BBLIT's mips of it)
     mips: Vec<(rw::TextureId, (u32, u32))>,
@@ -107,7 +108,87 @@ pub struct BbDraw {
 /// one mappable buffer of the haze row read: state 0 free, 1 mapping, 2 mapped (ready), 3 failed
 struct HzSlot { buf: wgpu::Buffer, state: std::sync::Arc<std::sync::atomic::AtomicU8>, gen: u32, seq: u64, w: u32 }
 
+/// Where the world is drawn in a picture of this size (a GL viewport), and how much wider its x has to be, for faces and for billboards.
+fn world_view(b: &Snapshot, size: (u32, u32)) -> ([i32; 4], f64, f64) {
+    let (cw, ch) = (size.0 as i32, size.1 as i32);
+    let (mut vh, mut vw) = (ch, ch * 4 / 3);
+    if vw > cw { vw = cw; vh = cw * 3 / 4; }
+    let fcull = if b.fcull > 0.0 { b.fcull } else { 1.0 };
+    if fcull >= 1.0 { return ([(cw - vw) / 2, (ch - vh) / 2, vw, vh], 1.0, 1.0); }
+    let hud_k = vw as f64 / cw as f64;
+    // BBLIT's NDC are those of the engine's 4:3 ortho; ours has a wide ortho (the engine's view widened for Hor+), so the
+    // same engine x is k_ortho times smaller in NDC: BBLIT's x scales times k_ortho give the same picture
+    let k_ortho = b.prims.iter().find(|p| crate::bbgpu::is_world(&b.verts[p.first as usize]))
+        .map(|p| { let o = &b.states[p.state as usize].ortho; (o[1] - o[0]) / ((o[3] - o[2]) * 4.0 / 3.0) }).filter(|k| *k > 0.0).unwrap_or(1.0);
+    ([0, (ch - vh) / 2, cw, vh], hud_k * k_ortho / fcull, hud_k * k_ortho)
+}
+
+/// The title's logo is put on whole pixels; returned is the size its picture must have (None: no logo of ours in this picture).
+/// While it moves it stays where it is.
+pub fn logo_on_pixels(b: &Snapshot, up: &mut Upload, size: (u32, u32)) -> Option<(u32, u32)> {
+    let (vp, xs, _) = world_view(b, size);
+    let all: Vec<usize> = b.prims.iter().filter(|p| { let st = &b.states[p.state as usize]; st.caps & CAP_TEXTURE != 0 && crate::glhost::is_logo_tex(st.tex) && crate::bbgpu::is_world(&b.verts[p.first as usize]) })
+        .flat_map(|p| p.first as usize..p.first as usize + p.nverts as usize).collect();
+    // the shader's place of a face: both of its factors for the depth cancel each other out
+    let pixel = |n: &[f32; 3]| [(n[0] as f64 * xs + 1.0) * 0.5 * vp[2] as f64, (n[1] as f64 + 1.0) * 0.5 * vp[3] as f64];
+    let corners: Vec<_> = all.iter().map(|&i| (pixel(&up.verts[i].pb), [up.verts[i].uv[0], up.verts[i].uv[1]])).collect();
+    let place = crate::titlelogo::Place::of(&corners)?;
+    let moves = all.iter().any(|&i| { let (a, b) = (pixel(&up.verts[i].pa), pixel(&up.verts[i].pb)); (a[0] - b[0]).abs() > 0.05 || (a[1] - b[1]).abs() > 0.05 });
+    if !moves {
+        for &i in &all {
+            let g = &mut up.verts[i];
+            let Some(at) = place.on_pixels([g.uv[0], g.uv[1]]) else { break };
+            let n = [((at[0] * 2.0 / vp[2] as f64 - 1.0) / xs) as f32, (at[1] * 2.0 / vp[3] as f64 - 1.0) as f32];
+            (g.pa[0], g.pa[1], g.pb[0], g.pb[1]) = (n[0], n[1], n[0], n[1]);
+        }
+    }
+    Some(place.size())
+}
+
+/// SHRINKLOG=1 (diagnostics): every texture of this picture that is drawn at less than 0.7 of its size, once per size: the card leaves points out then
+pub fn shrink_log(b: &Snapshot, up: &Upload, size: (u32, u32), texture_size: &dyn Fn(u32) -> Option<(u32, u32)>) {
+    thread_local! { static SEEN: std::cell::RefCell<std::collections::HashSet<(u32, u32, u32)>> = Default::default(); }
+    let (vp, xs, _) = world_view(b, size);
+    let mut least = std::collections::BTreeMap::<u32, (f64, f64, (u32, u32))>::new();
+    for p in &b.prims {
+        let st = &b.states[p.state as usize];
+        if st.caps & CAP_TEXTURE == 0 { continue; }
+        let Some((w, h)) = texture_size(st.tex) else { continue };
+        let x = if crate::bbgpu::is_world(&b.verts[p.first as usize]) { xs * vp[2] as f64 } else { (size.1 * 4 / 3).min(size.0) as f64 };
+        let at = |k: usize| { let g = &up.verts[p.first as usize + k % p.nverts as usize]; ([g.pb[0] as f64 * 0.5 * x, g.pb[1] as f64 * 0.5 * vp[3] as f64], [g.uv[0] as f64 * w as f64, g.uv[1] as f64 * h as f64]) };
+        for k in 0..p.nverts as usize {
+            let ((a, ta), (b, tb)) = (at(k), at(k + 1));
+            let (pixels, points) = ((a[0] - b[0]).hypot(a[1] - b[1]), (ta[0] - tb[0]).hypot(ta[1] - tb[1]));
+            if points < 4.0 || pixels < 4.0 { continue; }
+            if pixels / points < least.get(&st.tex).map_or(0.7, |l| l.0) { least.insert(st.tex, (pixels / points, pixels, (w, h))); }
+        }
+    }
+    for (t, (part, pixels, (w, h))) in least {
+        if SEEN.with(|s| s.borrow_mut().insert((t, size.1, (part * 20.0) as u32))) { eprintln!("[shrink] {}x{} level {:?} tex {t} {w}x{h} at {part:.2}, {pixels:.0} pixels{}", size.0, size.1, b.level, if crate::glhost::is_logo_tex(t) { " (logo: made for its size)" } else { "" }); }
+    }
+}
+
+/// The title's logo as it is on the card: for which size, and from which picture.
+struct Logo { texture: rw::TextureId, size: (u32, u32), from: std::sync::Arc<crate::titlelogo::Master> }
+
 impl BbDraw {
+    /// The picture of the logo in this size. It is made only when the size or the language is another one.
+    pub fn logo_for(&mut self, gpu: &rw::Gpu, r: &mut rw::Renderer, size: Option<(u32, u32)>) {
+        let (Some(size), Some(from)) = (size, crate::titlelogo::master()) else {
+            if let Some(old) = self.logo.take() { r.destroy_texture(old.texture); }
+            return;
+        };
+        if self.logo.as_ref().is_some_and(|l| l.size == size && std::sync::Arc::ptr_eq(&l.from, &from)) { return; }
+        let picture = crate::titlelogo::shrunk(&from, size);
+        match r.upload_texture(gpu, size.0, size.1, rw::TexFormat::Rgba8, &[&picture], None, false) {
+            Ok(texture) => {
+                eprintln!("[titlelogo] on the screen {} x {}", size.0, size.1);
+                if let Some(old) = self.logo.replace(Logo { texture, size, from }) { r.destroy_texture(old.texture); }
+            }
+            Err(e) => eprintln!("[titlelogo] {} x {}: {e}", size.0, size.1),
+        }
+    }
+
     /// once per pair: the buffers (BBLIT gpu_upload's BufferData)
     pub fn upload(&mut self, gpu: &rw::Gpu, r: &mut rw::Renderer, up: &Upload) {
         if self.program.is_none() {
@@ -133,7 +214,6 @@ impl BbDraw {
         if vw > cw { vw = cw; vh = cw * 3 / 4; }
         let vp43 = [(cw - vw) / 2, (ch - vh) / 2, vw, vh];
         let vpwide = [0, (ch - vh) / 2, cw, vh];
-        let hud_k = vw as f64 / cw as f64;
         let fcull = if fi.b.fcull > 0.0 { fi.b.fcull } else { 1.0 };
         // SNAPSUM=<build> (diagnostics): that build's primitives per tag and the world objects with their primitive counts
         // TAGSAT=<build>,... (diagnostics): primitives per BBLIT tag at those builds (BBLIT TAGS comparison)
@@ -168,12 +248,7 @@ impl BbDraw {
                 }
             }
         }
-        // BBLIT's NDC are those of the engine's 4:3 ortho; ours has a wide ortho (the engine's view widened for Hor+), so the
-        // same engine x is k_ortho times smaller in NDC: BBLIT's x scales times k_ortho give the same picture
-        let k_ortho = fi.b.prims.iter().find(|p| crate::bbgpu::is_world(&fi.b.verts[p.first as usize]))
-            .map(|p| { let o = &fi.b.states[p.state as usize].ortho; (o[1] - o[0]) / ((o[3] - o[2]) * 4.0 / 3.0) }).filter(|k| *k > 0.0).unwrap_or(1.0);
-        let (world_xscale, bb_xscale) = if fcull < 1.0 { (hud_k * k_ortho / fcull, hud_k * k_ortho) } else { (1.0, 1.0) };
-        let world_vp = if fcull < 1.0 { vpwide } else { vp43 };
+        let (world_vp, world_xscale, bb_xscale) = world_view(fi.b, fi.size);
         if sim::env_var!("BBGPULOG").is_ok() { thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } if N.with(|n| { n.set(n.get() + 1); n.get() % 300 == 1 }) {
             let o = fi.b.prims.iter().find(|p| crate::bbgpu::is_world(&fi.b.verts[p.first as usize])).map(|p| fi.b.states[p.state as usize].ortho);
             eprintln!("[bbgpu] fog_d {} level {:?} size {:?} fcull {fcull:.3} xs {world_xscale:.3} vp43 {vp43:?} wide {vpwide:?} world ortho {o:?} cmds {:?}", fi.b.fog_d, fi.b.level, fi.size, fi.up.cmds.iter().map(|c| c.len()).collect::<Vec<_>>());
@@ -183,7 +258,7 @@ impl BbDraw {
             gdepth: sim::features::on(sim::features::Feature::GroundDepth) as i32,
             alpha: fi.alpha.clamp(0.0, ALPHA_MAX) as f32, xs_world: world_xscale as f32, xs_bb: bb_xscale as f32,
             fogs: if fog_d > 0.0 { 10 } else { fi.cfg.fog_sharp }, gain: fi.cfg.ps1_gain as f32 / 10.0, stp: fi.cfg.ps1_stp,
-            light: fi.cfg.ps1_light as f32 / 10.0, centroid: fi.cfg.uv_centroid, fadek: 1.0 / FADE_TICKS, szk: 1.0,
+            light: crate::lettering::scene_light(fi.b.level, fi.cfg.ps1_light as f32 / 10.0), centroid: fi.cfg.uv_centroid, fadek: 1.0 / FADE_TICKS, szk: 1.0,
             fog_d: 0.0, fog_s: fi.cfg.fog_start as f32 / 100.0, fbh: ch as f32, ..Default::default()
         };
         let stencil_ok = true;
@@ -270,7 +345,7 @@ impl BbDraw {
                 wide_now = c.wide as i32;
             }
             let tex = if st.caps & CAP_TEXTURE != 0 && st.tex != 0 {
-                (fi.tex)(crate::glhost::RAW_TEX | st.tex).or_else(|| (fi.tex)(st.tex))
+                self.logo.as_ref().filter(|_| crate::glhost::is_logo_tex(st.tex)).map(|l| l.texture).or_else(|| (fi.tex)(crate::glhost::RAW_TEX | st.tex)).or_else(|| (fi.tex)(st.tex))
             } else { None };
             // the title's menu panel (2026-11-27): hidden under the port menu (two frames otherwise),
             // and drawn over the scene as glhost's path does since 2026-11-25 (the attic's geometry cut its left side)
@@ -578,5 +653,59 @@ mod room_depth_tests {
         for (l, f, t) in [(3, 0x207, false), (3, 0x207, true), (3, 0x203, true), (2, 0x203, false), (2, 0x207, false)] {
             assert_eq!(room_depth_state(l, f, t), off, "list {l} func {f:#x} translucent {t}");
         }
+    }
+}
+
+#[cfg(test)]
+mod logo_tests {
+    use super::*;
+    use crate::bbgpu::{FadeIn, Lists, UploadIn, TAG_ACTOR};
+    use crate::bbsnap::{BbPrim, BbState, BbVert};
+
+    /// A wide picture with the logo in two pieces; `turn` lifts its right end.
+    fn title(tex: u32, turn: f32) -> Snapshot {
+        let corner = |u: f32, v: f32| BbVert { x: -170.3 + 280.7 * u, y: 40.2 + 66.1 * v + turn * u, z: -2000.0, tag: TAG_ACTOR, obj: 5, u, v, rgba: 0xffff_ffff, ..Default::default() };
+        let piece = |a: f32, b: f32| [corner(a, 0.1), corner(b, 0.1), corner(b, 0.9), corner(a, 0.9)];
+        Snapshot { verts: [piece(0.01, 0.7), piece(0.7, 0.99)].concat(), prims: vec![BbPrim { first: 0, state: 0, nverts: 4 }, BbPrim { first: 4, state: 0, nverts: 4 }], fcull: 0.75,
+                   states: vec![BbState { caps: CAP_TEXTURE, tex, ortho: [-341.5, 341.5, -192.0, 192.0, 0.0, 65536.0], ..Default::default() }], ..Default::default() }
+    }
+
+    fn built(b: &Snapshot, moved: f32) -> Upload {
+        let pair = |i: usize| { let v = &b.verts[i]; ((moved != 0.0).then_some([v.x - moved, v.y, v.z]), [v.x, v.y, v.z]) };
+        let vm = |_: u32| -1i8;
+        let inp = UploadIn { pair: &pair, ka: None, kb: None, cam_cut: true, ghost_on: false, trans_mode: 1, fade_in: false, title_logo: 85, hud_k: 0.75, frame: 1.0, variant_mode: &vm, stream: false };
+        let mut up = Upload::default();
+        Lists::new().build(None, b, &FadeIn::default(), &inp, &mut up);
+        up
+    }
+
+    #[test]
+    fn the_logo_lies_on_whole_pixels() {
+        const T: u32 = 0xf00d_0002;
+        crate::glhost::mark_logo_tex(T, true);
+        let still = title(T, 0.0);
+        for size in [(1920, 1080), (1920, 1200), (3440, 1440), (1280, 1024)] {
+            let (was, mut up) = (built(&still, 0.0), built(&still, 0.0));
+            let (w, h) = logo_on_pixels(&still, &mut up, size).unwrap();
+            let (vp, xs, _) = world_view(&still, size);
+            let at = |up: &Upload, i: usize| [(up.verts[i].pb[0] as f64 * xs + 1.0) * 0.5 * vp[2] as f64, (up.verts[i].pb[1] as f64 + 1.0) * 0.5 * vp[3] as f64];
+            for i in 0..8 {
+                let (now, old, uv) = (at(&up, i), at(&was, i), up.verts[i].uv);
+                let first = [now[0] - uv[0] as f64 * w as f64, now[1] - uv[1] as f64 * h as f64];
+                assert!(first.iter().all(|f| (f - f.round()).abs() < 0.01), "{size:?}: {first:?}");
+                assert!((0..2).all(|k| (now[k] - old[k]).abs() < 1.01), "{size:?}: {old:?} {now:?}");
+                assert_eq!((up.verts[i].pa, up.verts[i].pb[2]), (up.verts[i].pb, was.verts[i].pb[2]));
+            }
+        }
+        // while it moves, and tilted, it keeps its place but has a size
+        for (b, moved) in [(&still, 3.0), (&title(T, 9.0), 0.0)] {
+            let (was, mut up) = (built(b, moved), built(b, moved));
+            assert!(logo_on_pixels(b, &mut up, (1920, 1080)).is_some());
+            assert_eq!(up.verts, was.verts);
+        }
+        // another texture is not touched
+        let mut up = built(&title(T + 1, 0.0), 0.0);
+        assert_eq!(logo_on_pixels(&title(T + 1, 0.0), &mut up, (1920, 1080)), None);
+        crate::glhost::mark_logo_tex(T, false);
     }
 }

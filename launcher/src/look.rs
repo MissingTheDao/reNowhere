@@ -8,7 +8,9 @@ use std::io;
 pub const KEY: &str = "look";
 const ASK: &str = "ask";
 pub const QUESTION: &str = "How do you want to play?";
-pub const TEXT: &str = "Modern: widescreen, sharp and smooth on today's screens, with new menus and many of the game's bugs fixed.\nOriginal: the game as it came on the disc in 1999, with its own picture, menus and bugs.\nYou can change this later in Settings: it is the first line, Preset.";
+pub const MODERN: &str = "Widescreen, sharp and smooth on today's screens, with new menus and many of the game's bugs fixed.";
+pub const ORIGINAL: &str = "The game as it came on the disc in 1999, with its own picture, menus and bugs.";
+pub const LATER: &str = "You can change this later in Settings, first line: Preset.";
 
 /// settings or saved games are there: someone has played here
 fn played(paths: &Paths) -> bool {
@@ -22,7 +24,7 @@ pub fn asks(paths: &Paths) -> bool {
 }
 /// the question is on screen: the setup behind it is finished, only the answer is missing
 pub fn open(cfg: &mut Cfg) { cfg.set("setup", "done"); cfg.set(KEY, ASK); }
-fn file(modern: bool) -> String { format!("cfg_version=2\nsettings_version=5\npreset={}\n", if modern { "modern" } else { "original" }) }
+fn file(modern: bool) -> String { format!("cfg_version=2\nsettings_version=6\npreset={}\n", if modern { "modern" } else { "original" }) }
 /// writes the answer; a settings file that is there stays as it is
 pub fn answer(paths: &Paths, modern: bool) -> io::Result<()> {
     let f = paths.saves.join("renowhere.cfg");
@@ -44,7 +46,7 @@ mod tests {
         let r = std::env::temp_dir().join(format!("renowhere-look-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&r);
         std::fs::create_dir_all(r.join("saves")).unwrap();
-        Paths { game_bin: r.join("run/game/bin"), work: r.join("work"), cfg: r.join("launcher.cfg"), art: r.join("art"), texpack: r.join("texpack"), saves: r.join("saves"), root: r }
+        Paths { game_bin: r.join("run/game/bin"), work: r.join("work"), cfg: r.join("launcher.cfg"), texpack: r.join("texpack"), saves: r.join("saves"), root: r }
     }
     fn set(p: &Paths, k: &str, v: &str) { let mut c = Cfg::load(&p.cfg); c.set(k, v); c.save(&p.cfg).unwrap(); }
     #[test]

@@ -312,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn time_busters_header_has_one_more_word() {
+    fn the_newer_header_has_one_more_word() {
         // version 0, extra 250000, n = 1, entry {kind 7, size 16, alloc 0x800}; one chunk of 0x800 bytes after the header
         let mut data = vec![0u8; SECTOR + 0x800];
         data[4..8].copy_from_slice(&250000u32.to_le_bytes());

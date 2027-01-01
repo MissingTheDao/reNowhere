@@ -14,7 +14,9 @@ pub static LEVEL_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// one step's staged picture copy for the in-between frames (stage 3: sent to the render thread)
 /// the camera position and target words (0x40ceb0 reads them; high frame rate blends them)
 fn cam6(m: &Mem) -> [i32; 6] { std::array::from_fn(|k| m.i32(0x4b38c0 + 4 * k as u32)) }
-pub struct RenderHost { pub inner: sim::gatehost::Host, pub gl: GlHost, pub sim: Rc<Sim>, pub io: crate::loadio::LoadIo }
+pub struct RenderHost { pub inner: sim::gatehost::Host, pub gl: GlHost, pub sim: Rc<Sim>, pub io: crate::loadio::LoadIo, pub menus: Option<sim::game::menus::Menus> }
+/// The menus are `game::menus`. Hidden switch MENU=old: the things of the level, as in the original. Read once, when the program starts.
+pub fn own_menus() -> Option<sim::game::menus::Menus> { (sim::env_var!("MENU").as_deref() != Ok("old")).then(Default::default) }
 /// 0x40e790's OpenGL back end: table slot -> function (the decompile, 0x40e790 lines 143-164).
 pub const BACKEND: &[(u32, u32)] = &[(0x4b1a70, 0x4124b0), (0x4b1a90, 0x40d440), (0x4b1a94, 0x41f800), (0x7c624c, 0x40a6c0),
     (0x7c6250, 0x40b130), (0x4b1a5c, 0x40b980), (0x4b1a60, 0x40be10), (0x4b1a64, 0x40c5e0), (0x4b1a68, 0x40c850),
@@ -22,24 +24,8 @@ pub const BACKEND: &[(u32, u32)] = &[(0x4b1a70, 0x4124b0), (0x4b1a90, 0x40d440),
     (0x4b1a84, 0x413b40), (0x4b1a88, 0x413e40), (0x4b1a98, 0x40f8f0), (0x4b1a9c, 0x40efb0), (0x4b1aa0, 0x40f510),
     (0x4b1aa4, 0x40fa90), (0x7c961c, 0x411330), (0x7c9618, 0x411350)];
 thread_local! { pub static SNAPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; static FRAMES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
-thread_local! { static DD_B: std::cell::Cell<i32> = const { std::cell::Cell::new(0) }; }
 /// BBLIT draw_dist (lateinit.c default 200 %; valid 50..400)
 pub const DRAW_DIST: i32 = 200;
-/// BBLIT room_depth (lateinit.c default 3)
-const ROOM_DEPTH: i32 = 3;
-/// BBLIT probe.c count_sort_entries: the entries of the engine's per-texture sort lists (tri lists +0 / +8 linked at
-/// +0xc, quad lists +4 / +0xc at +0x10, for the textures drawn this frame)
-fn sort_entries(m: &Mem) -> u32 {
-    let len = |head: u32, link: u32| { let (mut n, mut p) = (0u32, m.u32(head)); while p != 0 && p & 3 == 0 && n < 20000 { n += 1; p = m.u32(p + link); } n };
-    let tmax = m.u32(0x4b1c90).min(0x7cf);
-    let mut n = 0;
-    for t in 1..=tmax {
-        let ot = 0x4e7dc0 + 16 * t;
-        if m.u16(0x621620 + 2 * t) == 1 { n += len(ot + 8, 0xc) + len(ot + 0xc, 0x10); }
-        if m.u16(0x622600 + 2 * t) == 1 && m.u8(0x52fd69 + 48 * t) != 0 { n += len(ot, 0xc) + len(ot + 4, 0x10); }
-    }
-    n
-}
 /// STALL marks (BBLIT probe.c): the pacer's exit and the repaint's start / end, ns on sim::gen::mark_ns
 pub static C80: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static C81: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -211,11 +197,8 @@ impl RenderHost {
             HOLDING.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         C80.store(sim::gen::mark_ns(), std::sync::atomic::Ordering::Relaxed);
-        // BBLIT probe.c c8_draw: the engine's fill before the draw (vertex pool index, arena use, sort entries when the draw
-        // runs), read by the next build's room-depth backoff (fog.c ft_yg_build_begin G4)
         let gate = mem.u32(0x4b1d00) == 0 && mem.i32(0x4e5e40) > 0;
-        let arena = mem.u32(0x4e5e44); let cur = mem.u32(0x4efb8c);
-        self.io.g4_last = (mem.u32(0x623654), if arena != 0 && cur >= arena && cur <= arena + 1_000_000 { cur - arena } else { 0 }, if gate { sort_entries(mem) } else { 0 });
+        sim::game::picture::crowding::note(mem);
         // BBLIT c8_draw: ours = gate (bb_render_ready: our renderer is up); decides snapshot vs the game's own frame
         self.gl.ours = gate;
         FIRST_START.store(mem.u8(0x4b1a31) != 0, std::sync::atomic::Ordering::Relaxed);
@@ -240,52 +223,69 @@ impl RenderHost {
         }
         self.gl.call(mem, 0x7c9490, &[0]);
     }
-    /// out.draw_dist (0x40cc80's entry, make_0040cc80.py): the zone draw distance b passes unchanged (BBLIT scales the
-    /// computed range afterwards, r_fog_post); remembered for r_fog_post's 0xfffc test
-    pub fn r_draw_dist(&mut self, m: &mut Mem, d: i32) -> i32 {
-        DD_B.with(|c| c.set(d));   // r_fog_post: BBLIT leaves the b = 0xfffc call (3D HUD / backdrop) as it is
-        // DDLOG=1 (diagnostics): how often the former input-side clamp (b scaled x2 + K u, capped 0xffff) would have fired
-        if sim::env_var!("DDLOG").is_ok() && d != 0xfffc { let fd = m.i32(0x9ca83c); let ku = if (0..=2).contains(&fd) { ((9 * fd) >> 1) as f64 * m.u16(0x4b38a0) as f64 } else { 0.0 };
-            if 2.0 * (d as f64 + ku) - ku > 65535.0 { thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } let n = N.with(|c| { c.set(c.get() + 1); c.get() }); if n % 300 == 1 { eprintln!("[dd] old 0xffff clamp would fire ({n} calls)"); } } }
-        d
-    }
-    /// out.cull_guard (make_0040fe90.py / make_00411b10.py): kind 0 the stored x bound, 1 / 2 the stored vertical clip half
-    /// (rooms / parts), 3 / 4 the portal test's x / y bound; BBLIT values while widescreen is on, else the original
-    pub fn r_cull_guard(&mut self, m: &mut Mem, kind: i32, v: u32) -> u32 {
-        // BBLIT fog.c ft_yg_build_begin (M5b, plan item 7), while its renderer draws (widescreen on): the engine's vertical
-        // clip height for rooms and parts is h (1 + v_guard) (v_guard 30; kinds 1 and 2 store its half), the portal test's
-        // bounds are x and y half-sizes (1 + portal_guard) (portal_guard 100; kinds 3 and 4); the stored x bound stays stock
-        if !self.hor_on() { return v; }
-        match kind {
-            1 | 2 => ((m.u16(0x4efb4e) as u32 * 130 / 100).min(0xffff)) >> 1,
-            3 | 4 => v.saturating_mul(200) / 100,
-            _ => v,
+    /// out.corners_made: the marks `r_indirect` puts on a writer's corners, for makers that say themselves what they made. The numbers of
+    /// the makers are the tags of the renderer.
+    pub fn r_corners_made(&mut self, m: &mut Mem, first: u32, end: u32, maker: u32, thing: u32, source: u32) {
+        let flags = if thing != 0 { sim::mem::actor_fl(m, thing) } else { 0 };
+        let mut local = 0u16;
+        let (key, kind) = match maker {
+            1 => (source & !3, 0),
+            3 => (source, 1 | flags),
+            4 => (thing & !3 | 1, 2),
+            5 => (source & !3 | 3, 3),
+            6 => {
+                // the pictures of one thing are told apart by their number in this frame
+                thread_local! { static COUNT: std::cell::RefCell<(u32, std::collections::HashMap<u32, u16>)> = Default::default(); }
+                let (key, now) = (thing & !3 | 2, self.gl.swaps);
+                local = COUNT.with(|c| {
+                    let mut c = c.borrow_mut();
+                    if c.0 != now { *c = (now, Default::default()); }
+                    let n = c.1.entry(key).or_insert(0);
+                    *n += 1;
+                    (*n - 1) << 4
+                });
+                (key, flags)
+            }
+            _ => (0, 0),
+        };
+        let store = self.gl.pool_tag.len();
+        for i in (first as usize).min(store)..(end as usize).min(store) {
+            self.gl.pool_tag[i] = maker as u8;
+            if key == 0 { continue; }
+            self.gl.pool_obj[i] = key;
+            self.gl.pool_local[i] = local.wrapping_add((i - first as usize) as u16);
+            if let Some(k) = self.gl.pool_kind.get_mut(i) { *k = kind; }
         }
     }
-    /// out.quad_cull (make_0040fdc0.py): the rplay enhancement switch
-    pub fn r_quad_cull(&mut self, _m: &mut Mem) -> i32 { self.io.quad_fix as i32 }
-    /// out.room_depth (make_0040fe90.py, BBLIT P-FT2): zones up to this many levels beyond their portal limit are drawn while
-    /// widescreen and Draw distance are on (BBLIT room_depth 3 with the G4 backoff, r_begin_build); 0 = the original's
-    /// portal limit (player report P2, 2026-12-05: keyed on widescreen alone, Draw distance off still drew the far rooms)
-    pub fn r_room_depth(&mut self, _m: &mut Mem) -> i32 { if self.far_rooms() { self.io.g4_eff.0 } else { 0 } }
-    /// the rooms beyond the original's portal limit are drawn (room_depth / room_mask): widescreen and the Draw distance toggle
-    fn far_rooms(&self) -> bool { self.hor_on() && sim::features::on(sim::features::Feature::DrawDistance) }
-    /// out.pad_post (make_004065e0.py, after the pad parse 0x4491c0 at call site 0x40660b; BBLIT-Remaster input.c n1_post jump
-    /// buffer, jump_buf = 4 ticks, parity row 12): a jump press up to JUMPBUF ticks before the player can jump still jumps.
-    /// The press tick sets the bit itself; the next JUMPBUF-1 ticks OR the jump bit (remap word gd+0x34) into the held
-    /// words gd+0x0a and gd+0x3e until the player's state +0x17c enters a jump state (7, 9, 8, 26, 72, 78). Reset on a
-    /// player change and whenever the game does not drive the player (pause, menu, load, demo). The press edge is read
-    /// from the game's raw word gd+0x10 (pad and keyboard; BBLIT reads the XInput button).
-    /// out.act_limit / act_last (make_00447d40.py, BBLIT M5-AR): render/src/actdist.rs
-    pub fn r_act_limit(&mut self, m: &mut Mem, dist: i32, actor: i32) -> i32 { crate::actdist::limit(m, dist, actor as u32) }
-    pub fn r_act_last(&mut self, _m: &mut Mem, _actor: i32) -> i32 { crate::actdist::last() }
-    /// out.quad_split (render_gen.sh, BBLIT R2' no_quad_split): in widescreen the engine's quad split is off (whole quads);
-    /// QUADSPLIT=1 = the original
-    pub fn r_quad_split(&mut self, _m: &mut Mem) -> u32 { if self.io.wide.is_some() && sim::env_var!("QUADSPLIT").as_deref() != Ok("1") { 0 } else { 2 } }
-    /// out.part_pool (make_0042e7a0.py): BBLIT's larger part pool in the playable build
-    pub fn r_part_pool(&mut self, m: &mut Mem) { if sim::features::on(sim::features::Feature::PartPool) && crate::sdlwin::active() { crate::actdist::part_pool_extend(m); } }
+    /// Tells the game's code what the settings want of it: before a level is loaded, before a step and before a picture.
+    pub fn tell_better(&self) {
+        use sim::game::better::{self, Better, Wide};
+        let far = sim::features::on(sim::features::Feature::DrawDistance);
+        let wide = self.io.wide.map(|(w, h, _)| Wide::new((w, h), self.io.win.unwrap_or((w, h)), self.io.hud_edges.is_some()));
+        // Things from farther away only while somebody plays or a play is repeated, not for a single picture.
+        let is_played = crate::sdlwin::active();
+        let from = sim::env_var!("ACTDIST").ok().and_then(|v| v.parse().ok()).filter(|p| (100..=400).contains(p)).unwrap_or(100);
+        better::set(Better {
+            wide,
+            far_rooms: wide.is_some() && far,
+            sight: if far { DRAW_DIST } else { 100 },
+            fog_by_dots: sim::env_var!("FOG") == Ok("1"),
+            whole_faces: wide.is_some() && sim::env_var!("QUADSPLIT") != Ok("1"),
+            both_halves: self.io.quad_fix,
+            things_from: if is_played && sim::features::on(sim::features::Feature::WiderActivation) { from } else { 100 },
+            jump_waits: if is_played { sim::env_var!("JUMPBUF").ok().and_then(|v| v.parse().ok()).unwrap_or(0).clamp(0, 10) } else { 0 },
+            sound_fixes: sim::features::on(sim::features::Feature::SoundFixes),
+            sides_follow: sim::features::on(sim::features::Feature::SoundSides),
+            loud_as_near: sim::features::on(sim::features::Feature::SoundLevels),
+            music_plays_on: sim::features::on(sim::features::Feature::MusicPlaysOn),
+            pause_only_darkens: sim::features::on(sim::features::Feature::PauseDarkens),
+            no_strays: sim::features::on(sim::features::Feature::NoStrays),
+            more_parts: is_played && from > 100 && sim::features::on(sim::features::Feature::PartPool),
+        });
+    }
     /// BBLIT on_levelload (probe.c 522, the pre-detour at 0x42e7a0's entry): lvl_index++ = level_gen (audit M11)
     pub fn r_level_entry(&mut self, m: &mut Mem) {
+        self.tell_better();   // the loader already sets the distance and the stores
         crate::langscreen::at_level_entry(self, m);   // the Europe edition's language screen, before the first level
         // R1: a load starts without a loading picture; one drawn in this load arms the hold again (advisor: no stale
         // first-frame time from a load whose hold returned early)
@@ -301,10 +301,14 @@ impl RenderHost {
         LEVEL_ID.store({ let b = m.u32(0x52fd00); if b != 0 { m.u32(b + 0x10000) } else { 0 } }, std::sync::atomic::Ordering::Relaxed);
         sim::otlog::level_entry(LEVEL_GEN.load(std::sync::atomic::Ordering::Relaxed).wrapping_add(1), LEVEL_ID.load(std::sync::atomic::Ordering::Relaxed));   // this level's choice: depth or order
         let g = LEVEL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed); if sim::env_var!("LEVELGEN").is_ok() { eprintln!("LEVELGEN {} cow {} level {:#x}", g + 1, sim::pages::COW_COPIES.load(std::sync::atomic::Ordering::Relaxed), { let b = m.u32(0x52fd00); if b != 0 { m.u32(b + 0x10000) } else { 0 } }); } }
-    /// out.cond_gate (sim::script::cond): BBLIT's dive gate, condition 0x34 false for an actor held beyond its stock range
-    pub fn r_cond_gate(&mut self, _m: &mut Mem, id: u8, obj: u32, v: u32) -> u32 { if id == 0x34 && v != 0 && crate::actdist::dive_gated(obj) { 0 } else { v } }
-    pub fn r_pad_post(&mut self, m: &mut Mem) {
+    /// Tells the game's code what the hands do beside the packet of the pad: the stick, and what turns the camera. Then the test aids.
+    pub fn after_poll(&mut self, m: &mut Mem) {
+        use sim::game::hands::{self, Hands};
         if !crate::sdlwin::active() { return; }
+        let part = |v: i16| v as f64 / 32767.0;
+        let walk = analog_on().then(|| { let (x, y) = crate::sdlwin::left_stick(); (part(x), part(y.saturating_neg())) });
+        crate::sdlwin::feel(if crate::sdlwin::rumble_strength() > 0.0 { sim::game::rumble::step(m) } else { sim::game::rumble::Motors::STILL });
+        hands::set(Hands { walk, turn: if analog_on() || crate::sdlwin::mouse_cam_on() { crate::sdlwin::cam_step() } else { 0 } });
         // HINTTEST=<text id>:<step> (test aid 2026-11-30, prompt glyphs): that level text spawned as a hint (0x44e310) at the
         // n-th main-loop step inside a level
         if let Some((id, at)) = sim::env_var!("HINTTEST").ok().and_then(|v| { let (a, b) = v.split_once(':')?; Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)) }) {
@@ -324,77 +328,7 @@ impl RenderHost {
                 for &(o, b0) in ot.1.iter() { eprintln!("OBJ b{build} +{} {o:#x} k{:#x} pos {} {} {}", build.wrapping_sub(b0), m.u32(o + 0x0c), m.i32(o + 0xe4), m.i32(o + 0xe8), m.i32(o + 0xec)); }
             });
         }
-        // BBLIT M5-AR: this step's actor-distance state, before the object pass (render/src/actdist.rs)
-        if sim::features::on(sim::features::Feature::WiderActivation) && crate::actdist::on() { crate::actdist::step_begin(m); }   // the real-time host only (as r_input_poll); JBLOG=1 logs it
-        thread_local! { static JB: std::cell::Cell<(i32, u16, u32, u16)> = const { std::cell::Cell::new((0, 0, 0, 0)) }; }
-        static BUF: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-        let buf = *BUF.get_or_init(|| sim::env_var!("JUMPBUF").ok().and_then(|v| v.parse().ok()).unwrap_or(0).clamp(0, 10));
-        let ram = m.u32(0x52fd00);
-        let p = m.u32(0x4b324c);
-        let (mut left, mut prev, mut player, mut raw_prev) = JB.with(|c| c.get());
-        let gd = ram.wrapping_add(0x10000);
-        let drives = drives_player(m);
-        let raw = if ram != 0 { m.u16(gd + 0x10) } else { 0 };
-        if drives && analog_on() { let (lx, ly) = crate::sdlwin::left_stick(); analog_walk(m, gd, lx, ly.saturating_neg(), 0.12, 0.90); }
-        if !drives {
-            JB.with(|c| c.set((0, prev, player, raw)));
-            return;
-        }
-        let jbit = m.u16(gd + 0x34);
-        let st = m.u16(p + 0x17c);
-        if p != player { player = p; left = 0; prev = st; }
-        let jump_state = matches!(st, 7 | 9 | 8 | 26 | 72 | 78);
-        if buf > 0 && jbit != 0 && raw & jbit != 0 && raw_prev & jbit == 0 {
-            left = buf + 1;
-        } else if left > 0 {
-            if jump_state && st != prev {
-                left = 0;
-            } else {
-                left -= 1;
-                if left > 0 && jbit != 0 {
-                    m.set_u16(gd + 0x0a, m.u16(gd + 0x0a) | jbit);
-                    m.set_u16(gd + 0x3e, m.u16(gd + 0x3e) | jbit);
-                    if sim::env_var!("JBLOG").is_ok() { eprintln!("[jb] buffered jump bit, left {left}, state {st}"); }
-                }
-            }
-        }
-        if sim::env_var!("JBLOG").as_deref() == Ok("3") { eprintln!("[jb3] st {st} v {} {} pos {} {} yaw {}", m.u16(gd + 0x12) as i16, m.u16(gd + 0x14) as i16, m.i32(p + 0xe4), m.i32(p + 0xec), m.u16(0x4b3e1a)); if sim::env_var!("JBLOG").as_deref() == Ok("3") { eprintln!("[jb4] A {:#x} 3950 {} 3940 {:#x}", m.u16(gd + 0x0a), m.u32(0x4b3950), m.u32(0x4b3940)); } }
-        if sim::env_var!("JBLOG").is_ok() && st != prev { eprintln!("[jb] state {prev} -> {st}"); }
-        JB.with(|c| c.set((left, st, player, raw)));
     }
-    /// out.fog_post (make_0040cc80.py, BBLIT fog_post, 2026-11-26): in the widescreen picture copies the engine's vertex fog is
-    /// switched off ([0x4efb60] = -3e38: emitters never fade vertices or move primitives to the blended lists) and the
-    /// recorder fogs the frame per pixel instead (glhost fog_on, primsort rnFogOn). FOG=0 = the engine's fog.
-    pub fn r_fog_post(&mut self, m: &mut Mem) {
-        // BBLIT fog.c fog_post (435-449; advisor 2026-11-27): while its renderer draws with fog, after 0x40cc80 (not for the
-        // b = 0xfffc 3D HUD / backdrop call) the computed range D [0x4efb40] is scaled by draw_dist / 100 (200; 100 = as
-        // is) and capped at 200000, written back with its derived words, and the engine's vertex fog is off ([0x4efb60] =
-        // -3e38; the GPU path fogs per pixel)
-        if DD_B.with(|c| c.get()) == 0xfffc { return; }
-        // the per-pixel fog follows Fog alone; Draw distance only scales its range (off = 100, the original's range). The
-        // Draw distance gate here came from the toggle split (c36671b: ENHANCE -> DrawDistance), so Fog on did nothing
-        // with Draw distance off (advisor review 2026-12-06)
-        if sim::env_var!("FOG").as_deref() != Ok("1") { return; }
-        let dd = if sim::features::on(sim::features::Feature::DrawDistance) { DRAW_DIST } else { 100 };
-        let de = m.i32(0x4efb40);
-        let dc = if dd != 100 { let x = de as f64 * dd as f64 / 100.0; if x > 200000.0 { 200000 } else { x as i32 } } else { de };
-        let fd = dc as f32;
-        m.set_i32(0x4efb40, dc);
-        m.set_u32(0x4efb44, fd.to_bits());
-        m.set_u32(0x4efb48, (-fd).to_bits());
-        m.set_u32(0x4efb68, fd.to_bits());
-        m.set_u32(0x4efb60, (-3.0e38f32).to_bits());
-        m.set_u32(0x4efb64, (1.0f32 / (0.25 * fd)).to_bits());
-        self.gl.fog_on = true;
-    }
-    /// out.room_mask (make_00447d40.py): 3 while rooms beyond the stock depth are drawn (they sleep their actors as marked
-    /// rooms do), else 1 (the original)
-    pub fn r_room_mask(&mut self, _m: &mut Mem) -> i32 {
-        let on = self.far_rooms();
-        if on && ROOM_DEPTH > 0 { 3 } else { 1 }
-    }
-    /// out.screen_x (make_00447d40.py): the actor on-screen test's half-width (BBLIT H1, set per build in r_begin_build)
-    pub fn r_screen_x(&mut self, _m: &mut Mem) -> i32 { self.io.h1_n }
     pub fn r_indirect(&mut self, mem: &mut Mem, ptr: u32, args: &[u32]) -> u32 {
         if ptr == 0x7c6304 { return self.io.gl_string(mem, args.first().copied().unwrap_or(0)); }   // glGetString: the host's strings (loadio)
         if self.gl.is_gl_slot(ptr) { return self.gl.call(mem, ptr, args); }
@@ -547,7 +481,7 @@ impl RenderHost {
     /// the main loop's level loads (common.py: 0x430e60 -> level_prepare, 0x430f80 -> level_load): the generated originals,
     /// which run the generated loader 0x42e7a0 over the user's game folder and the post-load setup
     pub fn r_level_prepare(&mut self, m: &mut Mem, level: u32) { self.run(m, 0x430e60, &[level]); }
-    pub fn r_level_load(&mut self, m: &mut Mem, level: u32) { crate::actdist::level_loaded(); self.run(m, 0x430f80, &[level]); }
+    pub fn r_level_load(&mut self, m: &mut Mem, level: u32) { self.run(m, 0x430f80, &[level]); }
     pub fn r_fd_open(&mut self, m: &mut Mem, p: u32, o: u32, md: u32) -> u32 { self.io.fd_open(m, p, o, md) }
     pub fn r_fd_read(&mut self, m: &mut Mem, fd: u32, b: u32, n: u32) -> u32 { self.io.fd_read(m, fd, b, n) }
     pub fn r_fd_seek(&mut self, m: &mut Mem, fd: u32, o: u32, w: u32) -> u32 { self.io.fd_seek(m, fd, o, w) }
@@ -628,7 +562,7 @@ impl RenderHost {
                     ps.3 = Some(now); }
             });
         }
-        if a == 0x7c95d8 && sim::gen::PACER_FRESH.swap(false, std::sync::atomic::Ordering::Relaxed) && !crate::sdlwin::replaying() { self.pacer_sleep(m); }
+        if a == 0x7c95d8 && sim::gen::PACER_FRESH.swap(false, std::sync::atomic::Ordering::Relaxed) && !crate::sdlwin::replaying() && !crate::sdlwin::vclock() { self.pacer_sleep(m); }
         let c = self.rt_counter(if a == 0x7c95d8 { crate::sdlwin::SITE_PACER } else { crate::sdlwin::SITE_QPC }); m.set_u32(a, c as u32); m.set_u32(a + 4, (c >> 32) as u32);
     }
     pub fn r_qpc(&mut self, m: &mut Mem) { if crate::sdlwin::active() { self.r_qpc_at(m, 0x7c9600) } else { sim::phase_b::OutsideB::qpc(&mut self.inner, m) } }
@@ -645,7 +579,7 @@ impl RenderHost {
         if !crate::sdlwin::active() { return sim::phase_b::OutsideB::foreground(&mut self.inner, m); }
         // scripted runs never pause either: SECS is set only by test aids, the gates (the audio gate's live demos) and the
         // launcher's title-art fallback, never by a player (FOCUSTEST, the pause's own test aid, keeps it)
-        if crate::sdlwin::replaying() || crate::sdlwin::scripted() || !sim::features::on(sim::features::Feature::PauseInBackground) || crate::sdlwin::in_front() {
+        if crate::sdlwin::replaying() || crate::sdlwin::vclock() || crate::sdlwin::scripted() || !sim::features::on(sim::features::Feature::PauseInBackground) || crate::sdlwin::in_front() {
             crate::sdlwin::BG_PAUSED.store(false, Relaxed); crate::dsmix::MUTED.store(false, Relaxed);
             return 1;
         }
@@ -657,7 +591,7 @@ impl RenderHost {
         if !music { std::thread::sleep(std::time::Duration::from_millis(10)); BG_ITER.store(true, Relaxed); BG_WAITS.fetch_add(1, Relaxed); }
         0
     }
-    pub fn r_sleep(&mut self, m: &mut Mem, ms: u32) { if crate::sdlwin::active() { std::thread::sleep(std::time::Duration::from_millis(ms as u64)) } else { sim::phase_b::OutsideB::sleep(&mut self.inner, m, ms) } }
+    pub fn r_sleep(&mut self, m: &mut Mem, ms: u32) { if crate::sdlwin::vclock() { crate::sdlwin::vclock_add(ms as u64 * 1_000_000); } else if crate::sdlwin::active() { std::thread::sleep(std::time::Duration::from_millis(ms as u64)) } else { sim::phase_b::OutsideB::sleep(&mut self.inner, m, ms) } }
     pub fn r_key_state(&mut self, m: &mut Mem, buf: u32) -> u32 {
         let replay = pad_replay();
         let mut k = live_keys(crate::sdlwin::with(|w| w.key_state()).unwrap_or([0; 256]), replay);
@@ -740,7 +674,7 @@ impl RenderHost {
             },
             0x73 => m.set_u32(0x45f2b0, 0x14),
             // F9 (port diagnostics, not in the original, 2026-11-24): the game's memory to a numbered dump for offline study
-            0x78 => {
+            0x78 if writes_dumps(sim::RELEASE) => {
                 thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
                 let n = N.with(|c| { c.set(c.get() + 1); c.get() });
                 let dir = sim::env_var!("DUMPDIR").map(str::to_string).unwrap_or_else(|_| format!("{}/renowhere-dumps", sim::env_var!("HOME").unwrap_or(".")));
@@ -773,8 +707,8 @@ impl RenderHost {
         if sim::env_var!("KEYLOG").is_ok() && m.u16(0x4b18d0) != 0 { eprintln!("[key] 0x4b18d0 {:#x} poll fn {:#x} t {} cfg {:02x?} pad {:#x} {:#x}", m.u16(0x4b18d0), m.u32(0x9ca9c0), crate::sdlwin::diag_elapsed().as_millis(), (0x9ca866..0x9ca878).map(|a| m.u8(a)).collect::<Vec<_>>(), m.u16(m.u32(0x52fd00) + 0x1000a), m.u16(m.u32(0x52fd00) + 0x10010)); }
         if sim::env_var!("PADLOG").is_ok() && b2 | b3 != 0 { eprintln!("[pad] byte2 {b2:02x} byte3 {b3:02x} packet {:02x?} actions 0x1000a {:#x}", (0..8).map(|k| m.u8(0x4b31c0 + k)).collect::<Vec<_>>(), m.u16(m.u32(0x52fd00) + 0x1000a)); }
         // analog walk (BBLIT N2 in a level: packet type 0x41 without the stick): the stick's own direction bits leave the
-        // packet while the game drives the player; r_pad_post writes the analog vector and the sector bits after the parse
-        let b2 = if drives_player(m) && analog_on() { b2 & !crate::sdlwin::stick_only_dirs() } else {
+        // packet while the game drives the player; `hands` writes the analog vector and the sector bits after the parse
+        let b2 = if sim::game::hands::move_bugs(m) && analog_on() { b2 & !crate::sdlwin::stick_only_dirs() } else {
             // menus, pause, demo, or the analog walk off: BBLIT's DInput emulation, the stick's directions only at the
             // axis edges (20 % deadzone, ~80 % deflection) instead of our 37 % (audit M9)
             let (lx, ly) = crate::sdlwin::left_stick();
@@ -940,28 +874,6 @@ impl RenderHost {
         match crate::menuhost::text_ptr(id) { Some(a) => a as i32, None => { let p = sim::phase_b::OutsideB::text_ptr(&mut self.inner, m, id, obj); if sim::env_var!("TEXTLOG").is_ok() { eprintln!("TEXTID {id} obj {obj:#x}"); } crate::menuhost::note_source(m, p as u32); p } }
     }
 
-    /// a positional loop out of earshot: the playable build stops it properly (0x8002, BBLIT-Remaster's fix: the original's 2
-    /// left the DirectSound loop playing until the level was reloaded); harnesses keep 2. FIXSFX=0 = the original.
-    /// 0x41edb0's key-off of a positional loop out of earshot (asm 0x41f3d4; BBLIT fix_sfx, render/src/sfxfix.rs):
-    /// the original state 2 frees the voice without a Stop (the loop plays on until the next level load). The playable
-    /// build: FIXSFX=1 (default) the virtual voice (loop stopped, voice sleeps, wakes within earshot), 2 the engine's own
-    /// stop 0x8002, 0 the original
-    pub fn r_voice_off(&mut self, m: &mut Mem, v: u32, smp: u32) -> i32 {
-        if sim::env_var!("VOICELOG").is_ok() { eprintln!("VOICELOG positional loop out of earshot keyed off: voice {v:#x} sample {smp}"); }
-        if !sim::features::on(sim::features::Feature::SoundFixes) { return 2; }
-        let mode = crate::sfxfix::mode();
-        if mode == crate::sfxfix::M_STOP { return 0x8002; }
-        crate::sfxfix::on_keyoff(m, v, smp, mode, &mut |m, buf| { self.r_com_call(m, buf, 0x48, &[buf]); }) as i32
-    }
-    /// 0x41edb0's idle branch (asm 0x41f2e1): a sleeping voice (fix_sfx 1) starts again within earshot
-    pub fn r_voice_idle(&mut self, m: &mut Mem, v: u32) {
-        if !sim::features::on(sim::features::Feature::SoundFixes) { return; }
-        crate::sfxfix::on_idle(m, v, crate::sfxfix::mode(), &mut |m, owner, def| self.run(m, 0x41f620, &[owner, def]) as u16);
-    }
-    /// entry of 0x41da00 (DirectSound set up again): fix_sfx drops the voices of the last session
-    pub fn r_sfx_init(&mut self, m: &mut Mem) {
-        if sim::features::on(sim::features::Feature::SoundFixes) { crate::sfxfix::on_init(m, crate::sfxfix::mode()); }
-    }
     /// 0x4470e0's re-layout string: the game's own (2026-11-30: the console-worded string copy kept hint objects alive -> the
     /// level 0x33 crate-hint freeze; button glyphs come from the >D key-name lookup instead)
     pub fn r_text_fix(&mut self, _m: &mut Mem, p: i32, _obj: i32) -> i32 { p }
@@ -1004,43 +916,17 @@ impl RenderHost {
         self.gl.pool_obj.iter_mut().for_each(|x| *x = 0); self.gl.pool_tag.iter_mut().for_each(|x| *x = 0); self.gl.pool_kind.iter_mut().for_each(|x| *x = 0);
         sim::mem::PART_STARTS.with(|v| v.borrow_mut().clear()); sim::mem::PART_KINDS.with(|v| v.borrow_mut().clear()); sim::mem::PART_ENDS.with(|v| v.borrow_mut().clear());
         sim::mem::DOME_BUILD.with(|c| c.set(c.get().wrapping_add(1)));
-        // BBLIT fog.c ft_yg_build_begin G4: room depth (room_depth 3) one less while the engine ran over 70 % of a capacity
-        // (pool 35 000, arena 1 000 000, sort 2000) in the last draw, back up after 60 calm builds (under 50 %)
-        {
-            let (pool, ar, ns) = self.io.g4_last;
-            let (eff, calm) = &mut self.io.g4_eff;
-            if *eff < 0 || *eff > ROOM_DEPTH { *eff = ROOM_DEPTH; }
-            let hot = pool > 24500 || ar > 700000 || ns > 1400;
-            let quiet = pool < 17500 && ar < 500000 && ns < 1000;
-            if hot && *eff > 0 { *eff -= 1; *calm = 0; if sim::env_var!("G4LOG").is_ok() { eprintln!("[g4] pool {pool} arena {ar} sort {ns}: room depth +{eff}"); } }
-            else if quiet && *eff < ROOM_DEPTH { *calm += 1; if *calm >= 60 { *eff += 1; *calm = 0; } }
-        }
-        if !self.hor_on() { self.gl.state.xscale3d = 1.0; self.io.h1_n = 0x100; return; }
-        m.set_u16(0x4b1ab0, 0xffff);
-        let (ow, oh, _) = self.io.wide.unwrap();
-        let (ww, wh) = self.io.win.unwrap_or((ow, oh));
-        let fc = Self::wide_fcull(ww, wh);
-        let sx = m.i16(0x4efb54);
-        self.io.hor_sx = Some(sx);
-        // BBLIT edges.c bb_edges_apply (H1 / H1-G): the actor screen test's half-width ceil(256 / F_cull) for 0.3 < F_cull < 1,
-        // back to 0x100 while fewer than 48 parts are free; it stays until the next build (the object update reads it)
-        self.io.h1_n = if fc > 0.3 && fc < 1.0 { let (free, cap) = crate::actdist::part_pool(m); if cap > 0 && free < 48 { 0x100 } else { (256.0 / fc).ceil() as i32 } } else { 0x100 };
-        m.set_i16(0x4efb54, (sx as f64 * fc).round() as i16);
-        self.gl.state.xscale3d = (1.0 / fc) as f32;
-        // the wide client's viewport and GL bounds into this frame's recording (the init set them once, before the recorder's
-        // frames; BBLIT's recorder shadows GL state from start-up, ours from the frame's calls)
-        self.wide_gl(m, ow, oh);
+        self.tell_better();
+        let Some(wide) = sim::game::better::now().wide else { self.gl.state.xscale3d = 1.0; return };
+        // The game makes everything narrower by this much; the recorder makes it wide again.
+        self.gl.state.xscale3d = (1.0 / wide.narrower) as f32;
+        // the wide client's viewport and GL bounds into this frame's recording (the init set them once, before the recorder's frames)
+        self.wide_gl(m, wide.width, wide.height);
     }
-    /// BBLIT on_begin_build_post -> bb_hor_build_end: the screen-x scale restored
-    pub fn r_end_build(&mut self, m: &mut Mem) { if let Some(sx) = self.io.hor_sx.take() { m.set_i16(0x4efb54, sx); } }
-    /// BBLIT bb_hor_build_begin's F_cull (render.c 355-363): (4/3) / (client w / h) / (1 + hor_guard / 100); 1 when the
-    /// window is not wider than 4:3
-    fn wide_fcull(cw: u32, ch: u32) -> f64 { let f = (4.0 / 3.0) / (cw.max(1) as f64 / ch.max(1) as f64); if f >= 1.0 { return 1.0; } f / (1.0 + Self::HOR_GUARD / 100.0) }
-    /// BBLIT's hor_guard (remaster.ini [remaster] hor_guard, default 20 %)
-    const HOR_GUARD: f64 = 20.0;
     /// BBLIT's Hor+ (hor_plus on, a window wider than 4:3): the live game builds its frames compressed (single build)
     pub fn hor_on(&self) -> bool { self.io.wide.is_some() }
     pub fn r_pacer(&mut self, m: &mut Mem) {
+        self.tell_better();
         if self.io.gen_pacer { self.run(m, 0x406ee0, &[]); } else { sim::phase_b::OutsideB::pacer(&mut self.inner, m) }
     }
     /// the sound system's entries (OutsideB::sound_call): the plain table writers (0x41d5a0, 0x41d890, 0x41d8b0, 0x41dd90,
@@ -1097,11 +983,19 @@ impl RenderHost {
         ds.log = sim::env_var!("DSLOG").is_ok();
         ds.ver = crate::dsound::run_version();
         if ds.log { eprintln!("[dsound] caller {:x?}", sim::gen::CALLS.with(|c| c.borrow().clone())); }
+        // a level's sounds take 2 MB at most: long before the area is full, the addresses of what the game has lost are used again
+        // (DSFULL=<MB>, test aid: from that many on)
+        let full = sim::env_var!("DSFULL").ok().and_then(|v| v.parse::<u32>().ok()).map_or(self.io.ds_heap.size / 4 * 3, |mb| mb << 20);
+        if off == 0x0c && self.io.ds_heap.next - self.io.ds_heap.base > full {
+            ds.free_lost();
+            for p in ds.to_free.drain(..) { self.io.ds_free(p); }
+        }
         let io = &mut self.io;
         let r = ds.call(m, &mut |mm: &mut Mem, n: u32| io.ds_alloc(mm, n), obj, off, args, now, per);
         // DSNOFREE=1 (diagnostic, 2026-12-04): the old behaviour, released buffers stay on the heap
         if sim::env_var!("DSNOFREE").is_ok() { ds.to_free.clear(); }
         for p in ds.to_free.drain(..) { self.io.ds_free(p); }
+        for (data, size) in ds.forgotten.drain(..) { m.forget(data, size); }
         self.io.ds = ds;
         // as on DirectSound hardware, a buffer call takes effect at once (2026-11-27: the pause menu repeated sound:
         // the game stops the music outside the sound updates, so the stop waited for the next update)
@@ -1118,10 +1012,6 @@ impl RenderHost {
     pub fn r_music_update(&mut self, m: &mut Mem) { self.r_music_update_body(m); self.ds_flush(m); }
     fn r_music_update_body(&mut self, m: &mut Mem) {
         if !self.io.gen_sound { return sim::phase_b::OutsideB::music_update(&mut self.inner, m); }
-        if sim::features::on(sim::features::Feature::SoundFixes) { if let Some(t) = crate::sfxfix::lost_track(m) {
-            if sim::env_var!("MUSLOG").is_ok() { eprintln!("[mus] lost track: loaded {} wanted {t}", m.u32(0x4abf94)); }
-            self.run(m, 0x41d630, &[t]);
-        } }
         self.run(m, 0x41e2b0, &[]);
         // the voice table (24 x 0x14 at 0x4b3260) belongs to the sound effects (0x41edb0, not generated yet): from the gate
         // host's recording when it has one (the sound request 0x41deb0 reads it before a rand draw), PLAN host inputs
@@ -1134,7 +1024,7 @@ impl RenderHost {
     pub fn r_stream_pause(&mut self, m: &mut Mem) { if self.io.gen_sound { self.run(m, 0x41f510, &[]); } else { sim::phase_b::OutsideB::stream_pause(&mut self.inner, m) } }
     /// the per-frame sound-effect update 0x41edb0(arg): generated when gen_sfx
     pub fn r_sound_update(&mut self, m: &mut Mem, a: u32) { self.r_sound_update_body(m, a); self.ds_flush(m); }
-    fn r_sound_update_body(&mut self, m: &mut Mem, a: u32) { crate::actdist::step_end(); self.voice_log(m); if self.io.gen_sfx { if sim::features::on(sim::features::Feature::SoundFixes) && crate::sfxfix::mode() == crate::sfxfix::M_VOICE { crate::sfxfix::pre_tick(m, &mut |m, owner, def| self.run(m, 0x41f620, &[owner, def]) as u16); } self.run(m, 0x41edb0, &[a]); } else { sim::phase_b::OutsideB::sound_update(&mut self.inner, m, a) } }
+    fn r_sound_update_body(&mut self, m: &mut Mem, a: u32) { self.voice_log(m); if self.io.gen_sfx { self.run(m, 0x41edb0, &[a]); } else { sim::phase_b::OutsideB::sound_update(&mut self.inner, m, a) } }
     /// the step's DirectSound changes to the audio thread right after the game's sound / stream / music updates, where it
     /// makes its DirectSound calls (plan item 14; render::dsmix)
     fn ds_flush(&mut self, m: &Mem) {
@@ -1143,7 +1033,7 @@ impl RenderHost {
         if let Some((snd, tx)) = io.ds_out.as_mut() {
             if !io.ds.changed { return; }   // nothing the mirror copies changed since the last flush (advisor 2026-11-27)
             let ev = snd.diff(&mut io.ds, m); io.ds.changed = false;
-            if sim::env_var!("DSEVLOG").is_ok() { for e in &ev { eprintln!("[dsev] b{} {}", m.u32(0x4b18fc), crate::dsmix::ev_line(e)); } }
+            if sim::env_var!("DSEVLOG").is_ok() { for l in ev.iter().filter_map(crate::dsmix::ev_line) { eprintln!("[dsev] b{} {l}", m.u32(0x4b18fc)); } }
             if !ev.is_empty() { let _ = tx.send(ev); }
         }
         // DSSTAT=1 (diagnostics): per second the flush calls, their total and the longest (us); budget 0.2 ms per step
@@ -1166,32 +1056,6 @@ impl RenderHost {
     }
     pub fn r_music_select(&mut self, m: &mut Mem) { if sim::env_var!("MUSLOG").is_ok() { let n = m.u16(0x4b3652); let p = m.u32(0x4b324c); eprintln!("[mus] speech {} act {} loop {} tot {:#x} 4b3232 {} n {n} zone {:#x} cur {:#x} 54efc4 {:#x} 4b39d4 {} 4b3b76 {:#x} table {:02x?}", m.u8(0x4b2277), m.u32(0x553394), m.u32(0x553374), m.u32(0x553368), m.u8(0x4b3232) as i8, if p != 0 { m.u16(p + 0x26) } else { 0xffff }, m.u32(0x4abf94), m.u32(0x54efc4), m.u8(0x4b39d4), m.u16(0x4b3b76), (0..(n.min(12) as u32 * 3)).map(|k| m.u8(0x4b3a20 + k)).collect::<Vec<_>>()); } if self.io.gen_sound { self.run(m, 0x41d900, &[]); } else { sim::phase_b::OutsideB::music_select(&mut self.inner, m) } }
     pub fn r_music_restart(&mut self, m: &mut Mem) { if self.io.gen_sound { self.run(m, 0x41d5e0, &[]); } else { sim::phase_b::OutsideB::music_restart(&mut self.inner, m) } }
-    /// 0x408910's view word: the 4:3 one during the widescreen drawing pass (HUD 4:3-anchored, PLAN original mode),
-    /// unless the edge option is on; the real word otherwise
-    pub fn r_hud_view(&mut self, m: &mut Mem) -> u32 {
-        // HUD at the edges (BBLIT hud_aspect 178, its default): the wide view, but no wider than a 16:9 frame (on ultrawide
-        // screens the counters stay within 16:9); HUDASPECT=<x100> changes the cap, 0 = the full width
-        match (self.hor_on(), self.io.hud_edges) {
-            (true, None) => (m.u32(0x9ca834) << 16) | (m.u32(0x9ca830) & 0xffff),
-            _ => {
-                let v = m.u32(0x4efb4c); let (w, h) = (v & 0xffff, v >> 16);
-                let cap: u32 = sim::env_var!("HUDASPECT").ok().and_then(|x| x.parse().ok()).unwrap_or(178);
-                let w = if cap > 0 { w.min(h * cap / 100) } else { w };
-                (h << 16) | (w & 0xffff)
-            }
-        }
-    }
-    /// 0x44c4b0's letterbox bars (x = -5 - w/2, width w + 10): in the compressed widescreen pass the view word holds
-    /// the 4:3 view at the output height, so the bars covered only the 4:3 middle; answer its x half widened to the whole
-    /// output (2026-11-25). Otherwise the word itself.
-    pub fn r_bar_width(&mut self, m: &mut Mem) -> u32 {
-        let v = m.u32(0x4efb4c);
-        match self.io.wide { Some((ow, oh, _)) if self.hor_on() => {
-            let ow4 = (oh * 4 / 3).min(ow).max(1);
-            let w = ((v & 0xffff) as u64 * ow as u64 / ow4 as u64).min(0xffff) as u32;
-            (v & 0xffff_0000) | w
-        } _ => v }
-    }
     /// fix 2026-11-25 (Research REPORT F8): 0x437650, the released object's matrix rebuild (was the gate host's stub)
     pub fn r_carried_released(&mut self, m: &mut Mem, obj: u32) { self.run(m, 0x437650, &[obj]); }
     /// fix 2026-11-25 (stub audit after REPORT F8): 0x4478e0 detaches the objects riding on / carried by a removed
@@ -1207,13 +1071,8 @@ impl RenderHost {
     }
     /// the options' save (config.pc in the save folder)
     pub fn r_save_config(&mut self, m: &mut Mem) { self.io.save_config(m) }
-    /// 0x4318f0's camera turn per step: 0x26; in the analog option BBLIT's K2 step round(52 t^1.5), at least 1
-    pub fn r_cam_turn(&mut self, _m: &mut Mem) -> i32 { crate::sdlwin::turn_scale().unwrap_or(0x26) }
-    /// BBLIT K2 (audit M10): the analog right stick's yaw step, only while the game drives the player (n1_post returns
-    /// before K2 otherwise) and in live play
-    // the right stick's analog step and the mouse camera's (player feedback 2026-12-02) through the same turn
-    pub fn r_cam_step(&mut self, m: &mut Mem) -> i32 { if crate::sdlwin::active() && drives_player(m) && (analog_on() || crate::sdlwin::mouse_cam_on()) { crate::sdlwin::cam_step() } else { 0 } }
-    pub fn r_cam_take(&mut self, m: &mut Mem) -> i32 { if crate::sdlwin::active() && drives_player(m) && (analog_on() || crate::sdlwin::mouse_cam_on()) { crate::sdlwin::cam_take() } else { 0 } }
+    /// The game has turned the camera by what `after_poll` told: the stick's step and the mouse's way (player feedback 2026-12-02) begin anew.
+    pub fn r_cam_take(&mut self, _m: &mut Mem) -> i32 { if crate::sdlwin::active() && (analog_on() || crate::sdlwin::mouse_cam_on()) { crate::sdlwin::cam_take() } else { 0 } }
     pub fn r_cd_path(&mut self, m: &mut Mem) { self.io.apply_probe(m, "cd") }
     /// the window + GL set-up of the boot (0x40e790): r_init; the window handle is a nonzero token
     pub fn r_window_init(&mut self, m: &mut Mem) -> u32 {
@@ -1265,71 +1124,11 @@ impl RenderHost {
     }
 }
 
-/// BBLIT-Remaster input.c N1 analog walk (parity row 12; draft by the local model, fixed in review): after the pad parse,
-/// a left stick past the radial deadzone (and no D-pad or key direction held, raw & 0xf000) writes the analog vector
-/// gd+0x12/0x14 with |v| in 51..114 (the game derives bx = (|v| - 50) * 2 and runs at bx >= 0x78) and one of eight
-/// direction-bit sets into the words A, C, raw, E. `ly_up` is up-positive; dz / full are fractions of full deflection.
-pub fn analog_walk(m: &mut Mem, gd: u32, lx: i16, ly_up: i16, dz: f64, full: f64) {
-    let (mut nx, mut ny) = (lx as f64 / 32767.0, ly_up as f64 / 32767.0);
-    let r = (nx * nx + ny * ny).sqrt();
-    if m.u16(gd + 0x10) & 0xf000 != 0 || r <= dz || full <= dz { return; }
-    let t = ((r - dz) / (full - dz)).min(1.0);
-    nx /= r; ny /= r;
-    let mut mv = 51 + (63.0 * t).round() as i32;
-    let (x, y) = loop {
-        let x = (mv as f64 * nx).round() as i32;
-        let y = (mv as f64 * ny).round() as i32;
-        let e = ((x * x + y * y) as f64).sqrt().round() as i32;
-        if e >= 51 || mv >= 114 { break (x, y); }
-        mv += 1;
-    };
-    m.set_u16(gd + 0x12, x as i16 as u16);
-    m.set_u16(gd + 0x14, y as i16 as u16);
-    let ang = nx.atan2(ny).to_degrees();   // C atan2(nx, ny): 0 = forward, clockwise
-    let sec = (((ang / 45.0).round() as i32) + 8) & 7;
-    const DIR: [u16; 8] = [0x1000, 0x3000, 0x2000, 0x6000, 0x4000, 0xc000, 0x8000, 0x9000];
-    for o in [0x0a, 0x0c, 0x10, 0x3e] { m.set_u16(gd + o, m.u16(gd + o) | DIR[sec as usize]); }
-}
-
-/// BBLIT's drives_stick (input.c): the game drives the player (gameplay, title, cutscenes), not pause, menu, load or demo
-pub fn drives_player(m: &Mem) -> bool {
-    let ram = m.u32(0x52fd00);
-    let p = m.u32(0x4b324c);
-    ram != 0 && m.u8(0x4b3e48) == 0 && p != 0 && m.u16(0x4b39bc) == 0 && m.u32(p + 0x14) & 0x1000000 == 0
-        && m.u8(0x4b226c) == 0 && m.u8(ram + 0x10000 + 0x4f) == 0
-}
-
 /// the analog walk is on: live play only (PADREC / PADPLAY record the packet, not the stick), ANALOG != 0
 pub fn analog_on() -> bool {
     sim::env_var!("PADREC").is_err() && sim::env_var!("PADPLAY").is_err() && sim::env_var!("ANALOG").as_deref() == Ok("1")
 }
 
-
-#[cfg(test)]
-mod analog_tests {
-    use super::*;
-    fn run(lx: i16, ly: i16, raw: u16) -> (i16, i16, u16) {
-        let mut m = Mem::default();
-        m.add(0x10000, vec![0; 0x100]);
-        m.set_u16(0x10010, raw);
-        analog_walk(&mut m, 0x10000, lx, ly, 0.12, 0.90);
-        (m.u16(0x10012) as i16, m.u16(0x10014) as i16, m.u16(0x1000a))
-    }
-    #[test]
-    fn analog_walk_values() {
-        // full up: t = 1, |v| = 114, sector 0 (forward)
-        assert_eq!(run(0, 32767, 0), (0, 114, 0x1000));
-        // full diagonal up-right: |v| 114 -> 81 / 81, sector 1
-        assert_eq!(run(23170, 23170, 0), (81, 81, 0x3000));
-        // just past the deadzone: |v| = 51 (the game's minimum)
-        assert_eq!(run(0, -4000, 0), (0, -51, 0x4000));
-        // full left
-        assert_eq!(run(-32767, 0, 0), (-114, 0, 0x8000));
-        // inside the deadzone, or a D-pad direction held: nothing
-        assert_eq!(run(0, 3000, 0), (0, 0, 0));
-        assert_eq!(run(0, 32767, 0x2000), (0, 0, 0));
-    }
-}
 
 /// a pad replay runs (PADPLAY set, PADREC not): the game's input comes from the recording only
 pub fn pad_replay() -> bool { sim::env_var!("PADPLAY").is_ok() && sim::env_var!("PADREC").is_err() }
@@ -1387,4 +1186,12 @@ mod picture_size_tests {
         }
         *PICTURE_WAS.lock().unwrap() = None;
     }
+}
+
+/// F9 writes the whole memory, some 400 MB, into the home folder. It is a tool for the developer; a player's build does nothing on that key.
+fn writes_dumps(release: bool) -> bool { !release }
+#[cfg(test)]
+mod dump_key {
+    #[test]
+    fn a_players_build_writes_no_dump() { assert!(!super::writes_dumps(true) && super::writes_dumps(false)); }
 }

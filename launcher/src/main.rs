@@ -7,11 +7,15 @@ mod build;
 mod console;
 mod desktop;
 mod discstore;
+mod gameart;
+mod logo;
+mod titlelogo;
 mod gfx;
 mod installrec;
 mod iso;
 mod look;
 mod manifest;
+mod own;
 mod owntools;
 mod ps1import;
 mod setup;
@@ -20,6 +24,9 @@ mod ui;
 mod unzip;
 mod net;
 mod renderer;
+mod room;
+mod text;
+mod theme;
 
 fn make_manifest(iso_path: &str, name: &str) -> std::io::Result<()> {
     let mut iso = iso::Iso::open(std::path::Path::new(iso_path))?;
@@ -50,6 +57,7 @@ fn cmdline(paths: &setup::Paths) -> &'static str { if setup::opens_with_language
 
 fn start_game(paths: &setup::Paths) -> ! {
     desktop::install();   // the app menu entry, refreshed at every start
+    logo::begin(paths);   // what an earlier start did not finish
     let Some(mut c) = setup::game_command(paths, cmdline(paths)) else {
         eprintln!("[launcher] the game program was not found next to the launcher (renowhere-game)");
         std::process::exit(2);
@@ -82,6 +90,8 @@ fn main() {
         if let Err(e) = net::download(url, std::path::Path::new(dest), &mut |_, _| {}) { eprintln!("{e}"); std::process::exit(1); }
         return;
     }
+    // --title-logo: the sharp logo beside the setup or the game (crate::logo); no window, no instance lock
+    if a.get(1).map(|s| s.as_str()) == Some("--title-logo") { logo::run(&setup::Paths::new()); return; }
     let force_setup = a.iter().any(|s| s == "--setup");
     let paths = setup::Paths::new();
     console::attach_or_log(&paths.root);   // Windows release: the parent's console, else <data>/launcher.log

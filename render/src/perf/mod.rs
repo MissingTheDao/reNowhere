@@ -3,7 +3,6 @@
 //! game-memory write mirrored, selected by one line in perf/select.rs, the original reachable as
 //! `crate::gen::generated::f_<addr>`, switched back by the feature `gen-only` or `PERFORIG` (`sim::perf_orig!`).
 
-pub mod f_004124b0;
 pub mod ot;
 
 #[cfg(test)]

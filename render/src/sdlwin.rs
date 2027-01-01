@@ -543,7 +543,7 @@ pub fn any_pressed() -> bool {
 /// replayed clock log decides those loops by itself, and tools without a window never wait. Gameplay swaps once per
 /// 33 ms step and never waits here.
 pub fn swap_pace() {
-    if !active() || replaying() { return; }
+    if !active() || replaying() || vclock() { return; }
     thread_local! {
         static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
         static PERIOD: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
@@ -564,6 +564,13 @@ pub fn swap_pace() {
 /// stream must stay byte-identical; only the wall time changes. Muted step-clocked passes only (sound and window not
 /// in step with real time).
 pub fn fast_replay() -> bool { static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *F.get_or_init(|| sim::env_var!("FASTREPLAY").is_ok()) }
+/// VCLOCK=1 (diagnostic, for making the Modern recordings of the references): the game's clock is counted, not read. Every read
+/// moves it on: 1 ms in the pacer's wait, 0.2 ms for the ticks (the logos' waits), 0.02 ms elsewhere, and a Sleep by its length.
+/// So a run is the same every time, never late, and does not wait for real time. With PADPLAY and PADREC it records a new
+/// recording of old inputs under other settings, whose replay then reads this clock from its .clk as any other.
+pub fn vclock() -> bool { static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *V.get_or_init(|| sim::env_var!("VCLOCK").is_ok()) }
+thread_local! { static VCLOCK_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+pub fn vclock_add(ns: u64) -> std::time::Duration { VCLOCK_NS.with(|c| { c.set(c.get() + ns); std::time::Duration::from_nanos(c.get()) }) }
 /// a clock log is being replayed
 pub fn replaying() -> bool { CLK.with(|c| matches!(&*c.borrow(), ClockLog::Play(..))) }
 pub fn elapsed_at(site: u8) -> std::time::Duration {
@@ -575,8 +582,9 @@ pub fn elapsed_at(site: u8) -> std::time::Duration {
         if ms >= a && ms <= b && LS.with(|l| l.replace(site)) != site { eprintln!("[clktrace] {ms} site {site} fn {:#x}", sim::gen::where_now().0); } } }
     r
 }
+fn real_now() -> std::time::Duration { WIN.with(|c| c.borrow().as_ref().map(|(_, t)| t.elapsed()).unwrap_or_default()).saturating_sub(held()) }
 fn elapsed_at_inner(site: u8) -> std::time::Duration {
-    let real = WIN.with(|c| c.borrow().as_ref().map(|(_, t)| t.elapsed()).unwrap_or_default()).saturating_sub(held());
+    let real = if vclock() { vclock_add(match site { SITE_PACER => 1_000_000, SITE_TICKS => 200_000, _ => 20_000 }) } else { real_now() };
     let mut c = CLK.with(|c| std::mem::replace(&mut *c.borrow_mut(), ClockLog::Off));
     let t = match &mut c {
         ClockLog::Off => real,
@@ -715,14 +723,11 @@ thread_local! { static BACK_ESC: std::cell::Cell<bool> = const { std::cell::Cell
 /// Back sent an Esc this poll (BBLIT n1_post: Back also sets extraInputKeys 0x4b18d0 |= 2, audit M9); read once
 pub fn take_back_esc() -> bool { BACK_ESC.with(|e| e.replace(false)) }
 thread_local! { static PAD_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; static PAD_ESC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-thread_local! { static TURN_SCALE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) }; }
 /// RSTICK: 0 off, 1 digital, 2 analog (default: BBLIT cam_stick)
 fn rstick() -> u8 {
     static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *V.get_or_init(|| match sim::env_var!("RSTICK").unwrap_or_default().to_ascii_lowercase().as_str() { "off" | "0" => 0, "digital" | "1" => 1, _ => 2 })
 }
-/// the analog right-stick turn step of this poll, None = the original step 0x26 (PLAN 7d); replays (PADPLAY) keep 0x26
-pub fn turn_scale() -> Option<i32> { if sim::env_var!("PADPLAY").is_ok() { return None; } TURN_SCALE.with(|t| t.get()) }
 /// a game controller is connected (open at start or seen by a poll; PADS is the input thread's, this flag is read by the game
 /// thread): console wording before the pad's first press
 /// the connected pad's glyph family (1 PlayStation, 2 Xbox, 3 Nintendo; 0 none seen): Auto before the first press
@@ -731,6 +736,25 @@ static PAD_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// the pad went away: the next pad's icon set is looked up at its first poll
 static PAD_REDETECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn pad_present() -> bool { PAD_OPEN.load(std::sync::atomic::Ordering::Relaxed) }
+/// The setting "Rumble": 0 = off, up to 1.
+pub fn rumble_strength() -> f32 { match sim::env_var!("RUMBLE").unwrap_or("0") { "1" => 0.45, "2" => 1.0, _ => 0.0 } }
+/// The motors for the step that begins. They stop by themselves when no more steps come (a pause of the window, the end).
+pub fn feel(motors: sim::game::rumble::Motors) {
+    thread_local! { static BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    /// a little longer than two steps
+    const TIME: u32 = 80;
+    let (large, small) = motor_strengths(motors, rumble_strength());
+    let runs = large > 0.0 || small > 0.0;
+    if runs || BEFORE.replace(runs) {
+        BEFORE.set(runs);
+        PADS.with(|c| if let Some(p) = c.borrow_mut().as_mut() { p.rumble(large, small, TIME) });
+    }
+}
+/// Of the large and the small motor. The PlayStation's small one is weak and knows no strength.
+fn motor_strengths(motors: sim::game::rumble::Motors, strength: f32) -> (f32, f32) {
+    const SMALL: f32 = 0.6;
+    (motors.large * strength, if motors.small { SMALL * strength } else { 0.0 })
+}
 pub fn open_pads() { if let Ok(p) = retro_sdl::gamepad::Pads::open(None) { PAD_OPEN.store(p.name().is_some(), std::sync::atomic::Ordering::Relaxed); if p.name().is_some() { PAD_FAMILY.store(match p.family() { retro_sdl::gamepad::Family::PlayStation => 1, retro_sdl::gamepad::Family::Nintendo | retro_sdl::gamepad::Family::GameCube => 3, _ => 2 }, std::sync::atomic::Ordering::Relaxed); } eprintln!("[pad] open: {:?}", p.name()); PADS.with(|c| *c.borrow_mut() = Some(p)); } }
 /// the pressed buttons as packet bits (set = pressed; the packet itself is active low): (byte 2, byte 3)
 /// byte 2: Select 0, L3 1, R3 2, Start 3, Up 4, Right 5, Down 6, Left 7; byte 3: L2 0, R2 1, L1 2, R1 3, Triangle 4,
@@ -818,7 +842,7 @@ pub fn vk_of_dik(d: u8) -> &'static [u8] {
 pub fn virt_buttons() -> ([bool; 11], u8) { (VIRT.with(|v| v.get()), STICK_TURN.with(|c| c.get())) }
 pub fn pad_bits() -> (u8, u8) {
     use retro_sdl::gamepad::*;
-    let Some(s) = PADS.with(|c| c.borrow_mut().as_mut().and_then(|p| p.poll())) else { LSTICK.with(|c| c.set((0, 0))); STICK_DIRS.with(|c| c.set(0)); TURN_SCALE.with(|c| c.set(None)); CAM_STEP.with(|c| c.set(0)); PAD_EAST_EDGE.with(|c| c.set(false)); VIRT.with(|v| v.set([false; 11])); STICK_TURN.with(|c| c.set(0));
+    let Some(s) = PADS.with(|c| c.borrow_mut().as_mut().and_then(|p| p.poll())) else { LSTICK.with(|c| c.set((0, 0))); STICK_DIRS.with(|c| c.set(0)); CAM_STEP.with(|c| c.set(0)); PAD_EAST_EDGE.with(|c| c.set(false)); VIRT.with(|v| v.set([false; 11])); STICK_TURN.with(|c| c.set(0));
         // unplugged (review 2026-11-30 C3): no pad icons for a keyboard player, no press latched across the gap, and the
         // next pad's icon set looked up at its first poll
         PAD_OPEN.store(false, std::sync::atomic::Ordering::Relaxed); PAD_REDETECT.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -885,11 +909,6 @@ pub fn pad_bits() -> (u8, u8) {
     let (tl, tr) = if swap { (trig_r, trig_l) } else { (trig_l, trig_r) };
     VIRT.with(|v| v.set([b(NORTH), b(EAST), b(SOUTH), b(WEST), b(LEFT_SHOULDER), b(RIGHT_SHOULDER), tl, tr, b(RIGHT_STICK), b(START), b(LEFT_STICK)]));
     STICK_TURN.with(|c| c.set((stick_r as u8) | (stick_l as u8) << 1));
-    // analog: BBLIT's step per tick round(52 t^1.5), at least 1, t = (|rx| - dz) / (1 - dz), only when the stick alone
-    // turns (a trigger or key keeps the original step)
-    let a = (rx.unsigned_abs() as f64 / 32767.0).min(1.0);
-    let t = (a - 0.12) / (1.0 - 0.12);
-    TURN_SCALE.with(|c| c.set(if rs == 2 && (stick_l || stick_r) && !(trig_l || trig_r) { Some(((52.0 * t * t.sqrt()).round() as i32).max(1)) } else { None }));
     if b(LEFT_SHOULDER) { b3 |= 4; } if b(RIGHT_SHOULDER) { b3 |= 8; }
     if b(NORTH) { b3 |= 0x10; } if b(EAST) { b3 |= 0x20; } if b(SOUTH) { b3 |= 0x40; } if b(WEST) { b3 |= 0x80; }
     (b2, b3)

@@ -69,6 +69,22 @@ impl Pages {
         }
     }
 
+    /// the bytes from..to are 0 again, and the whole pages among them give their memory back (they share one page of zeros)
+    pub fn forget(&mut self, from: usize, to: usize) {
+        let to = to.min(self.len);
+        if from >= to { return; }
+        let (a, b) = (from.div_ceil(PAGE), to / PAGE);
+        let zero = |s: &mut Self, x: usize, y: usize| if x < y { s.write(x, &vec![0; y - x]) };
+        if a >= b { return zero(self, from, to); }
+        zero(self, from, a * PAGE);
+        zero(self, b * PAGE, to);
+        let none = Arc::new([0u8; PAGE]);
+        for i in a..b {
+            self.pages[i] = none.clone();
+            if let Some(o) = self.owned.get(i) { o.set(false); }
+        }
+    }
+
     /// page `i`'s bytes (the Mem fast path, MEMFAST; perf04 2026-12-18): the caller found `i` through Mem's page table
     #[inline(always)]
     pub(crate) fn page_bytes(&self, i: usize) -> &[u8; PAGE] { &self.pages[i] }
@@ -227,6 +243,25 @@ impl std::fmt::Debug for Pages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forget_gives_whole_pages_back() {
+        for (from, to) in [(100, 200), (0, 5 * PAGE), (100, 3 * PAGE + 7), (PAGE, 2 * PAGE), (PAGE - 1, PAGE + 1), (4 * PAGE + 5, 9 * PAGE), (7, 7)] {
+            let mut p = Pages::from_vec((0..5 * PAGE + 50).map(|i| (i % 251 + 1) as u8).collect());
+            p.set(2 * PAGE, 9);
+            let (before, seen) = (p.to_vec(), p.clone());
+            p.forget(from, to);
+            let want: Vec<u8> = before.iter().enumerate().map(|(i, &b)| if (from..to).contains(&i) { 0 } else { b }).collect();
+            assert_eq!(p.to_vec(), want, "{from}..{to}");
+            assert_eq!(seen.to_vec(), before, "an earlier copy keeps its bytes");
+            // written again: only that page is its own
+            p.set(PAGE + 3, 77);
+            assert_eq!((p.get(PAGE + 3), p.get(2 * PAGE + 3)), (77, want[2 * PAGE + 3]));
+        }
+        let mut p = Pages::from_vec(vec![1; 8 * PAGE]);
+        p.forget(0, 8 * PAGE);
+        assert!(Arc::ptr_eq(&p.pages[0], &p.pages[7]), "one page of zeros for all");
+    }
 
     #[test]
     fn test_zeroed() {

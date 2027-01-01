@@ -95,6 +95,7 @@ pub fn bb_prepare(a: &Option<Box<crate::bbsnap::Snapshot>>, b: &mut crate::bbsna
     let inp = crate::bbgpu::UploadIn { pair: &pair_fn, ka: ka.as_ref(), kb: kb.as_ref(), cam_cut: pair.cam_cut, ghost_on: cfg.ghost != 0,
         trans_mode: cfg.trans_mode, fade_in: cfg.fade_in != 0, title_logo: cfg.title_logo, hud_k, frame, variant_mode: &vm, stream: crate::bbgpu::stream_order(b.level_gen) };
     lists.build(ra.filter(|_| has_a), b, fadein, &inp, up);
+    let logo = crate::bbdraw::logo_on_pixels(b, up, (cw, ch));
     // PARTLOG=1 (diagnostics, 2026-11-30 "sinking" check): every 60th build, the player's primitives with their list,
     // tag, flags, state, depth and fade, to see whether the feet reach the lists
     if sim::env_var!("PARTLOG").is_ok() && b.build % 60 == 0 {
@@ -113,7 +114,9 @@ pub fn bb_prepare(a: &Option<Box<crate::bbsnap::Snapshot>>, b: &mut crate::bbsna
         }
     }
     mark("build");
-    if let Some(r) = gl.r.as_mut() { let (gpu, rr, _, _, _) = r.host_draw(); draw.upload(gpu, rr, up); }
+    if let Some(r) = gl.r.as_mut() { let (gpu, rr, texs, _, _) = r.host_draw(); draw.logo_for(gpu, rr, logo);
+        if sim::env_var!("SHRINKLOG").is_ok() { crate::bbdraw::shrink_log(b, up, (cw, ch), &|t| texs.get(&t).map(|t| (t.1, t.2))); }
+        draw.upload(gpu, rr, up); }
     mark("upload");
     if sim::env_var!("PREPLOG").is_ok() && pt0.elapsed().as_secs_f32() > 0.001 { let mut last = 0.0; eprintln!("[prepparts] {}", pts.iter().map(|(n, t)| { let d = t - last; last = *t; format!("{n} {d:.2}") }).collect::<Vec<_>>().join(" ")); }
     let n = pts.len(); let up = if n >= 2 { pts[n - 1].1 - pts[n - 2].1 } else { 0.0 };

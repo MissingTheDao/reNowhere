@@ -148,6 +148,17 @@ pub fn is_wide_overlay(s: &Snapshot, p: &BbPrim) -> bool {
     mn <= o[0] + eps && mx >= o[1] - eps
 }
 
+/// The three dock levels (L03A, L03ACOM, L03A2). The makers of the PC version painted their rooms about twice as bright as the PlayStation's, which
+/// is what "PS1 brightness" does to every level. Twice of both is a glaring day where dusk was meant, so the rooms stay as they are painted.
+/// What stands in them was not painted anew and gets the brightness as everywhere.
+const PAINTED_BRIGHT: [u32; 3] = [21, 22, 23];
+/// a corner's colour, before the shader makes it brighter by `BbCfg::ps1_light`
+fn room_colour(level: Option<u32>, v: &BbVert) -> u32 {
+    const LESS: f32 = 10.0 / 18.0;
+    if v.tag != TAG_BLOCK || !level.is_some_and(|l| PAINTED_BRIGHT.contains(&l)) || !sim::features::on(sim::features::Feature::Ps1Light) { return v.rgba; }
+    let part = |shift: u32| (((v.rgba >> shift & 0xff) as f32 * LESS).round() as u32) << shift;
+    part(0) | part(8) | part(16) | v.rgba & 0xff00_0000
+}
 /// hud_policy.h bb_hud_gameplay: not paused, a level (2 < id < 100)
 pub fn hud_gameplay(level: u32, paused: bool) -> bool { !paused && level > 2 && level < 100 }
 
@@ -523,7 +534,9 @@ impl Lists {
                 // 2 = the PS1's 2x texture modulation (vertex / 128 against the PC's / 255) on the 3D HUD (bbvs.wgsl fs_bb)
                 // the title's frames always in their own colours, as the original draws them: title_scan misses the Start / Go back
                 // one, which then came out 1.8 times as bright as the save list's (2026-12-23)
-                g.flags[2] = if hud_ps1 && v.tag == TAG_HUD3D { 2 } else { (v.tag == TAG_BB || plate || frame) as u8 };
+                // Modern shows the frames and the logo fully lit, as the PlayStation does
+                let full = world && st.caps & CAP_TEXTURE != 0 && crate::lettering::as_on_playstation() && crate::glhost::is_fully_lit_tex(st.tex);
+                g.flags[2] = if hud_ps1 && v.tag == TAG_HUD3D || full { 2 } else { (v.tag == TAG_BB || plate || frame) as u8 };
                 g.flags[3] = (world && v.fl & crate::bbsnap::VF_NOFOG != 0) as u8 | ((list == 4) as u8) << 1;
                 g.fade = if world { fade.fade(b.build, &v, inp.fade_in) } else { 1.0 };
                 if world {
@@ -536,7 +549,7 @@ impl Lists {
                     }
                 } else { g.hw = [0.0; 2]; }
                 g.uv = [v.u, v.v, v.u, v.v];
-                g.ca = v.rgba; g.cb = v.rgba;
+                g.ca = room_colour(b.level, &v); g.cb = g.ca;
             }
             let abr0: i8 = if st.caps & CAP_TEXTURE != 0 && st.caps & CAP_BLEND != 0 && st.tex < 0x800 { vm(st.tex) } else { -1 };
             if list == 4 {
@@ -695,7 +708,7 @@ impl Lists {
                 let Some(sb) = (if v.z > -16.0 { None } else { crate::bblend::hr_screen(&r, 1.0 / 400.0) }) else { gv.clear(); break };
                 let na = ndc_xy(v.x as f64, v.y as f64, &st.ortho);
                 let nb = ndc_xy(sb[0] as f64, sb[1] as f64, &st.ortho);
-                gv.push(GpuVert { pa: [na[0], na[1], v.z], pb: [nb[0], nb[1], sb[2]], uv: [v.u, v.v, v.u, v.v], ca: v.rgba, cb: v.rgba,
+                gv.push(GpuVert { pa: [na[0], na[1], v.z], pb: [nb[0], nb[1], sb[2]], uv: [v.u, v.v, v.u, v.v], ca: room_colour(a.level, &v), cb: room_colour(a.level, &v),
                                   flags: [0, 0, 0, v.fl & crate::bbsnap::VF_NOFOG], sz: [0.0; 2], fade: 1.0, hw: [-w[1] as f32; 2] });
             }
             if gv.len() != p.nverts as usize { continue; }
@@ -720,6 +733,13 @@ mod tests {
         Snapshot { verts: vec![v; n as usize], prims: vec![BbPrim { first: 0, state: 0, nverts: n }], states: vec![BbState { caps, tex, ..Default::default() }], overflow: false, ..Default::default() }
     }
     /// the logo's least width follows the screen only beyond 16:9: narrower screens keep the value they had
+    #[test]
+    fn the_rooms_of_the_docks_are_not_made_brighter_twice() {
+        let v = |tag: u8| BbVert { rgba: 0x80ff_90b4, tag, ..Default::default() };
+        sim::features::set(sim::features::Feature::Ps1Light, true);
+        for level in [21, 22, 23] { assert_eq!(room_colour(Some(level), &v(TAG_BLOCK)), 0x808e_5064, "{level}"); }
+        for (level, tag) in [(Some(20), TAG_BLOCK), (Some(24), TAG_BLOCK), (None, TAG_BLOCK), (Some(21), TAG_PART), (Some(23), TAG_ACTOR)] { assert_eq!(room_colour(level, &v(tag)), 0x80ff_90b4); }
+    }
     #[test]
     fn logo_width_follows_wide_screens() {
         let o = |a: f64| [-a * 192.0, a * 192.0, 192.0, -192.0, -1.0, 1.0];
@@ -809,10 +829,27 @@ mod tests {
             let pair = |i: usize| (None, [b.verts[i].x, b.verts[i].y, b.verts[i].z]); let vm = |_: u32| -1i8;
             let inp = UploadIn { pair: &pair, ka: None, kb: None, cam_cut: true, ghost_on: false, trans_mode: 1, fade_in: false, title_logo: 85, hud_k: 0.75, frame: 1.0, variant_mode: &vm, stream: false };
             let mut up = Upload::default(); Lists::new().build(None, b, &FadeIn::default(), &inp, &mut up); up.verts[0].flags[2] };
+        let _one = crate::menumode::ONE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         crate::glhost::mark_panel_tex(T, true);
+        crate::glhost::mark_logo_tex(T, true);
+        let restyled = |on| sim::features::set(sim::features::Feature::RestyledMenus, on);
+        restyled(false);
         let got = (mark(&v(T)), mark(&v(T + 1)));
+        restyled(true);   // Modern: fully lit as on the PlayStation, twice as bright as its picture
+        let modern = (mark(&v(T)), mark(&v(T + 1)));
+        restyled(false);
+        // a frame larger than the game's: the game's own enlarged, or a texture pack's, which keeps its colours
+        const E: u32 = 0xf00d_0003;
+        crate::glhost::mark_enlarged_frame_tex(E, true);
+        restyled(true);
+        let was = sim::features::on(sim::features::Feature::TitleInputV2);
+        let enlarged = [true, false].map(|own| { sim::features::set(sim::features::Feature::TitleInputV2, own); mark(&v(E)) });
+        sim::features::set(sim::features::Feature::TitleInputV2, was);
+        restyled(false);
+        crate::glhost::mark_enlarged_frame_tex(E, false);
         crate::glhost::mark_panel_tex(T, false);
-        assert_eq!(got, (1, 0));
+        crate::glhost::mark_logo_tex(T, false);
+        assert_eq!((got, modern, enlarged), ((1, 0), (2, 0), [2, 1]));
     }
     #[test]
     fn build_lists_indices_and_commands() {

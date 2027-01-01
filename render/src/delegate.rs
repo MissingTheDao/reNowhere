@@ -8,6 +8,7 @@ impl Outside for RenderHost {
     fn after_remove(&mut self, mem: &mut Mem, obj: u32) { self.r_after_remove(mem, obj) }
 }
 impl OutsideB for RenderHost {
+    fn menus(&mut self) -> Option<&mut sim::game::menus::Menus> { self.menus.as_mut() }   // by hand: not a call of the original
     fn handler_missing(&mut self, mem: &mut Mem, kind: u16, obj: u32) { self.inner.handler_missing(mem, kind, obj) }
     fn anim_start(&mut self, mem: &mut Mem, obj: u32, anim_ptr: u32, unk1: u32, unk2: u32, time: u32) { self.inner.anim_start(mem, obj, anim_ptr, unk1, unk2, time) }
     fn cond_missing(&mut self, mem: &mut Mem, id: u8, obj: u32, rec: u32) -> u32 { self.inner.cond_missing(mem, id, obj, rec) }
@@ -19,7 +20,7 @@ impl OutsideB for RenderHost {
     fn stream_stop(&mut self, mem: &mut Mem) { self.inner.stream_stop(mem) }
     fn music_update(&mut self, mem: &mut Mem) { self.r_music_update(mem) }
     fn joy_poll(&mut self, mem: &mut Mem, x: u32, y: u32, buttons: u32) -> u32 { let r = crate::menuhost::joy_poll(mem, buttons); if r != 0 { r } else { self.inner.joy_poll(mem, x, y, buttons) } }
-    fn input_poll(&mut self, mem: &mut Mem) { self.r_input_poll(mem) }
+    fn input_poll(&mut self, mem: &mut Mem) { self.r_input_poll(mem); self.after_poll(mem) }
     fn pad_status(&mut self, mem: &mut Mem) { self.r_pad_status(mem) }   // the generated 0x449080 (2026-12-05)
     fn render_parts(&mut self, mem: &mut Mem, list: u32) { self.r_render_parts(mem, list) }
     fn render_44b370(&mut self, mem: &mut Mem, a: u32) { self.r_render_44b370(mem, a) }
@@ -81,15 +82,8 @@ impl OutsideB for RenderHost {
     fn key_state(&mut self, mem: &mut Mem, buf: u32) -> u32 { self.r_key_state(mem, buf) }
     fn joy_read(&mut self, mem: &mut Mem, x: u32, y: u32, b: u32) -> u32 { self.inner.joy_read(mem, x, y, b) }
     fn ds_create(&mut self, mem: &mut Mem, guid: u32, out: u32, outer: u32) -> u32 { self.r_ds_create(mem, guid, out, outer) }
-    fn hud_view(&mut self, mem: &mut Mem) -> u32 { self.r_hud_view(mem) }
-    fn bar_width(&mut self, mem: &mut Mem) -> u32 { self.r_bar_width(mem) }
-    fn cam_turn(&mut self, mem: &mut Mem) -> i32 { self.r_cam_turn(mem) }
-    fn cam_step(&mut self, mem: &mut Mem) -> i32 { self.r_cam_step(mem) }
     fn cam_take(&mut self, mem: &mut Mem) -> i32 { self.r_cam_take(mem) }
     fn text_ptr(&mut self, mem: &mut Mem, id: i32, obj: i32) -> i32 { self.r_text_ptr(mem, id, obj) }
-    fn voice_off(&mut self, mem: &mut Mem, v: u32, smp: u32) -> i32 { self.r_voice_off(mem, v, smp) }
-    fn voice_idle(&mut self, mem: &mut Mem, v: u32) { self.r_voice_idle(mem, v) }
-    fn sfx_init(&mut self, mem: &mut Mem) { self.r_sfx_init(mem) }
     fn text_fix(&mut self, mem: &mut Mem, p: i32, obj: i32) -> i32 { self.r_text_fix(mem, p, obj) }
     fn key_name(&mut self, mem: &mut Mem, site: i32, buf: u32, p: u32, x: i32) { crate::padglyph::key_name(mem, site, buf, p, x) }
     fn glyph(&mut self, mem: &mut Mem, rec: u32, prim: u32) -> i32 { crate::padglyph::glyph(mem, rec, prim) }
@@ -97,31 +91,17 @@ impl OutsideB for RenderHost {
     fn node_blend(&mut self, mem: &mut Mem, node: i32) { self.r_node_blend(mem, node) }
     fn menu_act(&mut self, mem: &mut Mem, id: u8, rec: u32) -> bool { self.r_menu_act(mem, id, rec) }
     fn menu_cond(&mut self, mem: &mut Mem, id: u8) -> Option<u32> { self.r_menu_cond(mem, id) }
-    fn draw_dist(&mut self, mem: &mut Mem, d: i32) -> i32 { self.r_draw_dist(mem, d) }
-    fn screen_x(&mut self, mem: &mut Mem) -> i32 { self.r_screen_x(mem) }
     /// HOST_PC_GRADE: the OpenGL path's colour grading of texture uploads (0x420960): off for the "PS1 texture colours" fix
     /// (Modern; the PS1 has no such step, hub item 2026-12-02) and in the PS1 base (ps1-extras); 1 = the original
     fn pc_grade(&mut self, _mem: &mut Mem) -> i32 {
         let ps1 = crate::settings::PS1_EXTRAS && crate::glhost::PS1.load(std::sync::atomic::Ordering::Relaxed);
         if ps1 || sim::features::on(sim::features::Feature::Ps1TexColours) { 0 } else { 1 }
     }
-    fn quad_cull(&mut self, mem: &mut Mem) -> i32 { self.r_quad_cull(mem) }
     /// the draw-list arena is reset: the PS1 semi-transparency modes of the old nodes end here (crate::ps1blend)
     fn arena_reset(&mut self, _mem: &mut Mem) { crate::ps1blend::arena_reset() }
-    fn fog_post(&mut self, mem: &mut Mem) { self.r_fog_post(mem) }
-    fn pad_post(&mut self, mem: &mut Mem) { self.r_pad_post(mem) }
-    fn quad_split(&mut self, mem: &mut Mem) -> u32 { self.r_quad_split(mem) }
-    fn part_pool(&mut self, mem: &mut Mem) { self.r_part_pool(mem) }
     fn level_entry(&mut self, mem: &mut Mem) { self.r_level_entry(mem) }
     fn begin_build(&mut self, mem: &mut Mem) { self.r_begin_build(mem) }
-    fn end_build(&mut self, mem: &mut Mem) { self.r_end_build(mem) }
     fn part_slot(&mut self, mem: &mut Mem, ptr: u32, args: &[u32]) -> Option<u32> { Some(self.r_indirect(mem, ptr, args)) }
-    fn act_limit(&mut self, mem: &mut Mem, dist: i32, actor: i32) -> i32 { self.r_act_limit(mem, dist, actor) }
-    fn act_last(&mut self, mem: &mut Mem, actor: i32) -> i32 { self.r_act_last(mem, actor) }
-    fn cond_gate(&mut self, mem: &mut Mem, id: u8, obj: u32, v: u32) -> u32 { self.r_cond_gate(mem, id, obj, v) }
-    fn room_depth(&mut self, mem: &mut Mem) -> i32 { self.r_room_depth(mem) }
-    fn room_mask(&mut self, mem: &mut Mem) -> i32 { self.r_room_mask(mem) }
-    fn cull_guard(&mut self, mem: &mut Mem, kind: i32, v: u32) -> u32 { self.r_cull_guard(mem, kind, v) }
     fn com_call(&mut self, mem: &mut Mem, obj: u32, off: u32, args: &[u32]) -> u32 { self.r_com_call(mem, obj, off, args) }
     fn screen_size(&mut self, mem: &mut Mem, which: u32) -> u32 { self.r_screen_size(mem, which) }
     fn cd_path(&mut self, mem: &mut Mem) { self.r_cd_path(mem) }
@@ -142,4 +122,5 @@ impl OutsideB for RenderHost {
     fn speech_done(&mut self, mem: &mut Mem, s: u32) -> Option<u32> { self.r_speech_done(mem, s) }
     fn speech_len(&mut self, mem: &mut Mem, lang: u32, id: u32) -> Option<u32> { self.r_speech_len(mem, lang, id) }
     fn pacer(&mut self, mem: &mut Mem) { self.r_pacer(mem) }
+    fn corners_made(&mut self, mem: &mut Mem, first: u32, end: u32, maker: u32, thing: u32, source: u32) { self.r_corners_made(mem, first, end, maker, thing, source) }
 }

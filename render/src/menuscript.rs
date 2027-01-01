@@ -55,8 +55,16 @@ pub fn poll(h: &mut RenderHost, mem: &mut Mem) {
             "pos" | "go" => { let p = mem.u32(0x4b324c); if p != 0 {
                 if cmd == "go" { for (k, v) in arg.split(' ').enumerate().take(3) { mem.set_u32(p + 0xe4 + 4 * k as u32, v.parse::<i32>().expect("go") as u32); } }
                 eprintln!("[menuscript] step {step} pos {:?} level {:#x}", [0xe4, 0xe8, 0xec].map(|o| mem.i32(p + o)), mem.u32(mem.u32(0x52fd00) + 0x10000)); } }
+            // every thing of the level: number, kind, place, room, the marks that make it asleep, its own distance and the camera's
+            "things" => { let (mut o, mut n) = (mem.u32(0x4b3740), 0); let i = |a: u32| mem.i32(a);
+                let eye = [0, 4, 8].map(|k| i(0x4b38c0 + k)); eprintln!("[menuscript] step {step} eye {eye:?} rooms {:?}", (0..mem.i16(0x4b39dc).max(0) as u32).map(|k| (mem.i16(0x4b3460 + 20 * k), mem.u8(0x4b3462 + 20 * k))).collect::<Vec<_>>());
+                while o != 0 && n < 3000 { let at = [0xe4, 0xe8, 0xec].map(|k| i(o + k)); let far = (0..3).map(|k| ((at[k] - eye[k]) as f64).powi(2)).sum::<f64>().sqrt() as i32;
+                    eprintln!("[thing] {o:#x} id {} kind {:#x} at {at:?} room {} rules {:#x} asleep {} own {} far {far} parts {}", mem.u16(o + 0x1c), mem.i16(o + 0x2c), mem.i16(o + 0x26), sim::game::object::Object(o).wake_rules(mem), mem.u32(o + 0x18) >> 8 & 1, mem.u16(o + 0x3e), mem.u32(o + 0x78) != 0);
+                    o = mem.u32(o); n += 1; } }
             // `game OFFSET VALUE` (hex): a byte of the game's block, for states that take long to play to (the pause's middle counters: f7, f9)
             "game" => { let (o, v) = arg.split_once(' ').expect("game"); let n = |x: &str| u32::from_str_radix(x, 16).expect("game"); let g = mem.u32(0x52fd00); mem.set_u8(g + n(o), n(v) as u8); }
+            // `poke ADDRESS VALUE` (hex): a byte of the game's memory, for states only a level's script makes (a fade over the picture)
+            "poke" => { let (a, v) = arg.split_once(' ').expect("poke"); let n = |x: &str| u32::from_str_radix(x, 16).expect("poke"); mem.set_u8(n(a), n(v) as u8); }
             "wheel" => crate::sdlwin::wheel_add(arg.parse().expect("wheel")),
             "wait" => { s.wait = arg.parse().expect("wait"); s.at += 1; break; }
             "now" => { (bits, keys) = down(&mut s, arg, h, mem); s.held = 0; s.at += 1; break; }   // one poll, the next command on the next

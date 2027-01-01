@@ -97,6 +97,17 @@ pub const TABLE: &[(&str, [&str; COLS])] = &[
     ("Title logo depth", ["Profondeur du logo", "Logo-Tiefe", "Profundidad del logo", "Profondità del logo", "Diepte van het logo"]),
     ("More actors", ["Plus de personnages", "Mehr Figuren", "Más personajes", "Più personaggi", "Meer personages"]),
     ("Sound fixes", ["Corrections du son", "Tonkorrekturen", "Correcciones de sonido", "Correzioni audio", "Geluidscorrecties"]),
+    ("Right sound sides", ["Bons côtés du son", "Richtige Tonseiten", "Lados del sonido", "Lati del suono", "Juiste geluidskant"]),
+    ("PS1 sound levels", ["Niveaux sonores PS1", "PS1-Lautstärken", "Niveles de sonido PS1", "Livelli audio PS1", "PS1-geluidsniveaus"]),
+    ("Music plays on", ["La musique continue", "Musik läuft weiter", "La música continúa", "La musica continua", "Muziek speelt door"]),
+    ("Hide stray objects", ["Masquer les objets isolés", "Verirrte Objekte ausblenden", "Ocultar objetos sueltos", "Nascondi oggetti isolati", "Losse objecten verbergen"]),
+    ("Darker pause", ["Pause plus sombre", "Dunklere Pause", "Pausa más oscura", "Pausa più scura", "Donkerder pauze"]),
+    ("Rumble", ["Vibrations", "Vibration", "Vibración", "Vibrazione", "Trillen"]),
+    ("Weak", ["Faible", "Schwach", "Débil", "Debole", "Zwak"]),
+    ("The controller shakes as on the PlayStation", ["La manette vibre comme sur PlayStation", "Der Controller vibriert wie auf der PlayStation", "El mando vibra como en PlayStation", "Il controller vibra come su PlayStation", "De controller trilt zoals op de PlayStation"]),
+    ("Letter shadow", ["Ombre des lettres", "Schriftschatten", "Sombra de letras", "Ombra delle lettere", "Letterschaduw"]),
+    ("Extra", ["Extra", "Extra", "Extra", "Extra", "Extra"]),
+    ("A dark edge on the letters; Extra also shades them from light to dark", ["Un bord sombre aux lettres ; Extra les ombre aussi du clair au foncé", "Ein dunkler Rand an den Buchstaben; Extra schattiert sie auch von hell nach dunkel", "Un borde oscuro en las letras; Extra también las sombrea de claro a oscuro", "Un bordo scuro alle lettere; Extra le sfuma anche da chiaro a scuro", "Een donkere rand aan de letters; Extra schaduwt ze ook van licht naar donker"]),
     // the Extras row (2026-12-01); Italian short to fit the row ("Schermate di caricamento" 125 > 116)
     // finding 12 (2026-12-05): the background pause
     ("Pause in Background", ["Pause en arrière-plan", "Pause im Hintergrund", "Pausa sin foco", "Pausa in background", "Pauze op achtergrond"]),
@@ -208,6 +219,11 @@ pub const TABLE: &[(&str, [&str; COLS])] = &[
     ("The title's logo in front of the time machine", ["Le logo du titre devant la machine à voyager dans le temps", "Das Titellogo vor der Zeitmaschine", "El logo del título delante de la máquina del tiempo", "Il logo del titolo davanti alla macchina del tempo", "Het titellogo voor de tijdmachine"]),
     ("Room for more characters on screen", ["Plus de personnages à l'écran", "Platz für mehr Figuren im Bild", "Espacio para más personajes en pantalla", "Spazio per più personaggi sullo schermo", "Ruimte voor meer personages in beeld"]),
     ("Looping sounds stop when you walk away", ["Les sons en boucle s'arrêtent quand on s'éloigne", "Schleifen-Sounds enden, wenn man weggeht", "Los sonidos en bucle paran al alejarse", "I suoni in loop si fermano quando ti allontani", "Herhalende geluiden stoppen als je wegloopt"]),
+    ("Sounds come from the side their source is on", ["Les sons viennent du côté de leur source", "Töne kommen von der Seite ihrer Quelle", "Los sonidos vienen del lado de su origen", "I suoni arrivano dal lato della sorgente", "Geluiden komen van de kant van hun bron"]),
+    ("Sounds get softer with distance as on the PlayStation", ["Les sons faiblissent avec la distance comme sur PlayStation", "Töne werden mit der Entfernung leiser wie auf der PlayStation", "Los sonidos bajan con la distancia como en PlayStation", "I suoni calano con la distanza come su PlayStation", "Geluiden worden zachter met de afstand, zoals op de PlayStation"]),
+    ("The music does not start again after each death", ["La musique ne recommence pas après chaque mort", "Die Musik beginnt nicht nach jedem Tod von vorn", "La música no vuelve a empezar tras cada muerte", "La musica non ricomincia dopo ogni morte", "De muziek begint niet opnieuw na elke dood"]),
+    ("No far objects of rooms that are not in the picture", ["Pas d'objets lointains de salles absentes de l'image", "Keine fernen Objekte aus Räumen, die nicht im Bild sind", "Sin objetos lejanos de salas que no están en la imagen", "Niente oggetti lontani di stanze non inquadrate", "Geen verre objecten uit kamers die niet in beeld zijn"]),
+    ("The pause darkens the picture without a grey veil", ["La pause assombrit l'image sans voile gris", "Die Pause macht das Bild dunkler, ohne grauen Schleier", "La pausa oscurece la imagen sin velo gris", "La pausa scurisce l'immagine senza velo grigio", "De pauze maakt het beeld donkerder zonder grijze sluier"]),
     ("Cleaner icons, copyright line and logo fill", ["Icônes, ligne de copyright et logo plus nets", "Sauberere Symbole, Copyright-Zeile und Logofüllung", "Iconos, línea de copyright y logo más limpios", "Icone, riga del copyright e logo più puliti", "Strakkere pictogrammen, copyrightregel en logovulling"]),
     ("Walk speed follows how far the stick is pushed", ["La vitesse suit l'inclinaison du stick", "Gehtempo folgt der Auslenkung des Sticks", "La velocidad sigue la inclinación del stick", "La velocità segue l'inclinazione della levetta", "Loopsnelheid volgt hoe ver de stick is geduwd"]),
     ("A jump pressed just before landing still counts (changes gameplay)", ["Un saut pressé juste avant l'atterrissage compte (change le jeu)", "Ein Sprung kurz vor der Landung zählt noch (ändert das Spiel)", "Un salto pulsado justo antes de aterrizar cuenta (cambia el juego)", "Un salto premuto poco prima di atterrare vale (cambia il gioco)", "Een sprong vlak voor de landing telt nog (verandert het spel)"]),
@@ -246,6 +262,7 @@ pub const TABLE: &[(&str, [&str; COLS])] = &[
     ("restart", ["redémarrer", "Neustart", "reiniciar", "riavvio", "herstart"]),
     ("Do you really want to quit?", ["Voulez-vous vraiment quitter ?", "Wirklich beenden?", "¿Seguro que quieres salir?", "Vuoi davvero uscire?", "Wil je echt stoppen?"]),
     ("No", ["Non", "Nein", "No", "No", "Nee"]),
+    ("PRESS START", ["APPUIE SUR START", "START DRÜCKEN", "PULSA START", "PREMI START", "DRUK OP START"]),   // the title with a controller, worded as the game's own line about the Enter key
     // the title's Settings row (overlay and game letters; playtest 2026-12-02)
     ("Settings", ["Options", "Einstellungen", "Opciones", "Impostazioni", "Instellingen"]),
     ("(game)", ["(jeu)", "(Spiel)", "(juego)", "(gioco)", "(spel)"]),   // the Settings pages' mark after a value that changes gameplay (12.7b item 4)

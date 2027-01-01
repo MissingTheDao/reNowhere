@@ -436,7 +436,7 @@ pub fn finish() {
 pub(crate) fn set_stores_for_test(rows: Vec<Row>) { STORES.with(|s| *s.borrow_mut() = rows); }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::mem::Mem;
 
@@ -446,7 +446,7 @@ mod tests {
     /// the tests serialise under any --test-threads (DM 2026-12-10: safe under parallel threads, not only by a note)
     static SERIAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     thread_local! { static SERIAL: RefCell<Option<std::sync::MutexGuard<'static, ()>>> = const { RefCell::new(None) }; }
-    fn serial() { SERIAL.with(|s| if s.borrow().is_none() { let g = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner()); *s.borrow_mut() = Some(g); }); }
+    pub(crate) fn serial() { SERIAL.with(|s| if s.borrow().is_none() { let g = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner()); *s.borrow_mut() = Some(g); }); }
     fn setup() -> Mem {
         serial();
         UNINIT.with(|u| *u.borrow_mut() = Some(U32Map::default()));

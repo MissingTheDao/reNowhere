@@ -31,11 +31,27 @@ pub fn download(url: &str, dest: &std::path::Path, progress: &mut dyn FnMut(u64,
 
 fn size_of(p: &std::path::Path) -> u64 { std::fs::metadata(p).map_or(0, |m| m.len()) }
 
+/// `line` without the folder `dir` and the folders above it that say whose computer this is: a player puts the log into a public
+/// report. Also in the form a text in quotes has ("C:\\\\Users"), with either slash and in any case (Windows)
+fn without_folders(line: &str, dir: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    let mut out = line.to_string();
+    for (p, name) in [(Some(dir), "<downloads>"), (home, "<home>")] {
+        let Some(p) = p.map(|p| p.to_string_lossy().trim_end_matches(['\\', '/']).to_string()).filter(|p| p.len() > 3) else { continue };
+        for form in [p.clone(), p.replace('\\', "\\\\"), p.replace('\\', "/")] {
+            let low = form.to_ascii_lowercase();   // as long as the text itself, byte for byte
+            while let Some(i) = out.to_ascii_lowercase().find(&low) { out.replace_range(i..i + low.len(), name); }
+        }
+    }
+    out
+}
+
 /// downloads.log beside the files: which way brought how much how fast, for a player's report
 fn log(dest: &std::path::Path, line: &str) {
     use std::io::Write;
     let Some(d) = dest.parent() else { return };
     if let Ok(mut f) = std::fs::File::options().create(true).append(true).open(d.join("downloads.log")) {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from);
+        let line = without_folders(line, d, home.as_deref());
         let _ = writeln!(f, "{}: {line}", dest.file_name().unwrap_or_default().to_string_lossy());
     }
 }
@@ -331,7 +347,7 @@ fn by_winhttp(url: &str, dest: &std::path::Path, progress: &mut dyn FnMut(u64, O
     let whole = match answer(status, have, &range)? {
         Answer::Complete => return Ok(()),
         Answer::Restart => {
-            std::fs::remove_file(dest).map_err(|e| Stop::Final(format!("{}: {e}", dest.display())))?;
+            std::fs::remove_file(dest).map_err(|e| Stop::Final(format!("{} cannot be removed: {e}", dest.file_name().unwrap_or_default().to_string_lossy())))?;
             return Err(Stop::Broke("the part on the disk does not fit the file".into()));
         }
         Answer::Whole => { have = 0; None }
@@ -381,6 +397,29 @@ fn by_winhttp(url: &str, dest: &std::path::Path, progress: &mut dyn FnMut(u64, O
 #[cfg(test)]
 mod tests {
     use super::{again, answer, Answer, Pace, Stop};
+
+    /// every way a folder can get into an error: nothing of it reaches the log
+    #[test]
+    fn the_log_names_no_folder() {
+        use std::path::Path;
+        let (dir, home) = (Path::new("C:\\Users\\Erika Muster\\Downloads\\re\\build-cache\\downloads"), Path::new("C:\\Users\\Erika Muster"));
+        for e in ["curl: (23) C:\\Users\\Erika Muster\\Downloads\\re\\build-cache\\downloads\\g.zip.part: no", "c:/users/erika muster/Downloads/re/x",
+                  "C:\\Users\\Erika Muster\\.curlrc: bad", "twice C:\\Users\\Erika Muster and C:\\USERS\\ERIKA MUSTER\\y"] {
+            for l in [e.to_string(), format!("{:?}", Stop::Final(e.to_string()))] {
+                let got = super::without_folders(&l, dir, Some(home));
+                assert!(!got.to_lowercase().contains("erika") && got.contains('<'), "{l} -> {got}");
+            }
+        }
+        assert_eq!(super::without_folders("curl brought 5 bytes", dir, None), "curl brought 5 bytes");
+        assert_eq!(super::without_folders("a/b", Path::new("/"), Some(Path::new(""))), "a/b", "no folder to hide");
+        // the file itself: a failed download of a file whose folder names somebody
+        let d = std::env::temp_dir().join(format!("rn-erika-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        super::log(&d.join("g.zip.part"), &format!("end: {}", d.join("g.zip.part").display()));
+        let text = std::fs::read_to_string(d.join("downloads.log")).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(!text.contains("erika") && text.starts_with("g.zip.part: end: <downloads>"), "{text}");
+    }
 
     /// broken attempts go on from the part while each brings something; three empty ones in a row end it; an error that
     /// another attempt cannot help ends it at once

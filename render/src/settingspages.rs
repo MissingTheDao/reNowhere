@@ -54,14 +54,14 @@ pub fn rows(s: Sub, b: Build) -> Vec<Item> {
     match s {
         Sub::Video => vec![Item::Resolution, Item::Display, Item::FrameRate, Item::Msaa, t(Tk::Widescreen), t(Tk::HudEdges)],
         // Joystick and Keyboard open the game's own screens (crate::pauseguide); not over the title, where there is no pause menu
-        Sub::Controls => vec![Item::Joystick, Item::Keyboard, Item::ButtonLayout, t(Tk::KeepLayout), Item::RightStick, t(Tk::CamSwap), t(Tk::AnalogWalk),
+        Sub::Controls => vec![Item::Joystick, Item::Keyboard, Item::ButtonLayout, t(Tk::KeepLayout), Item::RightStick, t(Tk::CamSwap), t(Tk::AnalogWalk), Item::Rumble,
             t(Tk::MouseCamera), Item::MouseSens, Item::MouseInvert],
         Sub::Sound => { let mut v = vec![Item::Music, Item::Fx]; if !b.english_game { v.push(t(Tk::EnglishSpeech)); } v }
         // (the Preset stands on the first list, Pages::preset_first; a replay of an older recording has it here)
         Sub::Graphics => vec![Item::Shadows, t(Tk::DrawDistance), t(Tk::Fog), Item::FogDistance, t(Tk::TexturePack)],
-        Sub::GameFixes => vec![t(Tk::JumpBuffer), t(Tk::WiderActivation), t(Tk::PartPool), t(Tk::SoundFixes)],
+        Sub::GameFixes => vec![t(Tk::JumpBuffer), t(Tk::WiderActivation), t(Tk::PartPool), t(Tk::SoundFixes), t(Tk::SoundSides), t(Tk::SoundLevels), t(Tk::MusicPlaysOn), t(Tk::PauseDarkens), t(Tk::NoStrays)],
         Sub::Menus => {
-            let mut v = vec![t(Tk::ButtonIcons), Item::Glyphs, t(Tk::LoadingHold), t(Tk::PauseBg)];
+            let mut v = vec![Item::LetterShadow, t(Tk::ButtonIcons), Item::Glyphs, t(Tk::LoadingHold), t(Tk::PauseBg)];
             if b.europe { v.push(Item::LangScreen); }
             v.extend([t(Tk::FontMenus), t(Tk::FontTexts)]);
             v
@@ -95,7 +95,7 @@ pub fn rows_without(s: Sub, b: Build, hidden: &[Item]) -> Vec<Item> { rows(s, b)
 pub fn affecting_key(it: Item) -> Option<&'static str> {
     Some(match it {
         Item::Toggle(Tk::Widescreen) => "widescreen", Item::Toggle(Tk::JumpBuffer) => "jump_buffer",
-        Item::Toggle(Tk::WiderActivation) => "wider_activation", Item::Toggle(Tk::SoundFixes) => "sound_fixes",
+        Item::Toggle(Tk::WiderActivation) => "wider_activation", Item::Toggle(Tk::SoundFixes) => "sound_fixes", Item::Toggle(Tk::SoundSides) => "sound_sides", Item::Toggle(Tk::SoundLevels) => "sound_levels", Item::Toggle(Tk::MusicPlaysOn) => "music_plays_on", Item::Toggle(Tk::PauseDarkens) => "pause_darkens", Item::Toggle(Tk::NoStrays) => "no_strays",
         Item::Toggle(Tk::RestyledMenus) => "restyled_menus", Item::Toggle(Tk::Ps1TexColours) => "ps1_tex_colours",
         Item::Toggle(Tk::Fog) => "fog", Item::Toggle(Tk::DrawDistance) => "draw_distance",
         Item::Toggle(Tk::ButtonIcons) => "button_icons", Item::Toggle(Tk::KeepLayout) => "keep_layout",
@@ -263,16 +263,20 @@ pub fn volume_bars(kind: Volume, raw: i32) -> String {
     if n <= 0 { "Off".into() } else { "I".repeat(n as usize) }
 }
 
+use crate::lettering;
 /// the open page as the game's glyph records (draw-only: what pause_render_text hands the overlay)
 pub fn page_records(mem: &sim::mem::Mem, base: u32, t: &PageText) -> Vec<[u8; 8]> {
     let g = |t: &str, x: i32, centre: bool, y: i32, col: u8| crate::menuhost::game_glyphs(mem, base, t, x, centre, y, col);
-    let mut v = g(&t.header, 0, true, HEADER_Y, 1);
+    let mut v = g(&t.header, 0, true, HEADER_Y, lettering::HEADING);
     for (i, line) in t.lines.iter().enumerate() {
         let y = ROW0_Y + ROW_STEP * i as i32;
         let on = i == t.sel;
-        let col = if on { 0 } else { 3 };
+        let col = if on { lettering::CHOSEN } else { lettering::NOT_CHOSEN };
         match line {
-            Line::Row(label, val) | Line::TopRow(label, val) | Line::Bar(label, val) => { v.extend(g(label, LABEL_X, false, y, col)); v.extend(g(val, VALUE_X, false, y, if on { 2 } else { 3 })); }
+            Line::Row(label, val) | Line::TopRow(label, val) | Line::Bar(label, val) => {
+                v.extend(g(label, LABEL_X, false, y, col));
+                v.extend(g(val, VALUE_X, false, y, lettering::of_value(on, matches!(line, Line::Bar(..)))));
+            }
             // the list of pages: left-aligned at the names' x (a centred list ran over the pause's own shield decoration)
             Line::Entry(label) => v.extend(g(label, LABEL_X, false, y, col)),
             Line::Return => v.extend(g(crate::i18n::tr("Return"), 0, true, y, col)),

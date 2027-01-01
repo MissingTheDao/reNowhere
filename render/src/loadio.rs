@@ -171,13 +171,6 @@ pub struct LoadIo {
     /// widescreen HUD at the screen edges (the improved-frontend option, PLAN 7b); None = 4:3-anchored (original mode)
     pub hud_edges: Option<()>,
     pub hfr: Option<Box<Hfr>>,
-    /// BBLIT bb_hor_build_begin's saved screen-x scale [0x4efb54] while a frame build runs compressed (None = not compressed)
-    pub hor_sx: Option<i16>,
-    /// BBLIT H1: the actor on-screen test's half-width set at the last build begin (0x100 = the original)
-    pub h1_n: i32,
-    /// BBLIT G4: the last draw's (pool index, arena bytes, sort entries) and the room-depth state (effective depth, calm builds)
-    pub g4_last: (u32, u32, u32),
-    pub g4_eff: (i32, i32),
     /// rplay PADREC / PADPLAY (2026-11-24): the 14 input bytes of each real-time poll (pad packet 0x4b31c0..8, keys
     /// 0x4b18d0, key-down 0x7c95f8: the padfile.py format), recorded or replayed in poll order
     pub pad_rec: Option<Vec<u8>>,
@@ -232,10 +225,6 @@ impl LoadIo {
             win: None,
             prep_done: false,
             hud_edges: None,
-            hor_sx: None,
-            h1_n: 0x100,
-            g4_last: (0, 0, 0),
-            g4_eff: (-1, 0),
             pad_rec: None,
             fade: None,
             save_dir: None,

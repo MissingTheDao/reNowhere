@@ -22,7 +22,9 @@ pub enum Kind { Abs, Ctx, Game, Buf, Pool, Part, Region, Root, Menu, Dead }
 pub struct Row { pub kind: Kind, pub a: u32, pub len: u32, pub cond: bool, pub origins: Vec<String>, pub dep: Option<u32>, pub count: bool, pub noread: bool,
     /// pool rows only: `type=<hex>` / `type!=<hex>` in the reason (DM 2026-12-11, finding 11 row A / A2): the row covers a
     /// slot only when the slot's type word (slot + 0x1c, the 0x448d40 template key) equals / differs from the value
-    pub ty: Option<(bool, u16)> }
+    pub ty: Option<(bool, u16)>,
+    /// pool rows only: `things=pause` in the reason: the row covers only the things that are the level's pause menu, which sleep while the menus are ours
+    pub pause: bool }
 
 /// A side's stale source for cond rows: the origin key of the stale data a byte holds now (None: not stale).
 pub type Stale<'a> = &'a dyn Fn(u32) -> Option<String>;
@@ -63,7 +65,17 @@ pub fn row_name(r: &Row) -> String {
 pub fn pool_slots(r: &Row, rd32: &dyn Fn(u32) -> u32, rd16: &dyn Fn(u32) -> i16) -> Vec<u32> {
     let p = rd32(0x4b24a0);
     (0..rd16(0x4b28c0).max(0) as u32).map(|k| p.wrapping_add(500 * k))
-        .filter(|&b| r.ty.is_none_or(|(eq, v)| (rd16(b.wrapping_add(0x1c)) as u16 == v) == eq)).collect()
+        .filter(|&b| r.ty.is_none_or(|(eq, v)| (rd16(b.wrapping_add(0x1c)) as u16 == v) == eq)).filter(|&b| !r.pause || is_pause(b, rd32)).collect()
+}
+
+/// A thing of the pause menu, as `game::menus::pause::Place::of` knows it: an actor that goes on in a pause and whose first trigger asks
+/// whether the pause (variable 12) or a page of it (42) is open.
+fn is_pause(o: u32, rd32: &dyn Fn(u32) -> u32) -> bool {
+    const TRIGGERS: u32 = 0xfc;
+    let first = rd32(o.wrapping_add(TRIGGERS));
+    if rd32(o.wrapping_add(0x2c)) & 0xffff != 0x0e || rd32(o.wrapping_add(0x0c)) & 0x4000_0000 == 0 || first == 0 { return false; }
+    let [condition, operand, variable, _] = rd32(first.wrapping_add(0x10)).to_le_bytes();
+    matches!((condition, variable, operand), (1, 12, 1) | (1 | 37, 42, 2..=6 | 10))
 }
 
 /// A row's allowed origin `o` covers byte k of the row with key `key`: a store key as it is; a frame key f:<fn>+<off>
@@ -140,7 +152,7 @@ pub fn parse(text: &str) -> Result<Vec<Row>, String> {
                 ty = Some((eq, n as u16));
             }
         }
-        rows.push(Row { kind, a, len, cond, origins, dep, count, noread, ty });
+        rows.push(Row { kind, a, len, cond, origins, dep, count, noread, ty, pause: words.contains(&"things=pause") });
     }
     // every dep= names a cond pool row of the table
     for r in &rows { if let Some(d) = r.dep {
@@ -422,7 +434,7 @@ mod tests {
     fn parse_rows() {
         // comments and blank lines skipped; hex and decimal; extra free-text columns kept out of Row
         let r = parse("# c\n\nabs\t0x1000\t0x10\tsrc\twhy\nregion\t9\t0\tsrc\twhy\n").unwrap();
-        assert_eq!(r, vec![Row { kind: Kind::Abs, a: 0x1000, len: 0x10, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None }, Row { kind: Kind::Region, a: 9, len: 0, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None }]);
+        assert_eq!(r, vec![Row { kind: Kind::Abs, a: 0x1000, len: 0x10, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None, pause: false }, Row { kind: Kind::Region, a: 9, len: 0, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None, pause: false }]);
         // bad kind on line 2 (line 1 is a comment)
         let e = parse("# c\ncfg\t0x1\t0x1\ts\tr\n").unwrap_err();
         assert!(e.contains("line 2"), "{e}");
@@ -443,26 +455,26 @@ mod tests {
         let rd32 = |a: u32| match a { 0x4efac0 => 0x2000, 0x4b24a0 => 0x3000, 0x4b2240 => 0x4000, _ => 0 };
         let rd16 = |a: u32| match a { 0x4b28c0 => 2, 0x4b2244 => 1, _ => 0 };
         // game +0x8 len 1 with *0x52fd00 = 0x5000 -> byte 0x5008 only
-        let g = region_mask(&[Row { kind: Kind::Game, a: 8, len: 1, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None }], 0, 0x5000, 0x10, &|a| if a == 0x52fd00 { 0x5000 } else { 0 }, &rd16, &Ctx::default());
+        let g = region_mask(&[Row { kind: Kind::Game, a: 8, len: 1, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None, pause: false }], 0, 0x5000, 0x10, &|a| if a == 0x52fd00 { 0x5000 } else { 0 }, &rd16, &Ctx::default());
         assert_eq!(g.iter().enumerate().filter(|(_, x)| **x).map(|(j, _)| j).collect::<Vec<_>>(), vec![8]);
         // buf: start *0x4b3450 = 0x6004, length *0x4b38a4 = 3 -> 0x6004..0x6007
-        let bf = region_mask(&[Row { kind: Kind::Buf, a: 0x4b3450, len: 0x4b38a4, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None }], 0, 0x6000, 0x10, &|a| match a { 0x4b3450 => 0x6004, 0x4b38a4 => 3, _ => 0 }, &rd16, &Ctx::default());
+        let bf = region_mask(&[Row { kind: Kind::Buf, a: 0x4b3450, len: 0x4b38a4, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None, pause: false }], 0, 0x6000, 0x10, &|a| match a { 0x4b3450 => 0x6004, 0x4b38a4 => 3, _ => 0 }, &rd16, &Ctx::default());
         assert_eq!(bf.iter().enumerate().filter(|(_, x)| **x).map(|(j, _)| j).collect::<Vec<_>>(), vec![4, 5, 6]);
         // ctx +0x10 len 2 -> 0x2010..0x2012
-        let m = region_mask(&[Row { kind: Kind::Ctx, a: 0x10, len: 2, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None }], 0, 0x2000, 0x20, &rd32, &rd16, &Ctx::default());
+        let m = region_mask(&[Row { kind: Kind::Ctx, a: 0x10, len: 2, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None, pause: false }], 0, 0x2000, 0x20, &rd32, &rd16, &Ctx::default());
         assert_eq!(m.iter().enumerate().filter(|(_, x)| **x).map(|(j, _)| j).collect::<Vec<_>>(), vec![0x10, 0x11]);
         // pool +0x7c len 4, 2 slots: 0x307c..0x3080 and 0x3000+500+0x7c = 0x3270..0x3274
-        let m = region_mask(&[Row { kind: Kind::Pool, a: 0x7c, len: 4, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None }], 0, 0x3000, 0x400, &rd32, &rd16, &Ctx::default());
+        let m = region_mask(&[Row { kind: Kind::Pool, a: 0x7c, len: 4, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None, pause: false }], 0, 0x3000, 0x400, &rd32, &rd16, &Ctx::default());
         assert_eq!(m.iter().enumerate().filter(|(_, x)| **x).map(|(j, _)| j).collect::<Vec<_>>(), vec![0x7c, 0x7d, 0x7e, 0x7f, 0x270, 0x271, 0x272, 0x273]);
         // part +0xa6 len 2, 1 slot: 0x40a6..0x40a8; slot 1 (0x40b8 + 0xa6) not counted
-        let m = region_mask(&[Row { kind: Kind::Part, a: 0xa6, len: 2, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None }], 0, 0x4000, 0x200, &rd32, &rd16, &Ctx::default());
+        let m = region_mask(&[Row { kind: Kind::Part, a: 0xa6, len: 2, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None, pause: false }], 0, 0x4000, 0x200, &rd32, &rd16, &Ctx::default());
         assert_eq!(m.iter().filter(|&&x| x).count(), 2);
         assert!(m[0xa6] && m[0xa7]);
     }
 
     #[test]
     fn region_row_only_its_index() {
-        let rows = [Row { kind: Kind::Region, a: 9, len: 0, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None }];
+        let rows = [Row { kind: Kind::Region, a: 9, len: 0, cond: false, origins: Vec::new(), dep: None, count: false, noread: false, ty: None, pause: false }];
         assert!(region_mask(&rows, 9, 0x7c95ec, 0x1c, &|_| 0, &|_| 0, &Ctx::default()).iter().all(|&x| x));
         assert!(region_mask(&rows, 8, 0x7c95ec, 0x1c, &|_| 0, &|_| 0, &Ctx::default()).iter().all(|&x| !x));
     }
@@ -659,4 +671,22 @@ mod tests {
         assert_eq!(noread_row(&r, "s:408b00:17"), None);   // a cond row without noread
     }
 
+    /// `things=pause`: of three actors only the one whose first trigger asks for the pause is left out.
+    #[test]
+    fn a_row_for_the_pause_alone() {
+        let rows = parse("pool\t0x144\t4\tx\tthings=pause sleeps").unwrap();
+        assert!(rows[0].pause && !parse("pool\t0x144\t4\tx\tthe pause").unwrap()[0].pause);
+        let slot = |k: u32| 0x3000 + 500 * k;
+        let rd32 = |a: u32| match a {
+            0x4b24a0 => 0x3000,
+            _ if (0..3).any(|k| a == slot(k) + 0x2c) => 0x0e,
+            _ if (0..3).any(|k| a == slot(k) + 0x0c) => 0x4000_0000,
+            _ if a == slot(0) + 0xfc => 0x9000,
+            _ if a == slot(1) + 0xfc => 0x9100,
+            0x9010 => u32::from_le_bytes([1, 1, 12, 18]),
+            0x9110 => u32::from_le_bytes([1, 7, 42, 0]),
+            _ => 0,
+        };
+        assert_eq!(pool_slots(&rows[0], &rd32, &|_| 3), [slot(0)]);
+    }
 }

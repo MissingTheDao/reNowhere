@@ -2,14 +2,12 @@
 
 The release front door. **First start:** a small window asks for the user's Bugs Bunny: Lost in Time PC CD (an `.iso`
 or the folder of the inserted/mounted disc; drag and drop works too), identifies it against `src/manifest.rs` (names,
-sizes, FNV-1a 64 of every file; no game data in the repo), copies the files the port needs with a hash check, starts
-the game once briefly to fetch its title art (the logo and the settings-menu frame, kept by content hash), and asks
-about texture upscaling. **Later starts:** a quick check (sizes and the `bugs.exe` hash), then the game starts
+sizes, FNV-1a 64 of every file; no game data in the repo), copies the files the port needs with a hash check, builds
+the game and asks about texture upscaling. **Later starts:** a quick check (sizes and the `bugs.exe` hash), then the game starts
 directly. `renowhere --setup` opens the setup again.
 
 Advisor rulings 2026-11-27 (design: side-session notes `launcher-design.md`): own ISO 9660 reader with Joliet
-(no dependency), SDL3 2D renderer and fontdue (both already in the tree), the disc's `ScrnBgEn.bmp` as background
-as soon as the disc is identified, title capture never blocks setup, upscaler = own wgpu runner later (hook below).
+(no dependency), SDL3 2D renderer and fontdue (both already in the tree), upscaler = own wgpu runner later (hook below).
 
 ## What goes where
 Data root: `$RENOWHERE_HOME`, else `$XDG_DATA_HOME/renowhere` (`~/.local/share/renowhere`) on Linux,
@@ -22,7 +20,6 @@ Data root: `$RENOWHERE_HOME`, else `$XDG_DATA_HOME/renowhere` (`~/.local/share/r
 | `discs.tsv` | the install record: the imported discs, their files, the base disc |
 | `view.tsv` | what the last assembly of `run/game` placed (crash recovery) |
 | `work/` | empty; the game runs with this as its folder so its built-in `../run/game/bin/bugs.exe` resolves |
-| `art/<hash>.rgba` | the four title textures from the capture run |
 | `launcher.cfg` | `disc=` (the base), `setup=done`, `upscale=kept/original/skipped/done`, `built_base=`, `tool.<name>=` own tool folders |
 | `saves/`, `texpack/` | as before (the game's own) |
 
@@ -30,6 +27,11 @@ The game is started as `<game> "bugs.exe /OPENGL"` (no recording: it builds its 
 render/src/profile.rs, main session bd50688) with `GAMEDIR`, `TEXPACK`, `RENOWHERE_SAVES`
 set; the user's settings file `saves/renowhere.cfg` (formerly `port.cfg`, still read when the new one is missing) applies as usual. On Linux the launcher `exec`s the game (one process); on Windows it waits
 for it and exits with its code.
+
+The title's logo is made sharp beside the setup by a second process of the launcher (`renowhere --title-logo`, lowest priority,
+`src/logo`): it traces the letters of the game's own texture, and the other languages from the small pictures in the disc's start
+program, which the import keeps in the data folder's `title-logo`. What it did is in `title-logo/log.txt`. Nothing waits for it; without
+its pictures the game and the launcher show the game's own logo.
 
 ## Several discs (US 1.6 and Europe 1.0)
 The first imported PC disc is the base: the game code is built from its `bugs.exe`, and its files win where both discs
@@ -74,20 +76,32 @@ The game is built on this computer by `tools/build_game.py`, which downloads pin
   on with a file as soon as it lies in that folder (a slow download shows *Open folder* by itself).
 - **Broken downloads** go on where they stopped, also after the launcher was closed.
 
-## Frame and colours
-The launcher draws the same frame as the game's title and pause menus (2026-11-27): the
-public-domain Cleland ornament `port4/render/assets/frame/cleland_768x446.rgba` (provenance and the release caveat in
-its README.txt), 9-slice with the game's proportions (border band 1/8 of the panel height), and the game's menu colours
-(gold 174,135,53; selection light gold 226,180,82; text grey 200,192,192; navy 0,0,13). Earlier frame retraces
-are no longer used (they stay in git history); the launcher writes nothing into the texture pack.
+## The look
+The setup looks like the game's own title menu: the plank
+warehouse with its crates, the logo, one gold-framed panel, the menu font, words without button boxes, the chosen word
+yellow and blinking, green for what is done. Pixel art is scaled with nearest filtering straight to the window's
+resolution; only folder names, error messages and tool versions use a smooth font (Noto Sans).
+
+- **Nothing of the game is in the launcher or the repo.** As soon as a disc is identified, `gameart.rs` reads the textures from
+  its `bze/title.bze` and the font's character table from its `bin/bugs.exe`. Before that, or when anything there is not as
+  expected, the launcher shows its own art (`own.rs`: planks, paving, crates, frame and carrot drawn by code; Bowlby One SC
+  as a pixel font).
+- `theme.rs` is the description of one game's launcher: names, colours, which textures are used where, the room, the panel,
+  the disc editions. A launcher for another game brings its own `Theme` (and stand-ins in `own.rs`).
+- `text.rs`: every text in the game's six languages, named by its English wording; tests keep it complete. The launcher
+  speaks the language saved with the game (`saves/config.pc`), else the computer's; the game's own language is chosen in the game. Messages of the build tools stay English.
+- `room.rs` draws the room on the CPU, once per window size; `gfx.rs` is the drawing layer: layout units 1280 x 720, any window
+  from 640 x 360 up.
+- Keyboard (arrows, Tab, Enter/Space, Esc), mouse, and gamepads (D-pad or left stick; confirm and back by the button's label,
+  so A is A on a Nintendo pad too). The prompts at the bottom right follow the device used last.
+- The window opens as large as it was left (`window` in `launcher.cfg`). A new install asks Modern or Original before the first game (`look.rs`).
 
 ## Texture reading and upscaling
 `renowhere-texdump` (crate `port4/texdump`, advisor 2026-11-27) reads the textures with the game's own translated code,
 headless: per level it boots the level (as `rboot`) without a renderer and runs the original main loop for 14 s
 (the dev dump's window), keeping every upload as `<fnv16>_<w>x<h>.rgba` (the pack key). `--all` runs levels 1..62 in
 4 processes. Gate 2026-11-27: 4107 keys, identical to `dump.sh` (none missing, none extra), 3 min 34 s on the CPU,
-no window, no GPU. Level 0 = the title: the launcher's title capture uses it (the 4 logo/frame textures), with the
-game window as fallback.
+no window, no GPU. Level 0 = the title.
 
 Upscale step = `renowhere-texdump --all` into `<root>/texdump`, then `renowhere-upscale <texture dir> <texpack>
 <model>` (crate `port4/upscale`, game-agnostic library + this binary): 4x-UltraSharp (ESRGAN layout, 351 convs) in fp32
@@ -127,5 +141,10 @@ sha256 `36a340b5…bcbc` checked, then renamed), Choose file (same check) or Ski
 - `renowhere --make-manifest <iso> "<name>"` prints a `Disc` entry for `src/manifest.rs`.
 - Tests (need the user's ISO, local): `cargo test --release -p launcher` (ISO listing, extraction into
   a scratch home given by `RENOWHERE_TEST_HOME`).
-- Drafts: `spec/*.md` went to the local model; `iso.rs`, `setup.rs`, `art.rs`, `gfx.rs`, `ui.rs` were reviewed and
-  partly rewritten (marked in each file's header).
+- Seeing every screen: `cargo build --release -p launcher --features gallery`, then with a scratch `RENOWHERE_HOME`:
+  `LAUNCHER_GALLERY=1 LAUNCHER_SHOTS=shots renowhere --setup` shows each screen with a made-up state, saves a picture of it and
+  lists texts that do not fit. `LAUNCHER_LANG=0..5` (en fr de es it nl) and `LAUNCHER_WINDOW=<w>x<h>` pick language and size;
+  `LAUNCHER_GALLERY=input` checks keys, mouse and pad handling. Put `run/game/bze/title.bze` and `run/game/bin/bugs.exe` of
+  your disc into the scratch home for the original art. The feature is never part of a release.
+- Drafts: `spec/*.md` went to the local model; `iso.rs`, `setup.rs`, `ui.rs` were reviewed and partly
+  rewritten; the look (`theme.rs`, `gameart.rs`, `own.rs`, `room.rs`, `text.rs`, `gfx.rs`) is hand-written (the local model was off).

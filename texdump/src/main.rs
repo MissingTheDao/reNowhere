@@ -103,7 +103,7 @@ fn level(game: &str, out: &str, level: u32) -> Result<(), String> {
     for (base, bytes) in exe_data() { mem.add(base, bytes); }
     let hs = Rc::new(RefCell::new(HostStep { step: 0, ticks: 0, music: None, load: None, voices: None }));
     let gl = GlHost::new(SLOTS, None);
-    let mut host = RenderHost { inner: Host { pad: vec![], log: BTreeMap::new(), hs: hs.clone() }, gl, sim: Rc::new(Sim {}),
+    let mut host = RenderHost { inner: Host { pad: vec![], log: BTreeMap::new(), hs: hs.clone() }, gl, sim: Rc::new(Sim {}), menus: render::renderhost::own_menus(),
         io: render::loadio::LoadIo::new(std::path::PathBuf::from(game), render::loadio::HEAP_BASE, render::loadio::HEAP_SIZE) };
     sim::mem::DEMAND_ZERO.with(|d| d.set(true));
     sim::mem::MEM_HOOKS.store(false, std::sync::atomic::Ordering::Relaxed);

@@ -1,6 +1,7 @@
 //! GL 1.1 calls from the game's entry-point slots (stack words) onto retro-gl11 (module 4 backend 1). Drafted by the local
 //! model from tools/ai_specs/glhost_rs.md; review fixes by Claude: float arguments decoded from the words (the draft read
 //! them as addresses), ub colours take the low byte, the listed no-op functions, Vertex/Op import, named unmapped panic.
+mod faces;
 use retro_gl11::state::{State, Vertex, Op};
 /// GL output sent to another thread instead of the local renderer (two-thread rplay, step4/HIRES_HFR.md stage 3):
 /// the only three points where the GL host touches the renderer
@@ -28,6 +29,70 @@ pub fn image_band(v: &[retro_gl11::state::Vertex], proj: &[f32; 16]) -> Option<(
     let (lo, hi) = (((lo + 1.0) / 2.0).clamp(0.0, 1.0), ((hi + 1.0) / 2.0).clamp(0.0, 1.0));
     (lo > 0.01 && hi > lo).then_some((lo, hi))
 }
+thread_local! {
+    /// a picture is being handed over on this thread: if wgpu gives up in it, that is no crash of ours (the crash log asks, `gives_up`)
+    static HANDS_OVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+pub fn gives_up() -> bool { HANDS_OVER.with(|h| h.get()) }
+
+const NO_WINDOW_SURFACE: &str = "the window's surface is set up again";
+/// An empty picture as the first one, before this way of drawing is taken for good: whether the window's surface could be set up shows only
+/// then. A second try, for the first may have come too early. No picture for another reason (a minimised window) is no failure.
+pub fn takes_pictures(r: &mut GlRenderer) -> Result<(), String> {
+    let no_surface = |res: Result<Option<retro_wgpu::Image>, String>| res.err().filter(|e| e.starts_with(NO_WINDOW_SURFACE));
+    match no_surface(handed_over(r, false)).and_then(|_| no_surface(handed_over(r, false))) {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
+}
+/// The picture for the window. When the window's surface could not be set up, wgpu says nothing; asked for the next picture it panics instead of
+/// answering. So that is caught here: the picture is lost, the surface is set up again, and the game goes on.
+fn handed_over(r: &mut GlRenderer, capture: bool) -> Result<Option<retro_wgpu::Image>, String> {
+    HANDS_OVER.with(|h| h.set(true));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { if lost_surface() { panic!("NOSURFACE") } r.present_capture(capture) }));
+    HANDS_OVER.with(|h| h.set(false));
+    res.unwrap_or_else(|why| {
+        let why = why.downcast_ref::<String>().cloned().or_else(|| why.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+        r.host_draw().1.end_frame();
+        let (w, h) = r.surface_size();
+        r.resize_surface(w, h);
+        Err(format!("{NO_WINDOW_SURFACE} ({})", why.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")))
+    })
+}
+thread_local! { static NO_SURFACE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) }; }
+/// NOSURFACE=<n> (test aid): the first n pictures find no surface
+fn lost_surface() -> bool {
+    NO_SURFACE.with(|l| {
+        let left = l.get().unwrap_or_else(|| sim::env_var!("NOSURFACE").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        l.set(Some(left.saturating_sub(1)));
+        left > 0
+    })
+}
+/// the card gives no picture (a minimised window, a locked screen): that picture is skipped, counted and said now and then, and the
+/// game goes on. What the step has uploaded waits inside wgpu for the next submit, and a skipped picture makes none: without
+/// one here it piles up for as long as there is no picture.
+fn picture(r: &mut GlRenderer, capture: bool) -> Result<Option<retro_wgpu::Image>, String> {
+    let res = if refused() { r.host_draw().1.end_frame(); Err("no picture (NOPICTURE)".to_string()) } else { handed_over(r, capture) };
+    if let Err(e) = &res {
+        let gpu = r.host_draw().0;
+        gpu.queue.submit(std::iter::empty::<retro_wgpu::wgpu::CommandBuffer>());
+        let _ = gpu.device.poll(retro_wgpu::wgpu::PollType::Poll);
+        let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 5 || n % 500 == 0 { eprintln!("[gl] present failed ({n}x): {e}"); }
+    }
+    res
+}
+/// pictures skipped since the start
+pub static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// NOPICTURE=<from>-<to> (test aid): between those seconds of the run the card gives no picture
+fn refused() -> bool {
+    #[cfg(test)]
+    if REFUSE.with(|c| c.get()) { return true; }
+    sim::env_var!("NOPICTURE").ok().and_then(|v| v.split_once('-')).and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))
+        .is_some_and(|(a, b)| (a..b).contains(&t0().elapsed().as_secs_f32()))
+}
+#[cfg(test)]
+thread_local! { static REFUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 fn present_splash(r: &mut GlRenderer, splash: &mut Option<([f32; 3], u32, u32, u32, u32)>, done: bool, vp: (i32, i32, i32, i32), band: Option<(f32, f32)>, capture: bool) -> Result<Option<retro_wgpu::Image>, String> {
     r.set_vsync(crate::sdlwin::present_vsync());   // vsync only while the window is in front (player report P1; a cheap compare when unchanged)
     let (iw, _) = r.internal_size();
@@ -47,7 +112,7 @@ fn present_splash(r: &mut GlRenderer, splash: &mut Option<([f32; 3], u32, u32, u
             r.overlay(None, &t);
         }
     } else { *splash = None; }
-    let res = r.present_capture(pill || capture);
+    let res = picture(r, pill || capture);
     if let (true, Ok(Some(img))) = (pill, res.as_ref()) {
         let sx = img.width as f64 / iw.max(1) as f64;
         let (x0, x1) = ((vp.0 as f64 * sx).round() as u32, ((vp.0 + vp.2) as f64 * sx).round() as u32);
@@ -167,8 +232,14 @@ pub struct GlHost {
     pub pool_kind: Vec<u8>,
     /// keys of this frame's vertices in draw order (KEYSTAT diagnostics / the recorder)
     pub frame_keys: Vec<u64>,
+    /// how often the drawn corners were thrown away because a picture did not end; the lists beside them begin anew then, too
+    thrown: u32,
     /// the frame's vertex identities in vertex order, for crate::bblayers (retro-gl11 Vertex::src indexes it)
     pub layer_keys: Vec<u64>,
+    /// pictures of this frame that were drawn without OpenGL (crate::direct)
+    direct: crate::lists::Store,
+    /// DRAWCHECK: Modern's recorder as it was when the picture began
+    before: Option<crate::bbsnap::Recorder>,
     /// crate::bblayers::enabled() as of this frame's first vertex: a frame collects every identity or none
     pub layers_on: bool,
     /// the first recorded frame has arrived (rplay): the startup logos are over (crate::splash)
@@ -177,8 +248,6 @@ pub struct GlHost {
     pub scale_base: f32,
     /// inside a PS1-path primitive (rnPs1)
     ps1_path: bool,
-    /// the engine's vertex fog is off in this frame (the widescreen copies; renderhost r_fog_post): our per-pixel fog applies
-    pub fog_on: bool,
     /// the startup-logo fill of the last pillarboxed plain frame: colour, left fill end, right fill start (output pixels)
     splash: Option<([f32; 3], u32, u32, u32, u32)>,
     /// the camera (0x52fce0, 8 words) when this frame's first actor vertex was drawn (crate::decal::classify_frame)
@@ -218,6 +287,8 @@ thread_local! { static PLAQUE_PRIM: std::cell::Cell<bool> = const { std::cell::C
 static PLAQUES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 /// the title's copyright notice while its crisp replacement is in use (crate::menudraw::is_notice)
 static NOTICES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// the title's logo while our sharp picture of it is shown (crate::titlelogo)
+static LOGOS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 /// plaque texture sizes (name, w, h): the uv ends go to the edge texels' centres
 static PLAQUE_WH: std::sync::Mutex<Vec<(u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
 static PANELS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
@@ -230,6 +301,9 @@ static PS1VAR: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 fn hide_panel(t: u32) -> bool { crate::menuhost::OPEN_FLAG.load(std::sync::atomic::Ordering::Relaxed) && set_has(&PANELS, t) }
 fn set_has(s: &std::sync::Mutex<Vec<u32>>, n: u32) -> bool { s.lock().unwrap().contains(&n) }
 /// a title plaque texture (the logo and menu panel art, crate::menudraw::is_plaque)
+/// the title's logo or frame, which the PlayStation shows fully lit (crate::lettering::FULL_LIGHT); a texture pack's own picture stays as it is
+/// (Modern's frame is larger than the game's, too, but it is the game's own, enlarged point by point)
+pub fn is_fully_lit_tex(t: u32) -> bool { set_has(&PLAQUES, t) && (!set_has(&PACKED, t) || is_logo_tex(t) || is_panel_tex(t) && crate::menudraw::frame_is_the_games()) }
 pub fn is_plaque_tex(t: u32) -> bool { set_has(&PLAQUES, t) }
 thread_local! { static TITLE_NEAR_SAVED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
 /// a sampling request (set_nearest, rnNearest) while the title art's nearest override holds (TITLE_NEAR_SAVED): it becomes the
@@ -253,16 +327,23 @@ mod nearest_request_tests {
 
 /// 9.7 part 2: the title menu's art (logo, plaque) is sampled nearest under Modern's title (TitleInputV2); TITLENEAREST=0 (DIAG) off
 pub fn title_art_nearest(t: u32) -> bool {
-    set_has(&PLAQUES, t) && sim::features::on(sim::features::Feature::TitleInputV2) && sim::env_var!("TITLENEAREST").as_deref() != Ok("0")
+    // not our logo: made nearest, a smaller picture loses whole rows and columns, and its outlines became uneven steps
+    set_has(&PLAQUES, t) && !is_logo_tex(t) && sim::features::on(sim::features::Feature::TitleInputV2) && sim::env_var!("TITLENEAREST").as_deref() != Ok("0")
 }
+/// our sharp picture of the title's logo (crate::titlelogo)
+pub fn is_logo_tex(t: u32) -> bool { set_has(&LOGOS, t) }
+#[cfg(test)]
+pub fn mark_logo_tex(t: u32, on: bool) { set_put(&LOGOS, t, on); set_put(&PLAQUES, t, on); }
 /// a piece of the title's menu panel (the two 128x128 plaque textures; the snapshot path's draw needs it too)
 pub fn is_panel_tex(t: u32) -> bool { set_has(&PANELS, t) }
 #[cfg(test)]
 pub fn mark_panel_tex(t: u32, on: bool) { set_put(&PANELS, t, on); }
+#[cfg(test)]
+pub fn mark_enlarged_frame_tex(t: u32, on: bool) { for s in [&PANELS, &PLAQUES, &PACKED] { set_put(s, t, on); } }
 /// the game's next step deadline, slept to (the pacer's clock, renderhost::pacer_sleep, without its limiter check: the
 /// game draws uncapped between steps); no usable deadline: 1 ms, so a skipped swap never spins
 fn sleep_to_step(mem: &Mem) {
-    if crate::sdlwin::fast_replay() && crate::sdlwin::replaying() { return; }
+    if crate::sdlwin::fast_replay() && crate::sdlwin::replaying() || crate::sdlwin::vclock() { return; }
     let q = (mem.u32(0x4b1918) as u64 | (mem.u32(0x4b191c) as u64) << 32).max(1) as i128;
     let tpf = (mem.u32(0x7c95c8) as u64 | (mem.u32(0x7c95cc) as u64) << 32) as i64 as i128;
     let deadline = (mem.u32(0x7c95e8) as u64 | (mem.u32(0x7c95ec) as u64) << 32) as i64 as i128 + tpf;
@@ -405,12 +486,14 @@ impl GlHost {
             pool_local: vec![0; 35016],
             pool_kind: vec![0; 35016],
             frame_keys: Vec::new(),
+            thrown: 0,
             layer_keys: Vec::new(),
+            direct: Default::default(),
+            before: None,
             layers_on: crate::bblayers::enabled(),
             splash_done: false,
             scale_base: 1.0,
             ps1_path: false,
-            fog_on: false,
             splash: None,
             frame_cam: None,
             frame_fog_d: None,
@@ -462,8 +545,8 @@ impl GlHost {
                 let res = present_splash(r, &mut self.splash, !image_frame(&v), vp, image_band(&v, &proj), self.capture);
                 if res.is_ok() { count_present(pt); }
                 if let Ok(Some(img)) = &res { self.last_frame = Some((img.width, img.height, img.rgba.clone())); }   // FRAMESHOT
-                if let Err(e) = res { thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } N.with(|c| { c.set(c.get() + 1); if c.get() <= 5 || c.get() % 500 == 0 { eprintln!("[gl] present failed ({}x): {e}", c.get()); } }); }
                 self.swaps += 1; sim::stephash_port::note_swap();
+                crate::lists::give_back((v, ops));
             }
         }
     }
@@ -540,6 +623,7 @@ impl GlHost {
             self.state.snap = snap;
         }
         self.call_counts[id] += 1;
+        if crate::piecelog::on() { self.log_piece(mem, name, w); }
         if name.starts_with("glColor") && sim::env_var!("PANELLOG").is_ok() && set_has(&PLAQUES, self.state.bound_texture()) { eprintln!("PCOL {name} {:x?}", w); }
         // GLPROG=<n> (diagnostics, hand-written): every n GL calls, the entry counts of the texture path so far
         if let Some(every) = sim::env_var!("GLPROG").ok().and_then(|v| v.parse::<u32>().ok()) {
@@ -613,7 +697,9 @@ impl GlHost {
                 "wglSwapBuffers" => {
                     // BBLIT glrec.c bb_rec_publish: the step's snapshot, recorded call by call (rec_feed)
                     let mut snap = if BBGPU.load(std::sync::atomic::Ordering::Relaxed) { Some(Box::new(self.bbrec.get_or_insert_with(Default::default).take())) } else { None };
+                    if let Some(s) = &snap { crate::lists::note_recorded(s.verts.len(), s.overflow); }
                     let cam8 = self.frame_cam.take();
+                    let fog_d = self.frame_fog_d.take();   // of this picture alone: the next may be another level's
                     if sim::env_var!("CAMLOG").is_ok() { eprintln!("[cam8] {}", cam8.is_some()); }
                     // the snapshot's per-step fields and BBLIT's push-out (it reads the live actors, so here on the game thread)
                     if let Some(sn) = snap.as_mut() {
@@ -631,12 +717,12 @@ impl GlHost {
                         let g = mem.u32(0x52fd00);
                         sn.level = if g != 0 { Some(mem.u32(g + 0x10000)) } else { None };
                         sn.paused = mem.u8(0x4b226c) != 0;
-                        sn.fog_d = self.frame_fog_d.filter(|&d| d > 0 && self.fog_on && sim::env_var!("FOG").as_deref() == Ok("1")).map_or(0.0, |d| d as f64);
+                        sn.fog_d = fog_d.filter(|&d| d > 0 && sim::env_var!("FOG").as_deref() == Ok("1")).map_or(0.0, |d| d as f64);
                         // our Hor+ expands 3D x by xscale3d (aspect / 4:3); BBLIT's F_cull is the camera's compression, its inverse
                         sn.fcull = if self.state.xscale3d > 1.0 { 1.0 / self.state.xscale3d as f64 } else { 1.0 };
                     }
                     let hz = { let g = mem.u32(0x52fd00); let p = mem.u32(0x4b324c); (if g != 0 { mem.u32(g + 0x10000) } else { 0 }, if p > 0x10000 { mem.i32(p + 0xe8) } else { 0 }, crate::renderhost::LEVEL_GEN.load(std::sync::atomic::Ordering::Relaxed)) };
-                    let _ = self.state.take_frame(); self.frame_keys.clear(); self.layer_keys.clear(); self.layers_on = crate::bblayers::enabled();
+                    let _ = self.state.take_frame(); self.direct.clear(); self.frame_keys.clear(); self.layer_keys.clear(); self.layers_on = crate::bblayers::enabled();
                     self.ours = false;
                     let xs = self.state.xscale3d;
                     if let Some(sk) = self.sink.as_ref() { let build = mem.u32(0x4b18fc); let _ = sk.send(GlOut::Rec { cam: self.rec_cam, base: self.base, xs, cam8, hz, build, snap }); }
@@ -647,6 +733,27 @@ impl GlHost {
             }
         }
         self.exec(mem, name, w)
+    }
+    /// PIECELOG: this call for the list of drawn pieces (reads only)
+    fn log_piece(&self, mem: &Mem, name: &str, w: &[u32]) {
+        match name {
+            "glVertex3fv" => {
+                let p = w[0];
+                let (x, y, z) = self.pool_vertex(mem, p);
+                let owner = if (0x734de0..0x7bd960).contains(&p) && (p - 0x734de0) & 15 == 0 {
+                    let i = ((p - 0x734de0) >> 4) as usize;
+                    crate::piecelog::Owner { obj: self.pool_obj.get(i).copied().unwrap_or(0), local: self.pool_local.get(i).copied().unwrap_or(0),
+                        tag: self.pool_tag.get(i).copied().unwrap_or(0), kind: self.pool_kind.get(i).copied().unwrap_or(0) }
+                } else { crate::piecelog::Owner { tag: 15, ..Default::default() } };
+                crate::piecelog::vertex([x, y, z], owner);
+            }
+            "glTexImage2D" => {
+                let texel = match w[6] { 0x1908 => 4, 0x1907 => 3, _ => 0 };
+                crate::piecelog::upload(self.state.bound_texture(), w[3], w[4], (0..w[3] * w[4] * texel).map(|i| mem.u8(w[8] + i)));
+            }
+            "wglSwapBuffers" => crate::piecelog::swap(mem.u32(0x4b18fc)),
+            _ => crate::piecelog::call(name, w, [self.state.blend_mode as u32, self.state.color_scale.to_bits(), self.state.xscale3d.to_bits()]),
+        }
     }
     /// host draw option: the following draws sample nearest-neighbour (pixel-art sprites, the title restyle's icons);
     /// travels in the recorded stream as the pseudo call rnNearest so the render thread's replay applies it too
@@ -806,6 +913,7 @@ impl GlHost {
                 0
             }
             "glClear" => {
+                if crate::direct::checking() && crate::direct::is_waiting() { self.before = self.bbrec.clone(); }
                 self.state.clear(w[0]);
                 0
             }
@@ -845,11 +953,11 @@ impl GlHost {
             }
             "glColor4f" => {
                 // the title's plaques: the menu panel as on the PS1: its TMD (title #3) gives vertex colour 255 there and the
-                // PS1 modulates with 128 = neutral, so 255/128 (the PC draws it at 1.0); the logo stays at the PC's 1.0 (open:
-                // its PS1 TMD also says 255); playable build
+                // PS1 modulates with 128 = neutral, so 255/128 (the PC draws it at 1.0); the logo's says 255 as well and gets it in
+                // Modern; playable build
                 if sim::features::on(sim::features::Feature::TitleLogoDepth) && sim::env_var!("PLAQUEDEPTH").as_deref() != Ok("0")
                     && set_has(&PLAQUES, self.state.bound_texture()) {
-                    let t = self.state.bound_texture(); let k = if set_has(&PANELS, t) && !set_has(&PACKED, t) { 255.0 / 128.0 } else { 1.0 };   // pack art: its own colours (2026-11-26)
+                    let t = self.state.bound_texture(); let k = if set_has(&PANELS, t) && !set_has(&PACKED, t) || crate::lettering::as_on_playstation() && is_fully_lit_tex(t) { 255.0 / 128.0 } else { 1.0 };   // pack art: its own colours (2026-11-26)
                     self.state.color(k, k, k, f32::from_bits(w[3]));
                     crate::decal::LAST_ALPHA.with(|c| c.set(f32::from_bits(w[3])));
                     return 0;
@@ -916,6 +1024,11 @@ impl GlHost {
                     if o != 0 { (o as u64) << 16 | self.pool_local[i] as u64 } else { 0 }
                 } else { 0 };
                 if key == 0 && sim::env_var!("KEYSTAT").as_deref() == Ok("2") { thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } N.with(|c| { c.set(c.get() + 1); if c.get() % 5000 == 1 { eprintln!("[keystat] unkeyed pool vertex at {p:#x} calls {:x?}", sim::gen::CALLS.with(|c| c.borrow().clone())); } }); }
+                if self.thrown != self.state.overflow_resets {
+                    self.thrown = self.state.overflow_resets;
+                    self.frame_keys.clear();
+                    self.layer_keys.clear();
+                }
                 self.frame_keys.push(if key == 0 && !(0x734de0..0x7bd960).contains(&p) { 1 } else { key });   // 1 = outside the pool (KEYSTAT)
                 // VTXLOG (diagnostics, hand-written): every glVertex3fv position
                 if sim::env_var!("VTXLOG").is_ok() { eprintln!("VTX {} {} {}", mem.f32(p), mem.f32(p+4), mem.f32(p+8)); }
@@ -984,17 +1097,8 @@ impl GlHost {
                         pf.shadow = pf.kind == 2;
                         if pf.kind == 1 && self.frame_cam.is_none() { self.frame_cam = Some(crate::decal::camera_words(mem)); }
                         if sim::env_var!("KINDDBG").is_ok() { thread_local! { static H: std::cell::RefCell<[u32; 16]> = const { std::cell::RefCell::new([0; 16]) }; static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; } H.with(|h| h.borrow_mut()[pf.kind as usize & 15] += 1); N.with(|n| { n.set(n.get() + 1); if n.get() % 20000 == 0 { H.with(|h| eprintln!("[kinddbg] {:?}", h.borrow())); } }); }
-                        // the fog range of this build as BBLIT (fog.c bb_fog_build_begin / fog_params, audit B9): the level's stock D
-                        // fog_stock_d(4 u) (u = u16[0x4b38a0], + (9 f >> 1) u for fogDist f 0..2, capped 0xffff) x draw_dist
-                        // (draw_dist 200 %), not the live per-zone [0x4efb40]
-                        if z < 0.0 && self.frame_fog_d.is_none() {
-                            let u = mem.u16(0x4b38a0) as i32;
-                            let f = mem.i32(0x9ca83c);
-                            let b = 4 * u;
-                            let d = if (0..=2).contains(&f) { (b + ((9 * f) >> 1) * u).min(0xffff) } else { b };
-                            let m = crate::renderhost::DRAW_DIST as f64 / 100.0;
-                            self.frame_fog_d = Some((d as f64 * m).round() as i32);
-                        }
+                        // the fog of a picture with depth has the level's range, not that of the room Bugs is in
+                        if z < 0.0 && self.frame_fog_d.is_none() { self.frame_fog_d = Some(sim::game::picture::eye::distance::of_level(mem)); }
                         // the backdrop actor (flags recorded at part-write time, sim PART_KINDS + 0x10; reading the current
                         // object here at draw time saw a later object, 2026-11-26)
                         pf.sky = kfl & 0x10 != 0;
@@ -1106,6 +1210,7 @@ impl GlHost {
                         let (w0, h0) = (width, height);
                         let piece = crate::menudraw::panel_piece(width, height, &rgba);
                         let see_through = matches!(upload_variant_mode(mem, name), 0..=3);
+                        if (width, height) == (512, 128) { crate::i18n::set_lang(crate::menuhost::language(mem)); }   // the title is loaded before the first poll
                         let (width, height, rgba) = crate::menudraw::replace_texture(width, height, &rgba, see_through).unwrap_or((width, height, rgba));
                         if let Some(i) = piece { crate::menudraw::offer_panel_art(i, width, height, &rgba); }   // as drawn (a texture pack's too)
                         // PS1 semi-transparency (crate::primsort::ps1_split): a variant texture's colour back to the PS1 texel's
@@ -1135,6 +1240,8 @@ impl GlHost {
                                 v
                             } else { rgba }
                         };
+                        if sim::env_var!("SHRINKLOG").is_ok() && (width, height) != (w0, h0) { eprintln!("[shrink] tex {name}: {w0}x{h0} replaced by {width}x{height}"); }
+                        set_put(&LOGOS, name, plaque && height != h0 && crate::titlelogo::is_picture(width, height));
                         set_put(&PACKED, name, plaque && (width, height) != (w0, h0));   // a texture-pack version (its own colours)
                         { let mut v = PLAQUE_WH.lock().unwrap(); v.retain(|e| e.0 != name); if plaque { v.push((name, width, height)); } }   // the size as drawn (a texture-pack upscale is larger)
                         if let Some(s) = self.sink.as_ref() { let _ = s.send(GlOut::Tex { name, w: width, h: height, rgba }); }
@@ -1160,7 +1267,8 @@ impl GlHost {
             }
             "glTexParameterf" | "glTexParameteri" if sim::env_var!("MIPLOG").is_ok() => { thread_local! { static S: std::cell::RefCell<std::collections::BTreeSet<(u32, u32)>> = Default::default(); } let v = if name == "glTexParameterf" { f32::from_bits(w[2]) as u32 } else { w[2] }; if S.with(|m| m.borrow_mut().insert((w[1], v))) { eprintln!("[miplog] {name} pname {:#x} value {:#x}", w[1], v); } 0 }
             "glDepthRange" | "glTexParameterf" | "glTexParameteri" | "glTexEnvf" | "glTexEnvi" | "glHint" | "glShadeModel"
-            | "glPolygonMode" | "glFinish" | "glFlush" | "glPixelStorei" | "glCullFace" | "glFrontFace" => 0,
+            | "glPolygonMode" | "glFinish" | "glPixelStorei" | "glCullFace" | "glFrontFace" => 0,
+            "glFlush" => { self.draw_waiting(mem); 0 }
             "glGetError" => 0,
             "glGetString" => 0,
             "wglSwapBuffers" => {
@@ -1175,20 +1283,25 @@ impl GlHost {
                     self.prev_keys = Some(set);
                 }
                 if sim::env_var!("SWAPLOG").is_ok() { thread_local! { static T0: std::time::Instant = std::time::Instant::now(); } T0.with(|t| eprintln!("[swap] {:.3}", t.elapsed().as_secs_f64() * 1000.0)); }
-                let (mut v, mut ops) = self.state.take_frame();
+                if sim::env_var!("LISTS").is_ok() { self.direct.note(); }
+                let (mut v, mut ops) = self.direct.put_in(self.state.take_frame());
+                if crate::direct::checking() { crate::direct::check(&v, &ops); }
                 // the title's plaque on the pause panel rectangle in plain frames (BBLIT's snapshot frames: bbgpu::title_panel_place;
                 // they return before this). Both presets: Modern draws the title as plain frames too (the snapshot gate is off there)
                 title_plaque_place(&mut v, &ops, &self.state.matrix(0x1701), self.state.viewport_rect());
                 // floor layers (crate::bblayers): layers drawn over their own surface as the PS1 draws them
-                let lk = std::mem::take(&mut self.layer_keys);
-                if self.layers_on { crate::bblayers::mark_layers_gl(&v, &mut ops, &lk); }
+                if self.layers_on { crate::bblayers::mark_layers_gl(&v, &mut ops, &self.layer_keys); }
+                self.layer_keys.clear();
                 self.layers_on = crate::bblayers::enabled();
                 if sim::env_var!("SWAPLOG").as_deref() == Ok("2") && self.sink.is_some() && self.swaps % 200 == 0 { eprintln!("[swap-sink] {} calls {:x?} ops {}", self.swaps, sim::gen::CALLS.with(|c| c.borrow().clone()), ops.len()); }
                 // the loading picture's first frame (the hold counts from it)
                 { let mut lp = crate::menuhost::LOADPIC.lock().unwrap(); if *lp == Some(None) { *lp = Some(Some(std::time::Instant::now())); } }
                 if let Some(s) = self.sink.as_ref() {
                     let _ = s.send(GlOut::Frame { v, ops, proj: self.state.matrix(0x1701), vp: self.state.viewport_rect(), base: self.base });
-                } else if !self.same_frame(mem) { self.present_frame(&v, &ops); }
+                } else {
+                    if !self.same_frame(mem) { self.present_frame(&v, &ops); }
+                    crate::lists::give_back((v, ops));
+                }
                 1
             }
             "wglChoosePixelFormat" => 1,
@@ -1282,5 +1395,52 @@ mod slot_table_tests {
         let b = GlHost::new("slot\tname\n00000020\tglEnd\n", None);
         assert!(std::ptr::eq(a.slot_names[a.slot_id(0x14).unwrap()], b.slot_names[b.slot_id(0x20).unwrap()]));
         assert!(a.counts().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod skipped_pictures {
+    use super::*;
+    /// Needs a graphics card (no window): `cargo test -- --ignored no_picture`.
+    /// The card refuses 200 pictures in a row while every step uploads new geometry, as Modern does: the game goes on, the lists
+    /// come back, and what the card holds does not grow. The same steps without the submit do grow, so the measure is shown to see it.
+    #[test]
+    #[ignore]
+    fn no_picture_is_skipped_and_nothing_piles_up() {
+        const STEPS: usize = 200; const BYTES: usize = 256 * 1024;
+        let mut r = GlRenderer::new_headless(retro_wgpu::Backend::Vulkan, 64, 64).expect("a card");
+        let held = |r: &mut GlRenderer| r.host_draw().0.device.generate_allocator_report().expect("report").total_allocated_bytes;
+        let step = |r: &mut GlRenderer, old: &mut Option<retro_wgpu::BufferId>| {
+            let (gpu, rr, ..) = r.host_draw();
+            if let Some(b) = old.take() { rr.destroy_buffer(b); }
+            *old = Some(rr.create_vertex_buffer(gpu, &vec![7u8; BYTES]));
+        };
+        let (mut splash, mut old, vp) = (None, None, (0, 0, 64, 64));
+        assert!(present_splash(&mut r, &mut splash, true, vp, None, false).is_ok());
+        let start = held(&mut r);
+        REFUSE.with(|c| c.set(true));
+        let before = SKIPPED.load(std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..STEPS { step(&mut r, &mut old); assert!(present_splash(&mut r, &mut splash, true, vp, None, false).is_err()); }
+        assert_eq!(SKIPPED.load(std::sync::atomic::Ordering::Relaxed) - before, STEPS as u64);
+        let grown = held(&mut r).saturating_sub(start);
+        assert!(grown < 20 * BYTES as u64, "{grown} bytes more after {STEPS} skipped pictures");
+        for _ in 0..STEPS { step(&mut r, &mut old); r.host_draw().1.end_frame(); }
+        let piled = held(&mut r).saturating_sub(start);
+        assert!(piled > 100 * BYTES as u64, "without a submit only {piled} bytes more: this test measures nothing");
+        eprintln!("skipped pictures: {} KB more with the submit, {} KB without", grown / 1024, piled / 1024);
+        REFUSE.with(|c| c.set(false));
+        assert!(present_splash(&mut r, &mut splash, true, vp, None, false).is_ok(), "the next picture is shown again");
+        // a surface that could not be set up: wgpu panics, two pictures are lost, the third is shown
+        NO_SURFACE.with(|n| n.set(Some(2)));
+        for _ in 0..2 {
+            let why = present_splash(&mut r, &mut splash, true, vp, None, false).expect_err("no surface");
+            assert!(why.contains("set up again (NOSURFACE)") && !gives_up(), "{why}");
+        }
+        assert!(present_splash(&mut r, &mut splash, true, vp, None, false).is_ok());
+        // before a way of drawing is chosen: one lost picture is forgiven, two are not
+        for (lost, fine) in [(0, true), (1, true), (2, false)] {
+            NO_SURFACE.with(|n| n.set(Some(lost)));
+            assert_eq!(takes_pictures(&mut r).is_ok(), fine, "{lost}");
+        }
     }
 }

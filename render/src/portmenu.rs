@@ -103,11 +103,11 @@ pub const MAIN_TABS: usize = 5;
 pub const ADV_TABS: usize = 3;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item { Continue, Music, Fx, Quit, Preset, Base, Resolution, Display, FrameRate, Msaa, FadeIn, Shadows, LangScreen,
-    RightStick, Glyphs, ButtonLayout, ShowAdvanced, MouseSens, MouseInvert, Joystick, Keyboard, FogDistance, Toggle(Tk) }
+    RightStick, Glyphs, ButtonLayout, ShowAdvanced, MouseSens, Rumble, LetterShadow, MouseInvert, Joystick, Keyboard, FogDistance, Toggle(Tk) }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tk { Widescreen, HudEdges, Ps1Res, BblitRenderer, Smooth, HighRes, Perspective, TexturePack, Ps1Light,
     Ps1Blend, Ps1TexColours, Fog, Haze, DrawDistance, WiderActivation, Decals, TransLayers, SkyDome, QuadFix, WholeQuads, TitleLogoDepth, PartPool,
-    SoundFixes, LoadingHold, PauseBg, RestyledMenus, KeepLayout, ReplacedTextures, AnalogWalk, JumpBuffer, CamSwap, ButtonIcons, GroundDepth, Ps1Hud, Ps1Sounds, Ps1Speech, EnglishSpeech, FontMenus, FontTexts, MouseCamera, Ps1Order }
+    SoundFixes, SoundSides, SoundLevels, MusicPlaysOn, PauseDarkens, NoStrays, LoadingHold, PauseBg, RestyledMenus, KeepLayout, ReplacedTextures, AnalogWalk, JumpBuffer, CamSwap, ButtonIcons, GroundDepth, Ps1Hud, Ps1Sounds, Ps1Speech, EnglishSpeech, FontMenus, FontTexts, MouseCamera, Ps1Order }
 pub const SECTIONS: [&[Item]; 9] = [
   // Game: the volumes, English speech (a voice setting; shown only in another game language), the actions
   &[Item::Music, Item::Fx, Item::Toggle(Tk::EnglishSpeech), Item::Continue, Item::Quit],
@@ -327,6 +327,11 @@ impl PortMenu {
             Tk::TitleLogoDepth => self.s.t.title_logo_depth,
             Tk::PartPool => self.s.t.part_pool,
             Tk::SoundFixes => self.s.t.sound_fixes,
+            Tk::SoundSides => self.s.t.sound_sides,
+            Tk::SoundLevels => self.s.t.sound_levels,
+            Tk::MusicPlaysOn => self.s.t.music_plays_on,
+            Tk::PauseDarkens => self.s.t.pause_darkens,
+            Tk::NoStrays => self.s.t.no_strays,
             Tk::LoadingHold => self.s.t.loading_hold,
             Tk::PauseBg => self.s.t.pause_bg,
             Tk::EnglishSpeech => self.s.t.english_speech,
@@ -373,6 +378,11 @@ impl PortMenu {
             Tk::TitleLogoDepth => self.s.t.title_logo_depth = v,
             Tk::PartPool => self.s.t.part_pool = v,
             Tk::SoundFixes => self.s.t.sound_fixes = v,
+            Tk::SoundSides => self.s.t.sound_sides = v,
+            Tk::SoundLevels => self.s.t.sound_levels = v,
+            Tk::MusicPlaysOn => self.s.t.music_plays_on = v,
+            Tk::PauseDarkens => self.s.t.pause_darkens = v,
+            Tk::NoStrays => self.s.t.no_strays = v,
             Tk::LoadingHold => self.s.t.loading_hold = v,
             Tk::PauseBg => self.s.t.pause_bg = v,
             Tk::EnglishSpeech => self.s.t.english_speech = v,
@@ -480,6 +490,8 @@ impl PortMenu {
                 vec![]
             }
             Item::FadeIn => { self.s.t.fade_in = Self::cycle(&[0.0, -1.0, 0.5, 1.0, 2.0], self.s.t.fade_in, dir); vec![] }
+            Item::Rumble => { self.s.t.rumble = Self::cycle(&[0, 1, 2], self.s.t.rumble, dir); vec![] }
+            Item::LetterShadow => { self.s.t.letter_shadow = Self::cycle(&[0, 1, 2], self.s.t.letter_shadow, dir); crate::lettering::set_shadow(self.s.t.letter_shadow); vec![] }   // seen at once
             Item::LangScreen if crate::langscreen::europe() => {
                 self.s.start_language = match self.s.start_language { LangScreen::Never => LangScreen::First, LangScreen::First => LangScreen::Every, LangScreen::Every => LangScreen::Never }; vec![]
             }
@@ -523,6 +535,8 @@ impl PortMenu {
             Item::LangScreen => "Language screen",
             Item::RightStick => "Right stick camera",
             Item::MouseSens => "Mouse speed",
+            Item::Rumble => "Rumble",
+            Item::LetterShadow => "Letter shadow",
             Item::MouseInvert => "Invert mouse",
             Item::Glyphs => "Icon style",
             Item::ButtonLayout => "Button layout",
@@ -557,6 +571,11 @@ impl PortMenu {
                 Tk::TitleLogoDepth => "Title logo depth",
                 Tk::PartPool => "More actors",
                 Tk::SoundFixes => "Sound fixes",
+                Tk::SoundSides => "Right sound sides",
+                Tk::SoundLevels => "PS1 sound levels",
+                Tk::MusicPlaysOn => "Music plays on",
+                Tk::PauseDarkens => "Darker pause",
+                Tk::NoStrays => "Hide stray objects",
                 Tk::LoadingHold => "Loading Screens",
                 Tk::PauseBg => "Pause in Background",
                 Tk::EnglishSpeech => "English speech",
@@ -625,6 +644,8 @@ impl PortMenu {
                 }
             }
             Item::MouseSens => Some(format!("{} %", self.s.mouse_sens)),
+            Item::Rumble => Some(["Off", "Weak", "Normal"][self.s.t.rumble.min(2) as usize].into()),
+            Item::LetterShadow => Some(["Off", "On", "Extra"][self.s.t.letter_shadow.min(2) as usize].into()),
             Item::MouseInvert => Some(if self.s.mouse_invert { "On" } else { "Off" }.into()),
             Item::RightStick => {
                 match self.s.t.right_stick {
@@ -687,6 +708,8 @@ impl PortMenu {
             Item::LangScreen => "The PS1's language choice at start; Every start brings it back (needs the PS1 disc imported)",
             Item::RightStick => "Turn the camera with the right stick",
             Item::MouseSens => "How fast the mouse turns the camera",
+            Item::Rumble => "The controller shakes as on the PlayStation",
+            Item::LetterShadow => "A dark edge on the letters; Extra also shades them from light to dark",
             Item::MouseInvert => "The mouse turns the camera the other way",
             Item::Glyphs => "Which controller's button pictures are shown",
             Item::ButtonLayout => {
@@ -719,6 +742,11 @@ impl PortMenu {
             Item::Toggle(Tk::TitleLogoDepth) => "The title's logo in front of the time machine",
             Item::Toggle(Tk::PartPool) => "Room for more characters on screen",
             Item::Toggle(Tk::SoundFixes) => "Looping sounds stop when you walk away",
+            Item::Toggle(Tk::SoundSides) => "Sounds come from the side their source is on",
+            Item::Toggle(Tk::SoundLevels) => "Sounds get softer with distance as on the PlayStation",
+            Item::Toggle(Tk::MusicPlaysOn) => "The music does not start again after each death",
+            Item::Toggle(Tk::PauseDarkens) => "The pause darkens the picture without a grey veil",
+            Item::Toggle(Tk::NoStrays) => "No far objects of rooms that are not in the picture",
             Item::Toggle(Tk::LoadingHold) => "Loading screens stay 3 seconds, as the logos",
             Item::Toggle(Tk::PauseBg) => "The game stops and goes silent while its window is not in front, as the original",
             Item::Toggle(Tk::EnglishSpeech) => "Voices in English, texts in your language (from the next level)",
@@ -743,7 +771,7 @@ impl PortMenu {
     fn restart(it: Item) -> bool {
         !matches!(it, Item::Joystick | Item::Keyboard | Item::FogDistance | Item::Continue | Item::Music | Item::Fx | Item::Quit |
                     Item::Preset | Item::Resolution | Item::Display | Item::FrameRate | Item::ShowAdvanced |
-                    Item::Glyphs | Item::ButtonLayout | Item::MouseSens | Item::MouseInvert | Item::Toggle(Tk::MouseCamera) | Item::Toggle(Tk::Decals) | Item::Toggle(Tk::GroundDepth) | Item::Toggle(Tk::Ps1Hud) | Item::Toggle(Tk::Ps1Order) | Item::Toggle(Tk::Ps1Sounds) | Item::Toggle(Tk::Ps1Speech) |
+                    Item::Glyphs | Item::LetterShadow | Item::ButtonLayout | Item::MouseSens | Item::MouseInvert | Item::Toggle(Tk::MouseCamera) | Item::Toggle(Tk::Decals) | Item::Toggle(Tk::GroundDepth) | Item::Toggle(Tk::Ps1Hud) | Item::Toggle(Tk::Ps1Order) | Item::Toggle(Tk::Ps1Sounds) | Item::Toggle(Tk::Ps1Speech) |
                     Item::Toggle(Tk::TransLayers) | Item::Toggle(Tk::TitleLogoDepth) |
                     Item::Toggle(Tk::ButtonIcons) | Item::Toggle(Tk::FontMenus) | Item::Toggle(Tk::FontTexts) | Item::Toggle(Tk::RestyledMenus) | Item::Toggle(Tk::KeepLayout) |
                     Item::Toggle(Tk::ReplacedTextures) | Item::Toggle(Tk::LoadingHold) | Item::Toggle(Tk::PauseBg) | Item::Toggle(Tk::EnglishSpeech))
@@ -838,6 +866,7 @@ impl PortMenu {
                    sim::features::Feature::TransLayers |
                    sim::features::Feature::TitleLogoDepth |
                    sim::features::Feature::ButtonIcons |
+                   sim::features::Feature::NoStrays |
                    sim::features::Feature::FontMenus |
                    sim::features::Feature::FontTexts |
                    sim::features::Feature::RestyledMenus |
@@ -874,6 +903,8 @@ mod tests {
                 if pass == 1 && !second.contains(&it) { continue; }
                 // the game's own two screens and its fog distance: on the pages only (the old tabs lie over the game's own menu, which has them)
                 if matches!(it, Item::Joystick | Item::Keyboard | Item::FogDistance) { continue; }
+                // younger than the pages: nobody sees the old tabs with them, only recordings made before still open those
+                if matches!(it, Item::Rumble | Item::LetterShadow | Item::Toggle(Tk::SoundSides | Tk::SoundLevels | Tk::MusicPlaysOn | Tk::PauseDarkens | Tk::NoStrays)) { continue; }
                 let mut st = PortSettings::fresh();
                 st.show_advanced = true;
                 if pass == 1 { st.t.bblit_renderer = true; }
@@ -942,7 +973,7 @@ mod tests {
             let tabs: Vec<Item> = (0..SECTIONS.len()).flat_map(|t| section_in(t, europe)).chain([Item::Toggle(Tk::EnglishSpeech)]).collect();
             let b = Build { europe, ps1_extras: false, release: true, english_game: false };
             let pages: Vec<Item> = SUBS.iter().flat_map(|&s| rows(s, b)).collect();
-            for (name, list, extra) in [("tabs", tabs, &[][..]),
+            for (name, list, extra) in [("tabs", tabs, &[("sound_sides", "younger than the pages"), ("sound_levels", "younger than the pages"), ("music_plays_on", "younger than the pages"), ("pause_darkens", "younger than the pages"), ("no_strays", "younger than the pages"), ("rumble", "younger than the pages"), ("letter_shadow", "younger than the pages")][..]),
                 ("pages", pages, &[("title_input_v2", "goes with restyled_menus"), ("restyled_menus", "the pages belong to the new menus; the preset leaves them (MENU-HIRES-DESIGN 12.7)"), ("show_advanced", "the pages have no advanced tabs")][..])] {
                 let have: Vec<String> = list.iter().filter(|i| !matches!(i, Item::Preset | Item::Music | Item::Fx | Item::Continue | Item::Quit)).flat_map(|&i| keys_of_row(i, europe)).collect();
                 let us = !europe && !have.iter().any(|h| h == "start_language");   // the US edition has one language and no such screen: no row

@@ -46,6 +46,7 @@ pub const VF_SKY: u8 = 2;
 #[derive(Clone, Copy)]
 struct Shadow { caps: u32, bsrc: u32, bdst: u32, afunc: u32, dfunc: u32, shade: u32, tex: u32, matrix_mode: u32, aref: f32, ortho: [f64; 6], rgba: u32, u: f32, v: f32 }
 
+#[derive(Clone)]
 pub struct Recorder { sh: Shadow, in_begin: bool, cur_mode: u32, block_state: u16, prim_fill: u32, snap: Snapshot }
 
 impl Default for Recorder { fn default() -> Self { Self::new() } }
@@ -132,6 +133,38 @@ impl Recorder {
         }
     }
 
+    /// A whole face; `place` None: it has none in a texture. Colours and places stay for what comes after it, as with single calls.
+    pub fn face(&mut self, corners: &[(BbVert, Option<[f32; 2]>)]) {
+        self.cur_mode = if corners.len() == 4 { 7 } else { 4 };
+        self.prim_fill = 0;
+        self.block_state = self.capture_state();
+        for (c, place) in corners {
+            self.sh.rgba = c.rgba;
+            if let Some([u, v]) = *place { (self.sh.u, self.sh.v) = (u, v); }
+            self.put_vertex(c.x, c.y, c.z, c.tag, c.obj, c.local, c.fl);
+        }
+        self.close_block();
+    }
+
+    /// The first difference between what two recorders have: every primitive with its state and corners.
+    pub fn differs(&self, new: &Recorder) -> Option<String> {
+        let (a, b) = (&self.snap, &new.snap);
+        for (i, (p, q)) in a.prims.iter().zip(&b.prims).enumerate() {
+            let (s, t) = (&a.states[p.state as usize], &b.states[q.state as usize]);
+            if s != t { return Some(format!("face {i}: {s:?} | {t:?}")); }
+            if p.nverts != q.nverts { return Some(format!("face {i}: {} corners | {}", p.nverts, q.nverts)); }
+            for k in 0..p.nverts as usize {
+                let (v, w) = (&a.verts[p.first as usize + k], &b.verts[q.first as usize + k]);
+                let bits = |v: &BbVert| [v.x, v.y, v.z, v.u, v.v].map(f32::to_bits);
+                if bits(v) != bits(w) || (v.rgba, v.obj, v.local, v.tag, v.fl) != (w.rgba, w.obj, w.local, w.tag, w.fl) { return Some(format!("face {i} corner {k}: {v:?} | {w:?}")); }
+            }
+        }
+        if (a.prims.len(), a.verts.len(), a.overflow) != (b.prims.len(), b.verts.len(), b.overflow) { return Some(format!("{} faces | {}", a.prims.len(), b.prims.len())); }
+        let last = |s: &Shadow| (s.caps, s.bsrc, s.bdst, s.afunc, s.dfunc, s.shade, s.tex, s.rgba, [s.aref, s.u, s.v].map(f32::to_bits), s.ortho);
+        (last(&self.sh) != last(&new.sh)).then(|| format!("what is left for the next drawing: {:?} | {:?}", last(&self.sh), last(&new.sh)))
+    }
+    pub fn faces(&self) -> usize { self.snap.prims.len() }
+
     /// the step's snapshot (an open block is closed as at glEnd); the shadow state carries over to the next step
     pub fn take(&mut self) -> Snapshot {
         self.close_block();
@@ -162,5 +195,39 @@ mod tests {
         // 1 -> 255, 0.5 -> 128 (127.5 + 0.5 = 128), 0 -> 0, 0.25 -> 64 (63.75 + 0.5 = 64.25)
         assert_eq!(s.verts[0].rgba, 255 | 128 << 8 | 64 << 24);
         assert_eq!(s.prims[0].nverts, 4);
+    }
+
+    /// A face given as a whole and corner by corner; every single error is found, also in what stays for the next drawing.
+    #[test]
+    fn a_whole_face_is_recorded_like_its_calls() {
+        let corner = |k: u16| BbVert { x: k as f32, y: 2.0, z: -10.0, rgba: pack_rgba(1.0, 0.5, 0.0, 0.25), obj: 9, local: k, tag: 1, fl: VF_SKY, ..Default::default() };
+        let start = || { let mut r = Recorder::new(); r.call("glEnable", &[0x0de1], None); r.call("glBindTexture", &[0x0de1, 7], None); r };
+        let calls = |n: u16| {
+            let mut r = start();
+            r.call("glBegin", &[if n == 4 { 7 } else { 4 }], None);
+            for k in 0..n {
+                r.call("glColor4f", &[fb(1.0), fb(0.5), fb(0.0), fb(0.25)], None);
+                r.call("glTexCoord2f", &[fb(k as f32), fb(0.5)], None);
+                r.call("glVertex3f", &[], Some((k as f32, 2.0, -10.0, 1, 9, k, VF_SKY)));
+            }
+            r.call("glEnd", &[], None);
+            r
+        };
+        let face = |n: u16, change: &dyn Fn(&mut Vec<(BbVert, Option<[f32; 2]>)>)| {
+            let mut c: Vec<_> = (0..n).map(|k| (corner(k), Some([k as f32, 0.5]))).collect();
+            change(&mut c);
+            let mut r = start();
+            r.face(&c);
+            r
+        };
+        for n in [3, 4] { assert_eq!(calls(n).differs(&face(n, &|_| ())), None); }
+        assert!(calls(3).differs(&face(4, &|_| ())).is_some());
+        assert!(calls(3).differs(&start()).is_some(), "nothing recorded is no equality");
+        let changes: [&dyn Fn(&mut Vec<(BbVert, Option<[f32; 2]>)>); 5] =
+            [&|c| c[1].0.z = -10.5, &|c| c[2].0.rgba ^= 1, &|c| c[0].0.obj = 8, &|c| c[2].0.fl = 0, &|c| c[2].1 = None];
+        for (i, change) in changes.into_iter().enumerate() { assert!(calls(3).differs(&face(3, change)).is_some(), "change {i}"); }
+        let mut r = face(3, &|_| ());
+        r.call("glDisable", &[0x0de1], None);
+        assert!(calls(3).differs(&r).is_some(), "what is left behind");
     }
 }

@@ -35,15 +35,17 @@ Nothing from the game is downloaded, and nothing from the game is in this reposi
   sound and gameplay fixes, anti-aliasing (MSAA 2x / 4x / 8x or SMAA).
 - **Fixes of the PC version's own bugs**, on in Modern: for example the dark shapes on the floor of the time machine,
   where you choose a level, are gone (the PC version's depth test cut the floor's glow layers), and a skipped talk no
-  longer leaves the wrong music playing in a boss fight.
+  longer leaves the wrong music playing in a boss fight. Sounds come from the side their source is on and get softer with distance, the
+  music plays on after a death, and stray objects far away are hidden. Each has its own row under Settings > Game fixes.
 - **The PlayStation version's drawing order** in about half of the levels (Modern): it fixes surfaces that flickered or
   covered each other wrongly. The other levels look better without it and keep the PC version's.
 - **Renderer:** Vulkan on Linux; DirectX 12 by default on Windows (Vulkan and OpenGL as fallbacks).
 - **Controllers:** any controller SDL recognises. In Modern the game's hints show that controller's buttons: Xbox,
   PlayStation, Switch, GameCube, Steam Controller, Steam Deck, or a neutral set.
+- **Rumble**, as on the PlayStation: Off, Weak or Normal under Settings > Controls.
 - **Keyboard and mouse:** W, A, S, D for walking and Space for jumping, and a mouse camera with its own speed and
   invert setting; on in Modern. The mouse is taken only while you play and let go in menus and when the window loses focus.
-- **Menus:** in Modern, title, pause and settings menus in the game's own letters, drawn sharp at your resolution, in
+- **Menus:** in Modern, title, pause and settings menus in the PlayStation version's colours and the game's own letters, drawn sharp at your resolution, in
   the game's language (English, French, German, Spanish, Italian, Dutch). Settings opens from the title screen and from
   the pause menu; its first row is the preset, its pages are Video, Controls, Sound, Graphics, Game fixes, Menus and Advanced. Original keeps the PC
   version's own menus; there, press Select or F10 on the title screen or in the pause menu for the same Settings.
@@ -113,14 +115,13 @@ files as well.
 
 ## How the trick works
 
-reNowhere's own code (renderer, sound, input, menus, launcher) is in this repository. Most of the game's logic is not:
-it is translated on your computer, from your copy, by the tools in `tools/`: decompile, apply this repository's
-reference patches, translate to Rust, compile. The generated code is checked against a fixed list of hashes, so every
-player builds from the same tested code.
+reNowhere's own code (renderer, sound, input, menus, launcher) is in this repository. So are about 500 of the game's
+functions, rewritten to make the game faster and easier to improve. These are our own code, written after studying how the
+original functions work.
 
-Some of the game's functions are being replaced, step by step, with versions rewritten by hand, to make the game faster
-and easier to improve. These are our own code, written after studying how the original functions work, and they are part
-of this repository. So far that is one: the function that draws each frame.
+The rest is translated on your computer, from your copy, by the tools in `tools/`: decompile, apply this repository's
+reference patches, translate to Rust, compile. The generated code is checked against a fixed list of hashes, so every
+player builds from the same code.
 
 ## Where things live
 
@@ -144,32 +145,12 @@ reNowhere was written mostly by AI (Anthropic's Claude and a local language mode
 maintainer, who sets the goals, tests every build and decides what ships. Each change is checked against the original
 game's behaviour before it lands.
 
-## What was checked for 0.4.0
+## How it is checked
 
-reNowhere is checked against the original PC game (US 1.6) playing the same recorded input. These checks ran while 0.4.0
-was made, in the Original look; the two boss fights and the menu runs were repeated shortly before the release.
-
-- **Played sessions:** nine recorded sessions of a person playing, about 580,000 game steps (more than five hours), across
-  64 levels, boss fights and story scenes. The game's state was compared with the original's at every step and the sound
-  effects, music and speech it started as well: they matched, apart from a few leftover memory values that the game did not
-  use again.
-- **Two boss fights** (3,027 and 5,799 steps) are among them; on them, the last builds before the release gave exactly the
-  same record again.
-- **Pictures:** one frame in 30 from those sessions, about 19,000 in all, was compared with the original's. None failed; a
-  handful could not be compared, and menu and text screens were left out.
-- **Original's title and pause menus:** scripted runs through both gave the same state as the original game.
-- **The PlayStation drawing order does not change the play:** eight of those sessions gave the same record with it on.
-- **European edition:** its build plays the second boss fight step for step like the US build. It was not compared with
-  the original European game as closely.
-- **Fresh installs:** both editions, with the release files, on Linux and under Wine, from the disc image to Nowhere,
-  the pause menu and back to the title. Each build generated the expected code. On a mini PC with Windows 11 (Intel
-  N150) the US edition was installed from the release file too, played into Nowhere, and switched to full screen and
-  back.
-- **Saves:** a 0.3.1 save loads in 0.4.0, and a game saved in 0.4.0 loads again.
-
-Not checked: the other levels and scenes against the original, and anything a player does that is not in those sessions.
-Modern has no original to compare with; its pictures were looked at by eye. Report anything that plays differently from
-the original.
+reNowhere is compared with the original PC game (US 1.6): both play the same recorded input, and the game's state is compared after
+every step, in the Original look. The European edition and Modern are compared with earlier versions of reNowhere. Not every level
+and scene is covered, and Modern's new look can only be judged by eye. If something plays differently from the original, please
+[open an issue](https://github.com/MissingTheDao/reNowhere/issues).
 
 ## Known issues
 

@@ -27,6 +27,7 @@ pub static ONE_TEST: Mutex<()> = Mutex::new(());
 
 /// the Settings menu's values take effect: what can change at once does, the menu inputs at their next moment
 pub fn apply_live(s: &PortSettings) {
+    crate::lettering::set_shadow(s.t.letter_shadow);
     let features = s.features();
     for &(f, v) in &features { if crate::portmenu::PortMenu::live(f) { set(f, v); } }
     // the renderer changes at a restart only: until then the corrected HUD goes by the one that is running. Original -> Modern without a

@@ -251,6 +251,10 @@ impl Mem {
     #[inline]
     pub fn set_f64(&mut self, a: u32, v: f64) { let b = v.to_bits(); self.set_u32(a, b as u32); self.set_u32(a + 4, (b >> 32) as u32) }
     #[inline]
+    /// `len` bytes from `a` on are 0 again and need no memory (a block the game cannot reach any more)
+    pub fn forget(&mut self, a: u32, len: u32) {
+        if let Some((idx, off)) = self.find(a, len as usize) { self.regions[idx].1.forget(off, off + len as usize); }
+    }
     pub fn set_u8(&mut self, a: u32, v: u8) {
         watch_hit(a, 1, v as i64);
         if let Some((r, p, o)) = self.fast_lookup(a, 1) { self.regions[r].1.page_bytes_mut(p)[o] = v; }

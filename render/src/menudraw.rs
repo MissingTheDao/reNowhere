@@ -18,9 +18,13 @@ pub fn set_title_lines(v: Option<Vec<String>>) { *TITLE.lock().unwrap() = v; }
 /// glyph, (the glyph's GL texture name, x, y, width, height in the game's text units, the game's colour 0..4), drawn from the
 /// game's own 16x16 glyph textures, nearest-scaled at the output resolution; never through the game's drawer
 #[derive(Clone, Copy, Debug)]
-pub struct GameGlyph { pub tex: u32, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub col: u8 }
+pub struct GameGlyph { pub tex: u32, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub col: u8,
+    /// as the game draws its own letters: no shading and nothing behind (a row of ours among the game's, in Original)
+    pub plain: bool }
 static TITLE_GLYPHS: Mutex<Option<Vec<GameGlyph>>> = Mutex::new(None);
 pub fn set_title_glyphs(v: Option<Vec<GameGlyph>>) { *TITLE_GLYPHS.lock().unwrap() = v; }
+#[cfg(test)]
+pub fn title_glyphs() -> Option<Vec<GameGlyph>> { TITLE_GLYPHS.lock().unwrap().clone() }
 /// Original's hint under the game's own pause menu (menuhost::pause_hint), in the game's letters. Its own place: the title's lines are
 /// cleared by every text pass that has nothing to draw, and the hint that was put there never came on screen (0.4.0, 0.4.1)
 static PAUSE_HINT: Mutex<Option<Vec<GameGlyph>>> = Mutex::new(None);
@@ -130,13 +134,15 @@ pub(crate) fn draw_game_glyphs(r: &mut GlRenderer, gs: &[GameGlyph], sx: f32, sy
     let tint = |g: &GameGlyph, ink: [f32; 3]| match crate::lettering::colour_of(g.col) {
         Some(c) => [c[0] / ink[0], c[1] / ink[1], c[2] / ink[2], 1.0], None => game_text_colour(g.col) };
     // all copies behind first, then all letters: none lies on a neighbour
-    let (shift, dark) = crate::lettering::BEHIND;
+    let copy = crate::lettering::behind();
+    let (shift, dark) = copy.unwrap_or_default();
     let off = (sx * shift).round().max(1.0);   // sx = output pixels per pixel of the game, across and down
-    for (behind, shaded) in [(true, false), (false, true)] {
+    for (behind, shaded) in [(true, false), (false, crate::lettering::is_shaded())] {
         for g in gs {
-            let Some((id, ink, letter)) = texture(r, g.tex, shaded) else { continue };
+            if behind && (g.plain || copy.is_none()) { continue; }
+            let Some((id, ink, letter)) = texture(r, g.tex, shaded && !g.plain) else { continue };
             if behind && !letter { continue; }
-            let c = if letter { tint(g, ink) } else { game_text_colour(g.col) };
+            let c = if letter && !g.plain { tint(g, ink) } else { game_text_colour(g.col) };
             let (d, k) = if behind { (off, dark) } else { (0.0, 1.0) };
             let mut v = Vec::new();
             quad(&mut v, tcx + g.x * sx + d, tcy + g.y * sy + d, tcx + (g.x + g.w) * sx + d, tcy + (g.y + g.h) * sy + d, [0.0, 1.0, 1.0, 0.0], [c[0] * k, c[1] * k, c[2] * k, c[3]]);   // v flipped: the game uploads bottom-up (GL)
@@ -178,6 +184,8 @@ const PANEL_HASH: [u64; 2] = [0x04538e2fd1cd4183, 0x34ccd01f97bc1bd8];
 const PANEL_HASH_PS1: [u64; 2] = [0x4ac104b3f388a1ed, 0xb12dddea0fd86085];
 /// the panel piece (0 left, 1 middle) this texture is, graded or not
 fn panel_index(k: u64) -> Option<usize> { PANEL_HASH.iter().position(|&p| p == k).or_else(|| PANEL_HASH_PS1.iter().position(|&p| p == k)) }
+/// Modern draws the game's own frame, enlarged, whatever a texture pack holds (replace_texture)
+pub fn frame_is_the_games() -> bool { sim::features::on(sim::features::Feature::TitleInputV2) }
 /// the panel piece (0 left, 1 middle) an upload is
 pub fn panel_piece(w: u32, h: u32, rgba: &[u8]) -> Option<usize> { if (w, h) == (128, 128) { panel_index(fnv(rgba)) } else { None } }
 // The title's Settings frame (2026-12-23: the title's own frame taller, its size change animated): drawn by
@@ -240,13 +248,16 @@ fn draw_title_frame(r: &mut GlRenderer) -> Option<f32> {
         e })?;
     let ids: Vec<retro_wgpu::TextureId> = TFRAME_TEX.with(|t| { let mut t = t.borrow_mut(); let art = PANEL_ART.lock().unwrap();
         (0..2).filter_map(|i| { let p = art[i].as_ref()?;
-            if t[i].is_none_or(|c| c.0 != p.gen) {
+            let lit = crate::lettering::as_on_playstation() && (p.w == 128 || frame_is_the_games());   // a texture pack's own picture stays as it is
+            let made = p.gen * 2 + lit as u64;
+            if t[i].is_none_or(|c| c.0 != made) {
                 if let Some((_, old)) = t[i].take() { r.overlay_texture_free(old); }
                 // nearest upscale as the glyphs (the overlay samples smoothly)
                 let k = (1024 / p.w.max(p.h)).max(1) as usize; let (w, h) = (p.w as usize, p.h as usize);
                 let mut out = vec![0u8; w * k * h * k * 4];
                 for y in 0..h * k { for x in 0..w * k { let s = ((y / k) * w + x / k) * 4; let d = (y * w * k + x) * 4; out[d..d + 4].copy_from_slice(&p.px[s..s + 4]); } }
-                t[i] = r.overlay_texture((w * k) as u32, (h * k) as u32, &out).ok().map(|id| (p.gen, id));
+                if lit { out = crate::lettering::lit(&out); }
+                t[i] = r.overlay_texture((w * k) as u32, (h * k) as u32, &out).ok().map(|id| (made, id));
             }
             t[i].map(|c| c.1) }).collect() });
     let [left, middle] = ids[..] else { return None };
@@ -383,7 +394,7 @@ fn texpack_dir() -> Option<std::path::PathBuf> {
 pub fn texpack_colour() -> Option<&'static str> {
     static C: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
     *C.get_or_init(|| {
-        let d = texpack_dir()?;
+        if cfg!(test) { return None; } let d = texpack_dir()?;   // a test must not depend on what is installed here
         let any = std::fs::read_dir(&d).ok()?.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".rgba"));
         if !any { return None; }
         Some(if std::fs::read_to_string(d.join("colour.txt")).map(|t| t.trim() == "ps1").unwrap_or(false) { "ps1" } else { "pc" })
@@ -495,6 +506,7 @@ pub fn replace_texture(w: u32, h: u32, rgba: &[u8], see_through: bool) -> Option
     // blurred and cut off on it; the pack's Cross hid the button icon of the player's controller
     if let Some((w, h, px, name)) = confirm_glyph(w, h, rgba) { eprintln!("[menudraw] in-text Cross icon as {name}"); return Some((w, h, px)); }
     if is_notice(w, h, rgba) { if let Some(n) = notice_picture() { return Some(n); } }
+    if let Some(p) = crate::titlelogo::part(w, h, || fnv(rgba)).and_then(crate::titlelogo::picture) { return Some(p); }
     if pack_applies(see_through) { if let Some(t) = texpack(rgba) { return Some(t); } }
     if sim::features::on(sim::features::Feature::ReplacedTextures) && w <= 128 && h <= 128 && ICON_HASH.contains(&fnv(rgba)) {
         const K: u32 = 16;
@@ -549,6 +561,7 @@ const NOTICE_CAP: usize = 10;
 fn notice_image() -> Option<(usize, usize, Vec<u8>)> {
     const K: usize = 4;
     const SS: usize = 4;   // the large drawing, per output pixel
+    let white = crate::lettering::notice_white();
     let font = fontdue::Font::from_bytes(NOTICE_FONT, fontdue::FontSettings::default()).ok()?;
     let (ow, oh) = (512 * K, 64 * K);
     let mut img = vec![0u8; ow * oh * 4];
@@ -587,7 +600,7 @@ fn notice_image() -> Option<(usize, usize, Vec<u8>)> {
                     let part = (b.min((sx + 1) as f32) - a.max(sx as f32)).max(0.0);
                     for sy in 0..SS { sum += part * line[(r * SS + sy) * lw + sx] as f32; }
                 }
-                let v = (sum / ((b - a) * SS as f32) * 222.0 / 255.0).round() as u8;
+                let v = (sum / ((b - a) * SS as f32) * white / 255.0).round() as u8;
                 let d = (oy * ow + x0 * K + c) * 4;
                 img[d..d + 3].fill(v);
             }
@@ -602,6 +615,11 @@ mod notice_tests {
     /// every line starts, ends and stands where the original's does (within a texel), as white, and inside the texture
     #[test]
     fn the_notice_is_laid_out_like_the_original() {
+        let _one = crate::menumode::ONE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let restyled = |on| sim::features::set(sim::features::Feature::RestyledMenus, on);
+        restyled(true);
+        assert_eq!(notice_image().unwrap().2.chunks(4).map(|p| p[0]).max(), Some(255), "Modern: the PlayStation's full white");
+        restyled(false);
         let (w, h, img) = notice_image().unwrap();
         assert_eq!((w, h), (2048, 256));
         let lit = |x: usize, y: usize| img[(y * w + x) * 4] > 60;
@@ -619,6 +637,7 @@ mod notice_tests {
     /// the bar is wider, the text stays: a point of the text is drawn at the same place with the wide picture on the wide quad
     #[test]
     fn the_bar_is_wider_and_the_text_stays() {
+        let _one = crate::menumode::ONE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let ((w, h, img), (ow, oh, out)) = (notice_image().unwrap(), notice_upload().unwrap());
         assert_eq!((ow, oh), (3 * w, h));
         for y in 0..h {

@@ -31,14 +31,27 @@ pub enum Feature {
     /// the original's background pause: no game step and no present while the window is not the foreground window
     /// (0x405950: GetForegroundWindow() == its window, or a music change in progress [0x4b2277]; finding 12, 2026-12-05)
     PauseInBackground,
+    /// no more than 40 shadows in a picture: with the 41st the original stops for ever
+    ShadowLimit,
+    /// every sound from its own side, also while its thing moves (the original has left and right the wrong way around)
+    SoundSides,
+    /// loudness by distance as on the PlayStation
+    SoundLevels,
+    /// the music does not begin anew after each death
+    MusicPlaysOn,
+    /// the pause without a veil of grey
+    PauseDarkens,
+    /// no far things hanging in the dark while their room is not drawn
+    NoStrays,
 }
 
-pub const ALL: [Feature; 31] = [
+pub const ALL: [Feature; 37] = [
     Feature::Port, Feature::Decals, Feature::TransLayers, Feature::TitleLogoDepth, Feature::Ps1Light,
     Feature::Ps1Blend, Feature::ButtonIcons, Feature::RestyledMenus, Feature::ReplacedTextures,
     Feature::TexturePack, Feature::PartPool, Feature::DrawDistance, Feature::SoundFixes,
     Feature::LoadingHold, Feature::ShadowOverBugs, Feature::GroundDepth, Feature::Ps1Hud, Feature::Ps1Sounds, Feature::Ps1Speech, Feature::EnglishSpeech,
-    Feature::FontMenus, Feature::FontTexts, Feature::KeepLayout, Feature::PortPauseMenu, Feature::TitleInputV2, Feature::PauseInputV2, Feature::Ps1TexColours, Feature::WiderActivation, Feature::Ps1Order, Feature::RoomDepth, Feature::PauseInBackground,
+    Feature::FontMenus, Feature::FontTexts, Feature::KeepLayout, Feature::PortPauseMenu, Feature::TitleInputV2, Feature::PauseInputV2, Feature::Ps1TexColours, Feature::WiderActivation, Feature::Ps1Order, Feature::RoomDepth, Feature::PauseInBackground, Feature::ShadowLimit,
+    Feature::SoundSides, Feature::SoundLevels, Feature::MusicPlaysOn, Feature::PauseDarkens, Feature::NoStrays,
 ];
 
 impl Feature {
@@ -76,6 +89,12 @@ impl Feature {
             Feature::Ps1Order => "ps1_order",
             Feature::RoomDepth => "room_depth",
             Feature::PauseInBackground => "pause_in_background",
+            Feature::ShadowLimit => "shadow_limit",
+            Feature::SoundSides => "sound_sides",
+            Feature::SoundLevels => "sound_levels",
+            Feature::MusicPlaysOn => "music_plays_on",
+            Feature::PauseDarkens => "pause_darkens",
+            Feature::NoStrays => "no_strays",
         }
     }
 
@@ -112,6 +131,12 @@ impl Feature {
             "ps1_order" => Some(Feature::Ps1Order),
             "room_depth" => Some(Feature::RoomDepth),
             "pause_in_background" => Some(Feature::PauseInBackground),
+            "shadow_limit" => Some(Feature::ShadowLimit),
+            "sound_sides" => Some(Feature::SoundSides),
+            "sound_levels" => Some(Feature::SoundLevels),
+            "music_plays_on" => Some(Feature::MusicPlaysOn),
+            "pause_darkens" => Some(Feature::PauseDarkens),
+            "no_strays" => Some(Feature::NoStrays),
             _ => None,
         }
     }
@@ -150,6 +175,7 @@ pub fn defaults_legacy(player: bool) -> [bool; ALL.len()] {
     defaults[Feature::LoadingHold as usize] = true;
     defaults[Feature::PauseInBackground as usize] = true;   // the original's behaviour
     defaults[Feature::ShadowOverBugs as usize] = true;
+    defaults[Feature::ShadowLimit as usize] = true;   // until the settings page has its row: off in Original, on in Modern
     for f in [Feature::Ps1Hud, Feature::Ps1Sounds, Feature::Ps1Speech, Feature::EnglishSpeech] { defaults[f as usize] = false; }
     defaults
 }

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::collections::BTreeMap;
 use crate::installrec::{InstallRecord, RecDisc, files_present, offered_languages, store_present};
 use crate::manifest::{Disc, DISCS};
+use crate::text::trf;
 use std::sync::{Arc, Mutex};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -98,7 +99,6 @@ pub struct Paths {
     pub game_bin: PathBuf,
     pub work: PathBuf,
     pub cfg: PathBuf,
-    pub art: PathBuf,
     pub texpack: PathBuf,
     pub saves: PathBuf,
 }
@@ -116,7 +116,6 @@ impl Paths {
         let game_bin = root.join("run").join("game").join("bin");
         let work = root.join("work");
         let cfg = root.join("launcher.cfg");
-        let art = root.join("art");
         let texpack = root.join("texpack");
         let saves = root.join("saves");
 
@@ -125,7 +124,6 @@ impl Paths {
             game_bin,
             work,
             cfg,
-            art,
             texpack,
             saves,
         }
@@ -189,6 +187,8 @@ pub struct Progress {
     pub done: u64,
     pub total: u64,
     pub file: String,
+    /// the build driver's stage (its STAGE lines), empty outside one
+    pub stage: String,
     pub finished: bool,
     pub error: Option<String>,
     /// the build's warnings about the player's own tools (driver TOOL lines with status warn)
@@ -353,6 +353,7 @@ fn extract_inner(src: Source, disc: &'static Disc, paths: &Paths, p: &Shared) ->
     }
     fs::create_dir_all(&paths.work).map_err(|e| format!("Cannot create {}: {}", paths.work.display(), e))?;
     crate::discstore::commit_store(&paths.stores(), disc.id).map_err(|e| format!("Cannot store the disc files: {e}"))?;
+    crate::logo::keep_pictures(&paths.root, read_source_file(&src, "BugsBunny.exe"));
     // a re-import renews this disc's files in the game folder (review 2026-12-01)
     crate::discstore::forget_disc(&paths.view_state(), disc.name)?;
     // the record: this disc added (a re-import replaces its entry; the first disc of an install is the base), then the
@@ -538,42 +539,6 @@ pub fn read_source_file(src: &Source, rel: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// The title capture (advisor 2026-11-27): renowhere-texdump on level 0 (headless), else the game binary boots the title
-/// for at most `secs` seconds, small window,
-/// muted, dumping every uploaded texture (TEXDUMP); the four title textures are kept in paths.art, the dump removed.
-/// Returns how many of the four textures exist afterwards. Never fails setup: 0 = the launcher keeps its plain design.
-pub fn capture_art(paths: &Paths, secs: u32) -> usize {
-    let dump = paths.root.join("art-dump");
-    let _ = fs::remove_dir_all(&dump);
-    if fs::create_dir_all(&dump).is_err() { return 0; }
-    // headless first (renowhere-texdump level 0 = the title, the game's own code, no window); the game window otherwise
-    if let Some(bin) = texdump_binary() {
-        let st = crate::console::no_window(&mut Command::new(bin)).arg(&paths.game_bin).arg(&dump).arg("0").current_dir(&paths.work)
-            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-        if st.map(|s| s.success()).unwrap_or(false) && crate::art::harvest(&dump, &paths.art) == 4 {
-            let _ = fs::remove_dir_all(&dump);
-            return 4;
-        }
-    }
-    if let Some(mut c) = game_command(paths, "bugs.exe /B00 /OPENGL") {
-        c.env("TEXDUMP", &dump).env("SECS", secs.to_string()).env("MUTE", "1")
-            .env("FULLSCREEN", "0").env("WIN_W", "480").env("WIN_H", "270")
-            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        if let Ok(mut child) = c.spawn() {
-            let t0 = std::time::Instant::now();
-            // the logo is uploaded early: stop as soon as all four are there, at the latest after secs + 20 s
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                if matches!(child.try_wait(), Ok(Some(_))) { break; }
-                if crate::art::harvest(&dump, &paths.art) == 4 || t0.elapsed().as_secs() > secs as u64 + 20 { let _ = child.kill(); let _ = child.wait(); break; }
-            }
-        }
-    }
-    let n = crate::art::harvest(&dump, &paths.art);
-    let _ = fs::remove_dir_all(&dump);
-    n
-}
-
 /// the headless texture reader (port4/texdump, the game's own code): $RENOWHERE_TEXDUMP, else "renowhere-texdump" next to
 /// the launcher, else a developer build's target dir next to it. `--all <game bin> <out> <jobs>`, cwd = work.
 pub fn texdump_binary() -> Option<PathBuf> {
@@ -661,8 +626,8 @@ pub fn bench_gpu() -> Result<(f64, f64), String> {
 /// "about 8-12 minutes" / "about 4-7 hours" for an estimate in seconds (range -20 % .. +30 %, advisor: a range, not a number)
 pub fn eta_text(secs: f64) -> String {
     let (lo, hi) = (secs * 0.8, secs * 1.3);
-    if hi < 90.0 * 60.0 { format!("about {}-{} minutes", (lo / 60.0).floor().max(1.0), (hi / 60.0).ceil().max(2.0)) }
-    else { format!("about {}-{} hours", (lo / 3600.0).floor().max(1.0), (hi / 3600.0).ceil().max(2.0)) }
+    if hi < 90.0 * 60.0 { trf("about {0}-{1} minutes", &[&(lo / 60.0).floor().max(1.0), &(hi / 60.0).ceil().max(2.0)]) }
+    else { trf("about {0}-{1} hours", &[&(lo / 3600.0).floor().max(1.0), &(hi / 3600.0).ceil().max(2.0)]) }
 }
 
 #[cfg(test)]

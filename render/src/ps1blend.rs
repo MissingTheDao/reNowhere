@@ -53,6 +53,12 @@ pub fn prim_variant(variant: i32, _tex: i32, node: i32, node2: i32, mode: i32) -
 }
 
 /// the flush is about to draw `node`: its mode as the GL blend override (none for nodes without one and for mode 0)
+/// The mode `node_blend` sets for a face; 0xff: none.
+pub fn mode_of(node: u32) -> u8 {
+    if !on() { return 0xff; }
+    MODES.with(|m| m.borrow().get(&node).copied()).filter(|&m| m != 0).unwrap_or(0xff)
+}
+
 pub fn node_blend(gl: &mut crate::glhost::GlHost, node: i32) {
     if !on() { return; }
     let m = MODES.with(|m| m.borrow().get(&(node as u32)).copied()).unwrap_or(0xff);

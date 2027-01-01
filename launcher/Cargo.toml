@@ -17,3 +17,5 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 [features]
 # the PS1 disc import for the PS1 extras: off until tested (2026-12-01)
 ps1-extras = []
+# test aid: every screen with a made-up state, for pictures and a list of texts that do not fit (ui.rs); never in a release
+gallery = []

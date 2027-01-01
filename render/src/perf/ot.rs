@@ -1,4 +1,4 @@
-//! PlayStation-style ordered drawing for the frame's primitive flush (PS1ORDER=1; render/src/perf/f_004124b0.rs calls it).
+//! PlayStation-style ordered drawing for the frame's primitive flush (PS1ORDER=1), in place of the original's in `sim/src/game/picture/drawing.rs`.
 //!
 //! The PlayStation has no depth buffer. It sorts every primitive into ordering tables by its screen depth (the mean of
 //! its vertices' depths, a quarter of it; the room meshes and some objects: the largest depth) less an offset per object, and draws the tables far to near: three tables per
@@ -14,7 +14,10 @@
 //! Room polygons with holes in the texture (ladders, fences) count as opaque where the texture is; see-through ones do not.
 //! Local-model draft (spec_ot.md), rewritten by Claude: one collect helper, quads, the brightness step, alpha state.
 
-use super::f_004124b0::*;
+use sim::game::picture::drawing::{self, call, gl, ON_TOP};
+use sim::game::picture::faces::Node;
+use sim::game::World;
+use sim::mem::Mem;
 
 const GL_DEPTH_FUNC: u32 = 0x7c90a8;
 const GL_DEPTH_MASK: u32 = 0x7c6628;
@@ -61,7 +64,7 @@ pub fn sz_of_float(z: f32) -> u32 { (-z).floor().clamp(0.0, 65535.0) as u32 }
 enum Recipe { UntexA, TexOpaque, UntexB, TexSorted, TexLayer }
 
 #[derive(Clone, Copy)]
-struct Item { node: u32, id: u32, recipe: Recipe, quad: bool, key: (u8, u16), depth: f32, src: u8, room: bool, cut: bool }
+struct Item { node: Node, id: u32, recipe: Recipe, key: (u8, u16), depth: f32, src: u8, room: bool, cut: bool }
 
 #[derive(Default)]
 struct Stats { frames: u64, items: [u64; 3], unkeyed: u64, gte: u64, float: u64, same: u64, off1: u64, other: u64 }
@@ -71,23 +74,22 @@ fn stats_on() -> bool {
     *S.get_or_init(|| sim::env_var!("PS1ORDER_STATS").is_ok())
 }
 
-/// One queue's nodes as items (walk from its head through the next word).
-fn collect(g: &Gl, items: &mut Vec<Item>, id: u32, queue: u32, recipe: Recipe) {
-    let quad = queue == QUADS_A || queue == QUADS_B;
-    let (nv, next) = if quad { (4usize, QUAD_NEXT) } else { (3, TRI_NEXT) };
-    let mut node = head(g.mem, id, queue);
-    while node != 0 {
+/// One list's faces as items.
+fn collect(m: &Mem, items: &mut Vec<Item>, id: u32, see_through: bool, four: bool, recipe: Recipe) {
+    for node in drawing::walk(m, id, see_through, four) {
+        if items.len() > drawing::MOST_FACES { return; }
+        let nv = node.corners() as usize;
         let mut sz = [0u32; 4];
         let mut fz = [0u32; 4];
         let (mut from_gte, mut depth) = (true, 0.0f32);
         for k in 0..nv {
-            let v = g.mem.u32(node.wrapping_add(4 * k as u32));
-            let z = g.mem.f32(v.wrapping_add(8));
+            let v = node.corner(m, k as u32);
+            let z = m.f32(v.wrapping_add(8));
             depth -= z;
             fz[k] = sz_of_float(z);
             sz[k] = match sim::otlog::gte_sz(v) { Some(d) => d as u32, None => { sim::perf_hit!("depth from the float transform"); from_gte = false; fz[k] } };
         }
-        let part = sim::otlog::part_of(node);
+        let part = sim::otlog::part_of(node.at);
         let bias = part.and_then(|p| p.bias);
         let key_of = |d: &[u32]| if part.is_some_and(|p| p.max) { otz_max(d) } else { otz(d) };
         let key = match part.and_then(|p| p.key) {
@@ -109,10 +111,9 @@ fn collect(g: &Gl, items: &mut Vec<Item>, id: u32, queue: u32, recipe: Recipe) {
             });
         }
         let source = part.map(|p| p.source);
-        let cut = is_cutout(source, recipe, nv, || crate::glhost::upload_variant_mode(g.mem, id) >= 0, |k| g.mem.f32(node.wrapping_add(4 * alpha_word(quad, k))));
+        let cut = is_cutout(source, recipe, nv, || crate::glhost::upload_variant_mode(m, id) >= 0, |k| node.colour(m, k as u32)[3]);
         let room = cut || is_room(source, recipe);
-        items.push(Item { node, id, recipe, quad, key, depth: depth / nv as f32, src: if bias.is_some() { 1 } else { 0 }, room, cut });
-        node = g.mem.u32(node.wrapping_add(4 * next as u32));
+        items.push(Item { node, id, recipe, key, depth: depth / nv as f32, src: if bias.is_some() { 1 } else { 0 }, room, cut });
     }
 }
 
@@ -124,9 +125,6 @@ fn is_room(source: Option<sim::otlog::Source>, recipe: Recipe) -> bool {
     source == Some(sim::otlog::Source::OtherMesh) && matches!(recipe, Recipe::UntexA | Recipe::TexOpaque)
 }
 
-/// The word of a node's corner that holds its vertex alpha (r, g, b, a per corner).
-fn alpha_word(quad: bool, k: usize) -> u32 { (if quad { 0x11 } else { 0xe }) + 4 * k as u32 }
-
 /// A cut-out polygon of the room meshes (ladder, fence, leaves): drawn with the blended ones because its texture has holes,
 /// but not see-through: its texture is no variant of a PlayStation semi-transparency mode (beams and glass are) and its
 /// corners are opaque. Room depth tests it and lets it leave its depth where the alpha test passes.
@@ -134,82 +132,83 @@ fn is_cutout(source: Option<sim::otlog::Source>, recipe: Recipe, corners: usize,
     source == Some(sim::otlog::Source::OtherMesh) && recipe == Recipe::TexSorted && !variant() && (0..corners).all(|k| alpha(k) >= 1.0)
 }
 
-/// The GL state the next primitive needs, changed only where it differs.
-struct State { tex: bool, blend: bool, alpha: bool, bound: u32, room: bool }
-impl State {
-    fn cap(g: &mut Gl, on: &mut bool, want: bool, cap: u32) {
-        if *on != want { g.call(if want { GL_ENABLE } else { GL_DISABLE }, &[cap]); *on = want; }
-    }
-    /// Room depth: an opaque room polygon is tested and leaves its depth; everything else neither.
-    fn depth(&mut self, g: &mut Gl, room: bool) {
-        if self.room == room { return; }
-        let (func, mask) = depth_of(room);
-        g.call(GL_DEPTH_FUNC, &[func]);
-        g.call(GL_DEPTH_MASK, &[mask]);
-        self.room = room;
-    }
-    fn set(&mut self, g: &mut Gl, tex: bool, blend: bool, alpha: bool, id: u32) {
-        Self::cap(g, &mut self.tex, tex, TEXTURE_2D);
-        Self::cap(g, &mut self.blend, blend, BLEND);
-        Self::cap(g, &mut self.alpha, alpha, ALPHA_TEST);
-        if tex && self.bound != id { g.call(GL_BIND_TEXTURE, &[TEXTURE_2D, id]); self.bound = id; }
+impl Item {
+    /// What it looks like to the card, and in which order its corners go there.
+    fn piece(&self, room_depth: bool, sorted_alpha: bool) -> drawing::Piece {
+        let (tex, blend, alpha) = match self.recipe {
+            Recipe::UntexA => (false, false, false),
+            Recipe::TexOpaque => (true, false, false),
+            Recipe::UntexB => (false, true, true),
+            Recipe::TexSorted => (true, true, sorted_alpha),
+            Recipe::TexLayer => (true, true, true),
+        };
+        let look = drawing::Look { texture: if tex { self.id } else { 0 }, mixed: blend, clear_left_out: alpha || room_depth && self.cut, fades: self.recipe != Recipe::UntexA };
+        let order = if self.recipe == Recipe::UntexB && !self.node.four { &drawing::THREE_WITHOUT_TEXTURE } else { drawing::order(self.node) };
+        drawing::Piece { face: self.node, look, order }
     }
 }
 
-/// The flush's drawing in PlayStation order (in place of its depth-buffered passes). n = the texture count.
-pub(super) fn draw_ordered(g: &mut Gl, n: i32) {
-    g.call(GL_CLEAR, &[0x4100]);
-    g.call(GL_MATRIX_MODE, &[0x1700]);
-    g.call(GL_LOAD_IDENTITY, &[]);
-    g.call(GL_DISABLE, &[TEXTURE_2D]);
-    g.call(GL_DISABLE, &[BLEND]);
-    g.call(GL_DISABLE, &[ALPHA_TEST]);
-    g.call(GL_DEPTH_FUNC, &[ALWAYS]);
-    let ids = 1..=n.max(0) as u32;
+/// The faces in the PlayStation's order for `crate::direct`; with room depth also each one's depth function and whether it leaves its depth.
+/// `add` takes one after the other and says None when it has no room left.
+pub fn pieces(m: &Mem, mut add: impl FnMut(drawing::Piece, Option<(u32, u32)>) -> Option<()>) -> Option<()> {
+    thread_local! { static ITEMS: std::cell::RefCell<Vec<Item>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    let (room_depth, sorted_alpha) = (sim::otlog::room_depth(), drawing::clear_points_left_out(m));
+    ITEMS.with_borrow_mut(|items| {
+        in_order(m, items);
+        items.iter().try_for_each(|it| add(it.piece(room_depth, sorted_alpha), room_depth.then(|| depth_of(it.room))))
+    })
+}
 
-    // the brightness option scales the vertex colours in place, on the same primitives as the PC flush
-    if brighten_on(g.mem) {
-        sim::perf_hit!("brightness");
-        for (queue, quad) in [(TRIS_A, false), (QUADS_A, true)] {
-            let mut node = head(g.mem, 0, queue);
-            while node != 0 {
-                if quad { let mut w = g.words::<QUAD_WORDS>(node); g.brighten(node, &mut w, &QUAD_LIT); node = w[QUAD_NEXT]; }
-                else { let mut w = g.words::<TRI_WORDS>(node); g.brighten(node, &mut w, &TRI_LIT); node = w[TRI_NEXT]; }
-            }
-        }
-        for id in ids.clone() { if layer_of(g.mem, LAYER_OF_A, id) == 1 { brighten_queues_a(g, id); } }
-        for layer in 1..=4 { for id in ids.clone() { if layer_of(g.mem, LAYER_OF_B, id) == layer { brighten_queues_b(g, id); } } }
+/// The GL state the next primitive needs, changed only where it differs.
+struct State { tex: bool, blend: bool, alpha: bool, bound: u32, room: bool }
+impl State {
+    fn cap(w: &mut World, on: &mut bool, want: bool, cap: u32) {
+        if *on != want { call(w, if want { gl::ENABLE } else { gl::DISABLE }, &[cap]); *on = want; }
     }
+    /// Room depth: an opaque room polygon is tested and leaves its depth; everything else neither.
+    fn depth(&mut self, w: &mut World, room: bool) {
+        if self.room == room { return; }
+        let (func, mask) = depth_of(room);
+        call(w, GL_DEPTH_FUNC, &[func]);
+        call(w, GL_DEPTH_MASK, &[mask]);
+        self.room = room;
+    }
+    fn set(&mut self, w: &mut World, tex: bool, blend: bool, alpha: bool, id: u32) {
+        Self::cap(w, &mut self.tex, tex, gl::TEXTURES);
+        Self::cap(w, &mut self.blend, blend, gl::BLEND);
+        Self::cap(w, &mut self.alpha, alpha, gl::ALPHA_TEST);
+        if tex && self.bound != id { call(w, gl::BIND_TEXTURE, &[gl::TEXTURES, id]); self.bound = id; }
+    }
+}
 
-    // the primitives the PC flush draws, each with its recipe
-    let mut items = Vec::new();
-    collect(g, &mut items, 0, TRIS_A, Recipe::UntexA);
-    collect(g, &mut items, 0, QUADS_A, Recipe::UntexA);
-    collect(g, &mut items, 0, QUADS_B, Recipe::UntexB);
-    collect(g, &mut items, 0, TRIS_B, Recipe::UntexB);
-    for id in ids.clone() {
-        if layer_of(g.mem, LAYER_OF_A, id) == 1 {
-            let r = if g.mem.u8(TRANSLUCENT.wrapping_add(0x30 * id)) != 0 { Recipe::TexSorted } else { Recipe::TexOpaque };
-            collect(g, &mut items, id, TRIS_A, r);
-            collect(g, &mut items, id, QUADS_A, r);
-        }
-        match layer_of(g.mem, LAYER_OF_B, id) {
-            1 => { collect(g, &mut items, id, TRIS_B, Recipe::TexSorted); collect(g, &mut items, id, QUADS_B, Recipe::TexSorted); }
-            2..=4 => collect(g, &mut items, id, QUADS_B, Recipe::TexLayer),
-            _ => {}
-        }
-    }
+/// The faces the original draws, each with its recipe, from far to near. One more than `MOST_FACES`: there were too many, the rest is not read.
+fn in_order(m: &Mem, items: &mut Vec<Item>) {
+    items.clear();
+    let mut lists = |id, see_through, recipe| for four in [false, true] { collect(m, items, id, see_through, four, recipe) };
+    lists(0, false, Recipe::UntexA);
+    lists(0, true, Recipe::UntexB);
+    for id in drawing::rows(m, false, 1) { lists(id, false, if drawing::has_see_through_points(m, id) { Recipe::TexSorted } else { Recipe::TexOpaque }); }
+    for id in drawing::rows(m, true, 1) { lists(id, true, Recipe::TexSorted); }
+    for id in ON_TOP.flat_map(|level| drawing::rows(m, true, level)) { collect(m, items, id, true, true, Recipe::TexLayer); }
 
     // far to near; inside a slot (or an equal depth) the later node first
-    if coarse() { sim::perf_hit!("coarse keys"); items.sort_by(|a, b| b.key.cmp(&a.key).then(b.node.cmp(&a.node))); }
-    else { sim::perf_hit!("exact float order"); items.sort_by(|a, b| b.depth.total_cmp(&a.depth).then(b.node.cmp(&a.node))); }
+    if coarse() { sim::perf_hit!("coarse keys"); items.sort_by(|a, b| b.key.cmp(&a.key).then(b.node.at.cmp(&a.node.at))); }
+    else { sim::perf_hit!("exact float order"); items.sort_by(|a, b| b.depth.total_cmp(&a.depth).then(b.node.at.cmp(&a.node.at))); }
+}
 
-    g.call(GL_BLEND_FUNC, &[g.mem.u32(BLEND_SRC), g.mem.u32(BLEND_DST)]);
-    g.call(GL_COLOR4F, &[ONE_F32; 4]);
-    let sorted_alpha = g.mem.i32(ALPHA_IN_SORT) != 0;
+/// The drawing in PlayStation order (in place of the depth-buffered one). The brightness is in the colours already.
+pub fn draw_ordered(w: &mut World) {
+    drawing::begin(w);
+    call(w, GL_DEPTH_FUNC, &[ALWAYS]);
+    let mut items = Vec::new();
+    in_order(w.m, &mut items);
+    let by = drawing::mixed_by(w.m);
+    call(w, gl::MIXING, &by);
+    call(w, gl::COLOUR_4, &[1.0f32.to_bits(); 4]);
+    let sorted_alpha = drawing::clear_points_left_out(w.m);
     let mut st = State { tex: false, blend: false, alpha: false, bound: u32::MAX, room: false };
     let room_depth = sim::otlog::room_depth();
-    if room_depth { sim::perf_hit!("room depth"); g.call(GL_DEPTH_MASK, &[0]); }
+    if room_depth { sim::perf_hit!("room depth"); call(w, GL_DEPTH_MASK, &[0]); }
     for it in &items {
         let (tex, blend, alpha) = match it.recipe {
             Recipe::UntexA => { sim::perf_hit!("untextured A"); (false, false, false) }
@@ -220,32 +219,20 @@ pub(super) fn draw_ordered(g: &mut Gl, n: i32) {
         };
         let cut = room_depth && it.cut;
         if cut { sim::perf_hit!("cut-out room polygon"); }
-        st.set(g, tex, blend, alpha || cut, it.id);   // a cut-out's holes leave no depth
-        if room_depth { st.depth(g, it.room); }
-        g.node_blend(it.node);
-        if it.quad {
-            g.call(GL_BEGIN, &[QUADS]);
-            let w = g.words::<QUAD_WORDS>(it.node);
-            if it.recipe == Recipe::UntexA { g.corners_rgb(&w, &QUAD_2310) } else { g.corners_rgba_uv(&w, &QUAD_2310) }
-        } else {
-            g.call(GL_BEGIN, &[TRIANGLES]);
-            let w = g.words::<TRI_WORDS>(it.node);
-            match it.recipe {
-                Recipe::UntexA => g.corners_rgb(&w, &TRI_210),
-                Recipe::UntexB => g.corners_rgba_uv(&w, &TRI_012),
-                _ => g.corners_rgba_uv(&w, &TRI_210),
-            }
-        }
-        g.call(GL_END, &[]);
+        st.set(w, tex, blend, alpha || cut, it.id);   // a cut-out's holes leave no depth
+        if room_depth { st.depth(w, it.room); }
+        drawing::face(w, it.node, |w, f| match it.recipe {
+            Recipe::UntexA => drawing::plain_corners(w, f),
+            Recipe::UntexB if !f.four => drawing::corners(w, f, &drawing::THREE_WITHOUT_TEXTURE),
+            _ => drawing::corners(w, f, drawing::order(f)),
+        });
     }
 
     // leave the state as the PC flush does
-    st.set(g, true, true, true, st.bound);
-    if room_depth { g.call(GL_DEPTH_MASK, &[1]); }
-    g.call(GL_DEPTH_FUNC, &[LEQUAL]);
-    g.call(GL_BLEND_FUNC, &[0x302, 0x303]);
-    g.mem.set_u32(CUR_TRIANGLE, 0);
-    g.mem.set_u32(CUR_QUAD, 0);
+    st.set(w, true, true, true, st.bound);
+    if room_depth { call(w, GL_DEPTH_MASK, &[1]); }
+    call(w, GL_DEPTH_FUNC, &[LEQUAL]);
+    call(w, gl::MIXING, &[gl::SOURCE_ALPHA, gl::ONE_MINUS_SOURCE_ALPHA]);
 
     if stats_on() {
         STATS.with(|s| {
@@ -308,9 +295,6 @@ mod tests {
         for k in 0..4 { let mut a = full; a[k] = 0.99; assert!(!c(Some(OtherMesh), Recipe::TexSorted, false, a), "a faded corner {k}"); }
         for s in [Some(Mesh), Some(Sprite), None] { assert!(!c(s, Recipe::TexSorted, false, full), "{s:?} is no room mesh"); }
         for r in [Recipe::UntexA, Recipe::TexOpaque, Recipe::UntexB, Recipe::TexLayer] { assert!(!c(Some(OtherMesh), r, false, full), "{r:?}"); }
-        // the alpha of each corner follows its r, g, b (QUAD_2310, TRI_210: the corner's colour word)
-        for &(v, col, _) in &QUAD_2310 { assert_eq!(alpha_word(true, v), col as u32 + 3); }
-        for &(v, col, _) in &TRI_210 { assert_eq!(alpha_word(false, v), col as u32 + 3); }
     }
 
     #[test]

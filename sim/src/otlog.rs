@@ -232,6 +232,23 @@ pub fn note_part(mem: &Mem, f: u32, args: &[u32]) {
     LOG.with(|l| { let mut l = l.borrow_mut(); l.parts.push(rec); l.sorted = false; l.room = room; });
 }
 
+/// A run of nodes begins, and its maker says so itself (the readable functions; the hooks here ask the call stack).
+pub fn begin(rec: PartRec) {
+    LOG.with(|l| { let mut l = l.borrow_mut(); l.parts.push(rec); l.sorted = false; l.room = None; });
+}
+
+/// The faces of a room begin: `offset` and `second` as in [`Room`], `runs` = its data.
+pub fn begin_room(start: u32, offset: i32, second: i32, runs: u32, first_level: bool) {
+    let part = PartRec { start, source: Source::OtherMesh, bias: Some(offset), max: true, key: None };
+    begin(part);
+    LOG.with(|l| l.borrow_mut().room = Some(Room { walk: RoomWalk::new(runs, first_level), part, second, marked: false }));
+}
+
+/// The run of polygons at `run` in the room's data begins at node `start`.
+pub fn begin_run(mem: &Mem, start: u32, run: u32) {
+    LOG.with(|l| l.borrow_mut().run(start, run, &|a| mem.u32(a)));
+}
+
 /// From the entry hook of the two polygon writers (their first parameter: the first node): a room's run of polygons that
 /// changes between the room's offset and the second one starts a new run of nodes.
 pub fn note_run(mem: &Mem, start: u32) {

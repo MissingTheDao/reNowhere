@@ -17,11 +17,13 @@ pub const RELEASE: bool = cfg!(feature = "release");
 /// the diagnostic environment switches: logs, dumps, traces, recorders and test aids. Settings (renowhere.cfg, the
 /// launcher's art step: TEXDUMP, SECS, MUTE; the freeze watchdog: WATCHDOG, DUMPDIR) are not in it.
 pub const DIAG: &[&str] = &[
+    "MENUORDER", "SHRINKLOG", "LEAVEROW", "NOSURFACE",
     // export clean-up 2026-12-19: the parity harness (gate run, site hits, stamp watch, record v4 test tables, entry counts) and
     // diagnostics (memfast off switch, plaque/z probes); a release build never honours them
+    "NOPICTURE",   // the card gives no picture for some seconds
     "RENOWHERE_GATE", "GATE_ALLOW", "SITEHITS", "SITEHITS_SITES", "STAMPWATCH", "STAMPWATCH_COLLECT", "MUT_TABLE", "MUT_JUDGE", "ENTRIESALL",
     "MEMFAST", "PLAQUELOG", "ZPROBE",
-    "MENUSCRIPT", "TITLEPOLL",   // the menu matrix (2026-12-23): presses made by a script, the title rows at every poll
+    "MENUSCRIPT", "TITLEPOLL", "STRAYLOG",   // the menu matrix (2026-12-23): presses made by a script, the title rows at every poll
     "STEPHASH", "STEPHASH_TABLE", "STEPHASH_REF", "STEPHASH_DUMPS", "STEPHASH_DUMPAT", "STEPHASH_AUDIO", "STEPHASH_CLOCK", "STEPHASH_DSCLOCK", "STEPHASH_STATES", "STEPHASH_STATESAT", "STEPHASH_MENU", "STEPHASH_KEYS", "STOP_ON_DIVERGE", "STEPHASH_CAP", "DSSTATUSLOG", "PADSYNC", "POOLWRITES", "SLOTWATCH", "DSPOSLOG", "SLOTWATCH_MARK", "SLOTWATCH_WIN", "SLOTWATCH_SLOTS", "KEYPOLLS", "STEPHASH_WINKEYS", "PARITY_PLACE", "ALLOCLOG", "PTRSAT", "FRAMESTEPS_STEPHASH", "STEPHASH_EXTRA", "STEPHASH_MENUDRAW", "SETTINGSCHECK",   // parity runner (2026-12-05)
     "TAINTCHECK", "TAINTOUT", "STALEOUT", "STALERANGES", "TAINTALLOW", "FRAMEFILL", "FASTREPLAY", "RAWDELTA", "RECORD_V", "NORENDER",   // parity runner taint check (2026-12-07)
     "BBSTEPLOCK", "BBSHOT", "ABS_WINPOS",   // the A/B still set's BBLIT-path test modes (next-bin item c, 2026-12-17)
@@ -31,7 +33,7 @@ pub const DIAG: &[&str] = &[
     "DSSTAT", "DUMPSTEP", "FADELOG", "FDLOG", "FNDUMP", "FNSTEP", "FORCELEVEL", "FRAMELAT", "FARLOG", "FOCUSTEST", "FRAMECSV", "FRAMELOG", "FRAMESHOT", "STEPSHOT", "FRAMESTEPS", "LANGKEYS",
     "G4LOG", "GLLOG", "GLPROG", "GLREC", "GLYPHDBG", "GLYPHLOG", "HFRLOG2", "HIDETEX", "HINTTEST", "HOLDLOG", "ICONSET",
     "HUDLOG", "JBLOG", "JOYLOG", "KEYDOWNS", "KEYHOLD", "KEYLOG", "KEYSTAT", "KEYSTEPS", "KINDDBG", "KINDLOG",
-    "AUDIOLOG", "STACKLOW", "GAMEPROF", "LEVELGEN", "PERFORIG", "PERFCHECK", "PERFCOV", "LOADLOG", "LOADPROF", "LOGSEC", "MEMHOOKS", "MEMHOOKS_AT", "MEMREGIONS", "PS1RANGEOFF", "MEMWATCH", "MEMWATCHPATH", "MENULOG", "MENUOBJ",
+    "AUDIOLOG", "STACKLOW", "GAMEPROF", "LEVELGEN", "PERFORIG", "PERFCHECK", "PERFPLANT", "NAMEDLOG", "LEFTOVERS", "PERFCOV", "LOADLOG", "LOADPROF", "LOGSEC", "MEMHOOKS", "MEMHOOKS_AT", "MEMREGIONS", "PS1RANGEOFF", "MEMWATCH", "MEMWATCHPATH", "MENULOG", "MENUOBJ",
     "MIPLOG", "MISSFULL", "MUSLOG", "NEWFN", "NODEPTH", "PS1ORDER", "PS1ORDER_EXACT", "PS1ORDER_STATS", "ROOMDEPTH", "NOHZREAD", "OBJTRACE", "PACESTAT", "PADLOG", "PADPLAY",
     "PADREC", "PANELLOG", "PANICAT", "PANICNOWAIT", "ORIGNEAREST", "PAUSEAT", "PORTLANG", "PAUSEDRAW", "PAUSEHINT", "LEVELGLYPHS", "LIST0LOG", "TITLENEAREST", "PAUSELOG", "TEXTDRAWN", "OVLGLYPHS", "PAUSEMUT", "PLAYLOG", "POKERANGE", "POKESTALE", "POSEALL", "POSELOG", "PREPLOG", "PRESENTALL", "PRESENTLOG", "NOWGPULOG",
     "PRIMLOG", "PROFILEHOST", "PROFILELOG", "PUSHR", "RATESEQ", "RTDUMP", "RTLOG", "SAVELOG", "SCRVARS", "SEEDRAND",
@@ -41,7 +43,8 @@ pub const DIAG: &[&str] = &[
     // review 2026-11-30 (D1): dumps, pokes and comparison aids that were read past the gate
     "BBNODEPTH", "HAZEDIR", "HAZEMIP", "HEAPLOG", "PARTLOG", "POKEFILE", "PS1NEAREST", "PS1SCALE", "PS1SNAP", "TAGSAT", "VARDUMP", "WORLDV",
     // export lint 2026-12-06 (env-unlisted): logs, dumps, capture and test aids that were read past the gate
-    "A2CLOG", "CUTMARK", "DSNOFREE", "FNCAP", "HEAPSTAT", "HEAPWHO", "MEMDUMP", "UPLOADVAR",
+    "A2CLOG", "CUTMARK", "DSNOFREE", "DSFULL", "FNCAP", "HEAPSTAT", "HEAPWHO", "MEMDUMP", "UPLOADVAR",
+    "DRAWCHECK", "LISTS", "PIECELOG", "PIECES_EVERY", "PIECES_AT", "BBSNAPREC_BUILDS", "VCLOCK",   // the list of drawn pieces (render/src/piecelog.rs)
 ];
 /// `n` is a diagnostic switch (const: the check folds away in a release build)
 pub const fn is_diag(n: &str) -> bool {
@@ -64,6 +67,7 @@ pub mod features;
 pub mod pages;
 pub mod gatehost;
 pub mod edition;
+pub mod game;
 pub mod gen;
 pub mod helpers;
 pub mod kinds;

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+use crate::text::tr;
 use crate::setup::{Paths, Shared};
 
 /// the driver's cache: downloads, tools, Rust toolchain, decompile, build target, logs
@@ -154,7 +155,7 @@ pub fn python(paths: &Paths, tree: &Path, p: &Shared) -> Result<PathBuf, String>
     let (zip, part) = (dl.join(&name), dl.join(format!("{name}.part")));
     if crate::sha256::file_hex(&zip).ok().as_deref() != Some(sha.as_str()) {
         // a part of an earlier attempt stays: net.rs goes on with it
-        if let Ok(mut g) = p.lock() { g.file = "Downloading Python".into(); g.total = 0; }
+        if let Ok(mut g) = p.lock() { g.stage = "fetch".into(); g.file = tr("Downloading Python").into(); g.total = 0; }
         let size = tool_size(tree, "python-windows");
         let dl_err = crate::net::download(&url, &part, &mut |done, total| { if let Ok(mut g) = p.lock() { g.done = done; g.total = total.unwrap_or(size); } }).err();
         // offline: the same file put into the downloads folder by hand is used (sha256 checked above)
@@ -173,7 +174,7 @@ pub fn python(paths: &Paths, tree: &Path, p: &Shared) -> Result<PathBuf, String>
     let _ = fs::remove_dir_all(&dir);   // an older half-unpacked folder without python.exe
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     // 0.4.0: unpacked in process (unzip.rs), no System32\tar.exe (stock Wine and older Windows have none)
-    if let Ok(mut g) = p.lock() { g.file = "Unpacking Python".into(); g.total = 0; }
+    if let Ok(mut g) = p.lock() { g.stage = "unpack".into(); g.file = tr("Unpacking Python").into(); g.total = 0; }
     let r = crate::unzip::extract(&zip, &tmp);
     if r.is_err() || !tmp.join("python.exe").is_file() {
         let _ = fs::remove_dir_all(&tmp);
@@ -183,11 +184,11 @@ pub fn python(paths: &Paths, tree: &Path, p: &Shared) -> Result<PathBuf, String>
     Ok(dir.join("python.exe"))
 }
 
-fn label(stage: &str) -> &str {
+fn label(stage: &str) -> &'static str {
     match stage {
         "preflight" => "Checking", "fetch" => "Downloading tools", "unpack" => "Unpacking tools", "rust" => "Installing Rust",
         "decompile" => "Reading the game program", "gen" => "Generating the game code", "cargo" => "Compiling",
-        "install" => "Installing", "cleanup" => "Cleaning up", s => s,
+        "install" => "Installing", "cleanup" => "Cleaning up", _ => "Building",
     }
 }
 
@@ -266,7 +267,7 @@ pub fn run_build(paths: &Paths, delete_cache: bool, p: Shared, child: Arc<Mutex<
             match w.next() {
                 Some("STAGE") => {
                     let st = w.next().unwrap_or("");
-                    if w.next() == Some("start") { if let Ok(mut g) = p.lock() { g.file = label(st).into(); g.done = 0; g.total = 0; } }
+                    if w.next() == Some("start") { if let Ok(mut g) = p.lock() { g.stage = st.into(); g.file = tr(label(st)).into(); g.done = 0; g.total = 0; } }
                 }
                 Some("PROGRESS") => {
                     let st = w.next().unwrap_or("");
@@ -274,8 +275,9 @@ pub fn run_build(paths: &Paths, delete_cache: bool, p: Shared, child: Arc<Mutex<
                     let total = w.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                     let text = w.next().unwrap_or("").trim();
                     if let Ok(mut g) = p.lock() {
+                        g.stage = st.into();
                         g.done = done; g.total = total;
-                        g.file = if text.is_empty() { label(st).into() } else { format!("{} – {text}", label(st)) };
+                        g.file = if text.is_empty() { tr(label(st)).into() } else { format!("{} – {text}", tr(label(st))) };
                     }
                 }
                 Some("ERROR") => err = Some(line[6..].to_string()),
@@ -313,7 +315,7 @@ pub fn writable_tree(paths: &Paths, tree: &Path, p: &Shared) -> Result<PathBuf, 
     let marker_file = cache_source.join(".tree.sha256");
     let tree_sha256 = fs::read_to_string(tree.join("tree.sha256")).unwrap_or_default();
     if fs::read_to_string(&marker_file).unwrap_or_default() != tree_sha256 {
-        if let Ok(mut g) = p.lock() { g.file = "Preparing the source files".into(); g.done = 0; g.total = 0; }
+        if let Ok(mut g) = p.lock() { g.stage.clear(); g.file = tr("Preparing the source files").into(); g.done = 0; g.total = 0; }
         let _ = fs::remove_file(&marker_file);   // written only when the sync is complete
         // the generated sources of the new tree (its manifest) stay; they are not part of the shipped tree
         let keep: std::collections::HashSet<PathBuf> = fs::read_to_string(tree.join("tools").join("ghidra").join("gen.sha256"))

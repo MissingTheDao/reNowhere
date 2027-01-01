@@ -11,8 +11,11 @@ first = src.find(marker)
 # the doc comment block starts at the c2rs notes line before the first marker, if any
 head, body = src[:first], src[first:]
 tail_at = body.rfind('\npub mod selftest;')
-tail = body[tail_at:] if tail_at >= 0 else ''
-body = body[:tail_at] if tail_at >= 0 else body
+# after these module lines more functions may follow (0.5.0: they are split off like the others, because a hand-written function of
+# the same name can only take the place of one that is re-exported)
+more = re.match(r'(?:\n?pub mod \w+;\n)+', body[tail_at:]) if tail_at >= 0 else None
+tail = more.group(0) if more else ''
+if more: body = body[:tail_at] + '\n' + body[tail_at + more.end():]
 parts = [p for p in body.split(marker) if p.strip()]
 os.makedirs(d, exist_ok=True)
 for f in os.listdir(d):

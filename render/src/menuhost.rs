@@ -258,12 +258,13 @@ fn open(h: &mut RenderHost, mem: &mut Mem, tab: usize) {
 /// do: the game polls the pad during a load without a step (a choice's load showed 17 polls at one step, 2026-12-18)
 pub static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn poll_no() -> u64 { POLLS.load(std::sync::atomic::Ordering::Relaxed) }
+/// the game's language, for our own texts and pictures
+pub fn language(mem: &Mem) -> u8 { sim::env_var!("PORTLANG").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or_else(|| mem.u8(0x9ca828)) }
 pub fn poll(h: &mut RenderHost, mem: &mut Mem) {
     POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // the menu's text follows the game's language (0x9ca828); PORTLANG=<0..5> (DIAG, 12.7b item 6 per-language stills): the
     // port's menu text only, the game's memory untouched (the font table is the same in the US and EU exes, accents included)
-    let lang = sim::env_var!("PORTLANG").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or_else(|| mem.u8(0x9ca828));
-    crate::i18n::set_lang(lang);
+    crate::i18n::set_lang(language(mem));
     let raw = mem.u16(0x4b31c2);   // this poll's packet as built (active low)
     // a changed pause menu style starts between two pauses, never in one
     // first what waited for the pause to end (volumes, display, layout), whatever the menus' style is now
@@ -293,10 +294,17 @@ pub fn poll(h: &mut RenderHost, mem: &mut Mem) {
     // the whole pause menu is the port's (2026-11-25): opened when the game pauses (0x4b226c = 1); not again while
     // a quit to the title is under way
     if mem.u8(0x4b226c) != 1 { QUITTING.with(|q| q.set(false)); }
+    if pause_v2() && !crate::menumode::old_recording() && sim::env_var!("LEAVEROW").as_deref() != Ok("game") { question_stands_on_no(mem); }
     open_pause_if_due(mem);
     HIDE_TEXT.store(replacing(mem), std::sync::atomic::Ordering::Relaxed);
     original_settings(h, mem, raw);
-    crate::menudraw::set_pause_hint(if settings_offered(mem) { pause_hint(mem) } else { None });
+    let row = pause_settings_row(h, mem);
+    crate::menudraw::set_pause_hint(match row {
+        Some(stands_there) => bottom_line(mem, "Settings", if stands_there { ROW_COL } else { BESIDE_COL })
+            .map(|letters| letters.into_iter().map(|g| crate::menudraw::GameGlyph { plain: true, ..g }).collect()),
+        None if settings_offered(mem) => pause_hint(mem),
+        None => None,
+    });
     if !is_open() {
         let held = mem.u16(0x4b18d0) & KEYS_SWALLOW.get();
         KEYS_SWALLOW.set(held);
@@ -704,8 +712,19 @@ mod game_quad_tests {
 fn scroll_marks(v: &[(i32, i32, bool)], sxg: f32, syg: f32, sk: f32) -> Vec<crate::menudraw::GameGlyph> {
     v.iter().map(|&(x, y, up)| {
         let (x, y, w, h) = game_quad(x, y, crate::menudraw::MARK_W as i32 - 1, crate::menudraw::MARK_H as i32 - 1, sxg, syg, sk);
-        crate::menudraw::GameGlyph { tex: crate::menudraw::scroll_mark(up), x, y, w, h, col: 1 }
+        crate::menudraw::GameGlyph { tex: crate::menudraw::scroll_mark(up), x, y, w, h, col: 1, plain: false }
     }).collect()
+}
+/// Whether the letters of this frame are the pause's. They are built before the game ends the pause, in the same step: so while it closes, and for the one
+/// frame after, its rows are still there. Drawn as a level's text they were the game's own five rows for a moment (31 December).
+fn letters_are_the_pauses(mem: &Mem) -> bool {
+    thread_local! { static LAST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) }; }
+    let step = crate::sdlwin::STEP.load(std::sync::atomic::Ordering::Relaxed);
+    match mem.u8(0x4b226c) {
+        1 | 2 => { LAST.set(Some(step)); true }
+        0 => LAST.get().is_some_and(|last| step.wrapping_sub(last) <= 1),
+        _ => false,
+    }
 }
 fn pause_render_text(mem: &Mem, buf: u32) -> Option<bool> {
     let base = FONT_BASE.with(|f| f.get());
@@ -719,7 +738,8 @@ fn pause_render_text(mem: &Mem, buf: u32) -> Option<bool> {
     }
     PAUSE_HIDE.store(false, std::sync::atomic::Ordering::Relaxed);
     let pages_open = MENU.with(|m| { let m = m.borrow(); m.open && m.pages.is_some() });
-    if !((pause_v2() || (pages_open && original_settings_mode())) && mem.u8(0x4b226c) == 1) || (HIDE_TEXT.load(std::sync::atomic::Ordering::Relaxed) && !pages_open) || sim::env_var!("PAUSEDRAW").as_deref() == Ok("0") { return None; }
+    // (not HIDE_TEXT: it was set before our page closed in this step, and the pause's rows were missing for that step)
+    if !((pause_v2() || (pages_open && original_settings_mode())) && letters_are_the_pauses(mem)) || (replacing(mem) && !pages_open) || sim::env_var!("PAUSEDRAW").as_deref() == Ok("0") { return None; }
     if base == 0 || sxg == 0.0 || syg == 0.0 || (n == 0 && !pages_open) { return None; }
     // the Settings pages (12.7): only the page is drawn (the game's pause text under it hidden), in the game's letters
     if pages_open {
@@ -728,7 +748,7 @@ fn pause_render_text(mem: &Mem, buf: u32) -> Option<bool> {
         let to_glyph = |r: &[u8; 8]| { let p = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
             let (qx, qy, qw, qh) = game_quad(i16::from_le_bytes([r[4], r[5]]) as i32, r[6] as i8 as i32, mem.i16(p + 0xc) as i32, mem.i16(p + 0xe) as i32, sxg, syg, sk);   // as the game places them (12.8)
             crate::menudraw::GameGlyph { tex: mem.u16(p + 10) as u32, x: qx, y: qy,
-                w: qw, h: qh, col: r[7] } };
+                w: qw, h: qh, col: r[7], plain: false } };
         crate::menudraw::set_title_panel(None);
         crate::menudraw::set_title_hint_x(None);
         crate::menudraw::set_title_lines(Some(Vec::new()));
@@ -754,13 +774,16 @@ fn pause_render_text(mem: &Mem, buf: u32) -> Option<bool> {
     // the game's own screens (Controls and its two), whose last lines would pass for the pause rows
     if !(2..=6).contains(&mem.u8(crate::pauseguide::SCREEN_VAR)) {
         let game_row = mem.u32(crate::pausefeed::SEL_TABLE + 16 * crate::pausefeed::PAUSE_MENU + 8) as u8;
-        pause_three_rows(mem, base, &mut recs, PROW.get() == Some(crate::pausefeed::SETTINGS), game_row);
+        // no row is up any more while the pause closes: the light stays where it was
+        thread_local! { static ON_SETTINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        if mem.u8(0x4b226c) == 1 { ON_SETTINGS.set(PROW.get() == Some(crate::pausefeed::SETTINGS)); }
+        pause_three_rows(mem, base, &mut recs, ON_SETTINGS.get(), game_row);
     }
     let gq: Vec<crate::menudraw::GameGlyph> = recs.iter().map(|r| {
         let p = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
         let (qx, qy, qw, qh) = game_quad(i16::from_le_bytes([r[4], r[5]]) as i32, r[6] as i8 as i32, mem.i16(p + 0xc) as i32, mem.i16(p + 0xe) as i32, sxg, syg, sk);
         crate::menudraw::GameGlyph { tex: mem.u16(p + 10) as u32, x: qx, y: qy,
-            w: qw, h: qh, col: r[7] }
+            w: qw, h: qh, col: r[7], plain: false }
     }).collect();
     crate::menudraw::set_title_panel(None);
     crate::menudraw::set_title_hint_x(None);
@@ -831,7 +854,7 @@ fn level_render_text(mem: &Mem, buf: u32) -> Option<bool> {
         if p == 0 { return None; }
         if mem.i16(p + 0xc) > 16 && sim::env_var!("TEXTLOG").is_ok() { eprintln!("TEXTICON step {} tex {} {}x{} at {} {} col {}", crate::sdlwin::STEP.load(std::sync::atomic::Ordering::Relaxed), mem.u16(p + 10), mem.i16(p + 0xc), mem.i16(p + 0xe), i16::from_le_bytes([r[4], r[5]]), r[6] as i8, r[7]); }
         let (qx, qy, qw, qh) = game_quad(i16::from_le_bytes([r[4], r[5]]) as i32, r[6] as i8 as i32, mem.i16(p + 0xc) as i32, mem.i16(p + 0xe) as i32, sxg, syg, sk);
-        Some(crate::menudraw::GameGlyph { tex: mem.u16(p + 10) as u32, x: qx, y: qy, w: qw, h: qh, col: r[7] })
+        Some(crate::menudraw::GameGlyph { tex: mem.u16(p + 10) as u32, x: qx, y: qy, w: qw, h: qh, col: r[7], plain: false })
     }).collect();
     crate::menudraw::set_title_panel(None);
     crate::menudraw::set_title_hint_x(None);
@@ -955,6 +978,75 @@ fn text_log(mem: &Mem, who: &'static str) {
 }
 
 /// 0x44cfa0(buf) on the title: the letters go to the overlay, the rest is drawn by the game; false = not handled
+/// The title looks at the PlayStation's memory card before it shows the saved games. The PC answers at once, but the page with its one row, "Continue",
+/// stands there for as long as the button is held, and "Accessing memory card" for a step after: Modern shows neither. Every other page about the card
+/// has something to say and stays.
+fn looks_at_card(mem: &Mem) -> bool {
+    const PAGE: u32 = 0x4b227b;
+    const CARD: u8 = 1;
+    /// waits for the button to be let go of; the card is asked and answers within one step, so that CARD itself may never be seen here
+    const GREETING: u8 = 21;
+    // its letters are built before it gives way to the next page in the same step, so they are there for one frame more
+    thread_local! { static LAST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) }; }
+    let step = crate::sdlwin::STEP.load(std::sync::atomic::Ordering::Relaxed);
+    if title_on(mem) && matches!(mem.u8(PAGE), CARD | GREETING) { LAST.set(Some(step)); }
+    title_on(mem) && LAST.get().is_some_and(|last| step.wrapping_sub(last) <= 1)
+}
+#[cfg(test)]
+#[test]
+fn the_page_about_the_card_is_not_shown() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _one = crate::menumode::ONE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let (step, loaded) = (crate::sdlwin::STEP.load(Relaxed), TITLE_LOADED.swap(true, Relaxed));
+    let mut m = Mem::default(); m.add(0x4b2200, vec![0; 0x100]);
+    let mut at = |page: u8, n: u32| { m.set_u8(0x4b227b, page); crate::sdlwin::STEP.store(n, Relaxed); looks_at_card(&m) };
+    // Start is not pressed yet; the button is held, held, the card has answered in the step of letting go (its letters are up), the saved games
+    let at_once = [at(0, 500), at(21, 501), at(21, 502), at(14, 503), at(14, 504)];
+    // the card takes a step to answer; then a page with a message
+    let later = [at(21, 600), at(1, 601), at(14, 602), at(14, 603), at(4, 604)];
+    crate::sdlwin::STEP.store(step, Relaxed); TITLE_LOADED.store(loaded, Relaxed);
+    assert_eq!(at_once, [false, true, true, true, false], "the card answers at once");
+    assert_eq!(later, [true, true, true, false, false], "no card is a message and stays");
+}
+/// Modern's title asks for Start instead of Enter while a controller is in use: the letters to draw in place of the game's `letters`, on their line and in
+/// their colour. None: the game's own stay.
+fn press_start(mem: &Mem, base: u32, letters: &[[u8; 8]]) -> Option<Vec<[u8; 8]>> {
+    const PAGE: u32 = 0x4b227b;
+    // going back to this page the letters of the page before are there for one frame more
+    thread_local! { static SINCE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) }; }
+    let step = crate::sdlwin::STEP.load(std::sync::atomic::Ordering::Relaxed);
+    if !(title_on(mem) && mem.u8(PAGE) == 0) { SINCE.set(None); return None; }
+    if SINCE.get().is_none() { SINCE.set(Some(step)); }
+    let first = letters.first()?;
+    if SINCE.get() == Some(step) || letters.iter().any(|l| l[6] != first[6]) || !crate::padglyph::pad_in_use() { return None; }
+    let word = game_glyphs(mem, base, crate::i18n::tr("PRESS START"), 0, true, first[6] as i8 as i32, first[7]);
+    (!word.is_empty()).then_some(word)
+}
+#[cfg(test)]
+#[test]
+fn the_title_asks_a_controller_for_start() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _one = crate::menumode::ONE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let (step, loaded, device, lang) = (crate::sdlwin::STEP.load(Relaxed), TITLE_LOADED.swap(true, Relaxed), crate::sdlwin::last_device(), crate::i18n::lang());
+    let base = 0x100000u32;
+    let mut m = Mem::default(); m.add(0x4b2200, vec![0; 0x100]); m.add(0x4efb00, vec![0; 0x100]); m.set_f32(0x4efb88, 1.0);
+    // a font with every letter: glyph and advance
+    let mut table = vec![0u8; 0x200];
+    for c in b'A'..=b'Z' { table[c as usize] = c - b'A' + 1; table[0x100 + c as usize] = 6; }
+    m.add(0x4ae3a8, table);
+    let enter = game_glyphs(&m, base, "PRESS ENTER", 0, true, 40, 1);
+    let two_lines = [enter.clone(), game_glyphs(&m, base, "BACK", 0, true, 60, 1)].concat();
+    let mut at = |page: u8, n: u32, pad: u8, letters: &[[u8; 8]]| { m.set_u8(0x4b227b, page); crate::sdlwin::STEP.store(n, Relaxed); crate::sdlwin::LAST_DEVICE.store(pad, Relaxed); press_start(&m, base, letters) };
+    crate::i18n::set_lang(0);
+    // another page; its letters are still there in the step that comes back; then the word, dark for a moment, with the keyboard, a page of two lines
+    let seen = [at(14, 10, 2, &enter), at(0, 11, 2, &enter), at(0, 12, 2, &enter), at(0, 13, 2, &[]), at(0, 14, 0, &enter), at(0, 15, 2, &two_lines), at(0, 16, 1, &enter)];
+    let in_all: Vec<usize> = (0..6).map(|l| { crate::i18n::set_lang(l); at(0, 17, 2, &enter).map_or(0, |w| w.len()) }).collect();
+    crate::sdlwin::STEP.store(step, Relaxed); TITLE_LOADED.store(loaded, Relaxed); crate::sdlwin::LAST_DEVICE.store(device, Relaxed); crate::i18n::set_lang(lang);
+    let start = game_glyphs(&m, base, "PRESS START", 0, true, 40, 1);
+    assert_eq!(start.len(), 10);
+    assert_eq!(seen, [None, None, Some(start.clone()), None, None, None, Some(start)]);
+    assert!(in_all.iter().all(|&n| n >= 10), "a word in every language: {in_all:?}");
+}
 pub fn title_render_text(h: &mut RenderHost, mem: &mut Mem, buf: u32) -> bool {
     if let Some(r) = pause_render_text(mem, buf) { text_log(mem, "pause"); return r; }
     if let Some(r) = level_render_text(mem, buf) { text_log(mem, "ours"); return r; }
@@ -1147,7 +1239,7 @@ pub fn title_render_text(h: &mut RenderHost, mem: &mut Mem, buf: u32) -> bool {
             // float placement, 12.8 k = 1 check 2026-12-20)
             let (qx, qy, qw, qh) = game_quad(i16::from_le_bytes([rec[4], rec[5]]) as i32, rec[6] as i8 as i32, mem.i16(p + 0xc) as i32, mem.i16(p + 0xe) as i32, sxg, syg, sk);
             Some(crate::menudraw::GameGlyph { tex: mem.u16(p + 10) as u32, x: qx, y: qy,
-                w: qw, h: qh, col })
+                w: qw, h: qh, col, plain: false })
         };
         let on_settings = TROW.with(|t| t.get()) == Some(1);
         // the Settings row blinks in the game's own phase (var 0x25 alternates the selected row with 4, the dark phase)
@@ -1163,11 +1255,12 @@ pub fn title_render_text(h: &mut RenderHost, mem: &mut Mem, buf: u32) -> bool {
                 crate::settingspages::marks(&page, crate::settingspages::TITLE_MARK_X, crate::settingspages::TITLE_ROW0_Y, crate::settingspages::TITLE_ROW_STEP)))
         });
         if publish { crate::menudraw::set_title_frame(page.as_ref().map(|p| p.1)); }
-        let n = if page.is_some() { 0 } else { n };
+        let n = if page.is_some() || looks_at_card(mem) { 0 } else { n };
         let mut gq = Vec::new();
         if let Some((recs, _, marks)) = &page { for rec in recs { gq.extend(to_glyph(rec, rec[7])); } if sxg != 0.0 && syg != 0.0 { gq.extend(scroll_marks(marks, sxg, syg, sk)); } }
-        for k in 0..n {
-            let rec: [u8; 8] = std::array::from_fn(|i| mem.u8(buf + 8 * k + i as u32));
+        let mut recs: Vec<[u8; 8]> = (0..n).map(|k| std::array::from_fn(|i| mem.u8(buf + 8 * k + i as u32))).collect();
+        if let (false, Some(word)) = (ours, press_start(mem, base, &recs)) { recs = word; }
+        for rec in recs {
             // on Settings the game's own selection (its blinking word) shows unlit, as the port's row has the selection
             let col = if on_settings && rec[7] == 1 { 0 } else { rec[7] };
             gq.extend(to_glyph(&rec, col));
@@ -1347,7 +1440,7 @@ mod glyph_tests {
         const STACK: std::ops::Range<u64> = 0x7f00_0000..0x8000_0000;
         let regions: [(&str, u64, u64); 4] = [
             ("text slots", super::SCRATCH as u64, 0x10000),
-            ("actor pool", crate::actdist::PP_BASE as u64, crate::actdist::PP_MAX as u64 * 0xb8),
+            ("actor pool", sim::game::far_things::STORE as u64, sim::game::far_things::STORE_PLACES as u64 * 0xb8),
             ("loader heap", crate::loadio::HEAP_BASE as u64, crate::loadio::HEAP_SIZE as u64),
             ("DirectSound memory", crate::loadio::DS_BASE as u64, crate::loadio::DS_SIZE as u64),
         ];
@@ -1445,6 +1538,39 @@ mod glyph_tests {
         // another screen (no row layout): nothing changes
         let mut w = vec![rec(-20, 3), rec(0, 3)]; pause_three_rows(&m, base, &mut w, true, 3);
         assert_eq!(w, vec![rec(-20, 3), rec(0, 3)]);
+    }
+    #[test]
+    fn the_pause_keeps_its_three_rows_while_it_closes() {
+        use sim::features::{on, set, Feature};
+        let _one = crate::menumode::ONE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let was = [Feature::PauseInputV2, Feature::PortPauseMenu].map(|f| (f, on(f)));
+        was.iter().for_each(|&(f, _)| set(f, true));
+        let (base, buf) = (0x100000u32, 0x110000u32);
+        let mut m = Mem::default();
+        let mut table = vec![0u8; 0x200];
+        for c in "Setings".bytes() { table[c as usize] = 1; table[0x100 + c as usize] = 6; }
+        m.add(0x4ae3a8, table); m.add(base, vec![0; 0x40]); m.add(buf, vec![0; 0x100]); m.add(0x4b1800, vec![0; 0x2800]); m.add(0x4efb00, vec![0; 0x100]); m.add(0x9ca800, vec![0; 0x100]);
+        for a in [0x4efb7c, 0x4efb80, 0x4efb84, 0x4efb88] { m.set_f32(a, 1.0); }
+        // the game's five rows, Continue chosen
+        for (k, y) in [-45i32, -30, -15, 0, 14].into_iter().enumerate() {
+            let e = buf + 8 * k as u32;
+            m.set_u32(e, base + 0x10); m.set_u8(e + 6, y as i8 as u8); m.set_u8(e + 7, if k == 0 { 0 } else { 3 });
+        }
+        m.set_i32(0x4b39a8, 5);
+        super::FONT_BASE.with(|f| f.set(base)); super::HIDE_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
+        let step = &crate::sdlwin::STEP; let began = step.load(std::sync::atomic::Ordering::Relaxed);
+        // Continue, the word Settings, Quit; another number: the game's five rows, as a level's text is drawn
+        let mut drawn = |state: u8, at: u32| { m.set_u8(0x4b226c, state); step.store(at, std::sync::atomic::Ordering::Relaxed);
+            super::pause_render_text(&m, buf).map(|_| crate::menudraw::title_glyphs().map_or(0, |g| g.len())) };
+        let seen = [drawn(1, 100), drawn(2, 101), drawn(2, 102), drawn(0, 102), drawn(0, 103), drawn(0, 104)];
+        // our page has closed in this step: the flag still says that the text is hidden, the rows are there all the same
+        super::HIDE_TEXT.store(true, std::sync::atomic::Ordering::Relaxed);
+        let back = drawn(1, 200);
+        super::HIDE_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
+        step.store(began, std::sync::atomic::Ordering::Relaxed); crate::menudraw::set_title_glyphs(None); crate::menudraw::set_title_lines(None);
+        super::FONT_BASE.with(|f| f.set(0)); was.iter().for_each(|&(f, v)| set(f, v));
+        assert_eq!(seen, [Some(10), Some(10), Some(10), Some(10), Some(10), None], "open, closing, closing, closed in this step, the step after, a level again");
+        assert_eq!(back, Some(10), "back from our page");
     }
     #[test]
     fn game_glyphs_layout() {
@@ -1548,6 +1674,30 @@ fn settings_pages() -> crate::settingspages::Pages {
 /// the title's Settings as pages in the title's own frame (2026-12-23); a recording made before them keeps the tabbed menu its
 /// inputs were made for
 fn title_pages_on() -> bool { (title_v2() && !crate::menumode::old_recording()) || original_title() }
+/// Settings over the title; closing returns there
+fn open_settings_on_title(mem: &mut Mem) {
+    let cur = mem.u16(0x4b31c2);
+    let st = crate::settings::saves_dir().map(|d| crate::settings::PortSettings::load(&d)).unwrap_or_else(crate::settings::PortSettings::fresh);
+    let full = crate::sdlwin::is_fullscreen();
+    let (lay, ont) = layout_state(mem);
+    MENU.with(|m| { let mut m = m.borrow_mut(); m.open_pause(st, full); fill_display(&mut m); m.layout = lay; m.on_title = ont; m.fog_distance = mem.u32(0x9ca83c).min(2) as u8; m.tab = 1; if title_pages_on() { m.set_pages(settings_pages()); } });
+    TITLE_MENU.with(|t| t.set(true));
+    PREV.with(|p| p.set(cur));
+    SWALLOW.with(|w| w.set(w.get() | 0x4008));
+    OPENED_THIS_POLL.with(|o| o.set(true));   // review 2026-12-21 finding 4: a held Cross confirmed row 0 of the Video tab
+    eprintln!("[portmenu] settings from the title");
+}
+/// With menus of our own the row stands in the menu itself (sim's menus::title): it is offered here while the page is up, the drawing learns
+/// which row the menu stands on, and the page opens when it was chosen. The game's own words are left alone
+fn title_row_of_ours(h: &mut RenderHost, mem: &mut Mem) {
+    let game = title_rows_up(mem);
+    let Some(settings) = h.menus.as_mut().map(|m| &mut m.title_settings) else { return };
+    settings.offer(game.is_some());
+    let (row, chosen) = (if settings.row() == Some(true) { Some(1) } else { game }, settings.take());
+    TROW.set(row); GROW.set(game); THELD.set(0); TFED.set((0, 0));
+    TPREV.set(mem.u16(0x4b31c2)); TKEYS.set(mem.u16(0x4b18d0));
+    if chosen { open_settings_on_title(mem); }
+}
 /// the title's input for the Settings row (before the game reads the packet); true = the port took it
 fn title_input(h: &mut RenderHost, mem: &mut Mem) {
     // back from the original controller-configuration screen (2026-11-26):
@@ -1577,6 +1727,7 @@ fn title_input(h: &mut RenderHost, mem: &mut Mem) {
         if pause_v2() && !crate::menumode::old_recording() && crate::pausefeed::pause_rows_up(&|x| mem.u8(x), &|x| mem.u32(x)).is_none() { title_feed(None); }
         return title_input_legacy(h, mem);
     }
+    if h.menus.is_some() && sim::env_var!("MENUORDER").as_deref() != Ok("level") { return title_row_of_ours(h, mem); }
     title_follow(title_rows_up(mem), crate::sdlwin::STEP.load(std::sync::atomic::Ordering::Relaxed), held_before(!mem.u16(0x4b31c2), TPREV.get(), crate::menumode::old_recording()), crate::menumode::old_recording());
     let cur = mem.u16(0x4b31c2);
     let keys = mem.u16(0x4b18d0);
@@ -1611,16 +1762,7 @@ fn title_input(h: &mut RenderHost, mem: &mut Mem) {
     mem.set_u16(0x4b18d0, 0);
     match s.act {
         TitleAct::Settings => {
-            // Settings: the port menu over the title (Video tab first); closing returns here
-            let st = crate::settings::saves_dir().map(|d| crate::settings::PortSettings::load(&d)).unwrap_or_else(crate::settings::PortSettings::fresh);
-            let full = crate::sdlwin::is_fullscreen();
-            let (lay, ont) = layout_state(mem);
-            MENU.with(|m| { let mut m = m.borrow_mut(); m.open_pause(st, full); fill_display(&mut m); m.layout = lay; m.on_title = ont; m.fog_distance = mem.u32(0x9ca83c).min(2) as u8; m.tab = 1; if title_pages_on() { m.set_pages(settings_pages()); } });
-            TITLE_MENU.with(|t| t.set(true));
-            PREV.with(|p| p.set(cur));
-            SWALLOW.with(|w| w.set(w.get() | 0x4008));
-            OPENED_THIS_POLL.with(|o| o.set(true));   // review 2026-12-21 finding 4: a held Cross confirmed row 0 of the Video tab
-            eprintln!("[portmenu] settings from the title");
+            open_settings_on_title(mem);
         }
         TitleAct::Move(r) => title_event(TitleAct::Move(r)),
         TitleAct::Select(r) => title_event(TitleAct::Select(r)),
@@ -2303,6 +2445,41 @@ fn original_settings(h: &mut RenderHost, mem: &mut Mem, raw: u16) {
         mem.set_u16(0x4b31c2, raw | 0x0001);
     }
 }
+/// With menus of our own the pause has a row for the settings (sim's menus::pause::Settings), in the place of the hint: offered here, and opened when
+/// it was chosen. None: it is not to be seen
+fn pause_settings_row(h: &mut RenderHost, mem: &mut Mem) -> Option<bool> {
+    h.menus.as_ref()?;
+    if sim::env_var!("MENUORDER").as_deref() == Ok("level") { return None; }   // the run is compared with the level's own menu, which has no such row
+    let offered = !title_loaded() && settings_offered(mem);
+    let pause = &mut h.menus.as_mut()?.pause;
+    pause.offer_settings(offered || original_settings_mode() && !title_loaded());
+    let (row, chosen) = (pause.settings_row(), offered && pause.take_settings());
+    if chosen { open_settings_only(h, mem); }
+    row.filter(|_| offered && !chosen)
+}
+/// Modern: "leave the level?" stands on no from the first time on. The game means it to: it chooses no, but before the row knows that it has two
+/// choices, so the first time the row stays on yes, and two quick presses leave the level. Told in time, the game does it itself.
+fn question_stands_on_no(mem: &mut Mem) {
+    const CHOICES_OF_THE_QUESTION: u32 = 0x4b3e80 + 19 * 0x10 + 0xc;
+    if mem.u8(0x4b226c) == 1 && mem.u32(CHOICES_OF_THE_QUESTION) == 0 { mem.set_u32(CHOICES_OF_THE_QUESTION, 2); }
+}
+#[cfg(test)]
+#[test]
+fn the_question_stands_on_no_the_first_time() {
+    use sim::game::script::fields::Row;
+    let asked = |told: bool| {
+        let mut m = Mem::default(); m.add(0x4b2000, vec![0; 0x3000]); m.set_u8(0x4b226c, 1);
+        if told { question_stands_on_no(&mut m); }
+        let row = Row::number(19);
+        row.choose(&mut m, 1); row.use_count(&mut m, 2);   // what the page does when it opens
+        let first = row.value(&m);
+        row.set_value(&mut m, 0); if told { question_stands_on_no(&mut m); } row.choose(&mut m, 1);
+        (first, row.value(&m))
+    };
+    assert_eq!((asked(false), asked(true)), ((0, 1), (1, 1)));
+    let mut m = Mem::default(); m.add(0x4b2000, vec![0; 0x3000]); question_stands_on_no(&mut m);
+    assert_eq!(Row::number(19).count(&m), 0, "nothing is touched while the game is not paused");
+}
 /// Select and F10 open Settings now, and the hint says so: only where the menu on screen is the game's own, which has no Settings of the
 /// port's; Modern's menus have a row for it. In a level on the pause menu itself, not over the game's Video, Controls and Sound screens or
 /// its question before quitting (the tabbed menu of the older recordings opened over those too); on the title see title_offered
@@ -2338,15 +2515,20 @@ const HINT_Y: i32 = 101;
 const TITLE_HINT_Y: i32 = 58;
 const HINT_COL: u8 = 2;
 /// the hint in the game's letters, centred; None while the game has laid out no text yet
-fn pause_hint(mem: &Mem) -> Option<Vec<crate::menudraw::GameGlyph>> {
+fn pause_hint(mem: &Mem) -> Option<Vec<crate::menudraw::GameGlyph>> { bottom_line(mem, "Select / F10: Settings", HINT_COL) }
+/// the pause's rows: the one the menu stands on, and the others
+const ROW_COL: u8 = 0;
+const BESIDE_COL: u8 = 3;
+/// a text in the middle of the hint's line, in the game's letters
+fn bottom_line(mem: &Mem, text: &'static str, colour: u8) -> Option<Vec<crate::menudraw::GameGlyph>> {
     let base = FONT_BASE.with(|f| f.get());
     let (sxg, syg, sk) = (f32::from_bits(mem.u32(0x4efb7c)), f32::from_bits(mem.u32(0x4efb80)), f32::from_bits(mem.u32(0x4efb84)));
     // PAUSEHINT=0 (test aid): the same picture without the hint, for tools/pause_hint_check.py
     if base == 0 || sxg == 0.0 || syg == 0.0 || sim::env_var!("PAUSEHINT").as_deref() == Ok("0") { return None; }
-    Some(game_glyphs(mem, base, crate::i18n::tr("Select / F10: Settings"), 0, true, if title_loaded() { TITLE_HINT_Y } else { HINT_Y }, HINT_COL).iter().map(|r| {
+    Some(game_glyphs(mem, base, crate::i18n::tr(text), 0, true, if title_loaded() { TITLE_HINT_Y } else { HINT_Y }, colour).iter().map(|r| {
         let p = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
         let (x, y, w, h) = game_quad(i16::from_le_bytes([r[4], r[5]]) as i32, r[6] as i8 as i32, mem.i16(p + 0xc) as i32, mem.i16(p + 0xe) as i32, sxg, syg, sk);
-        crate::menudraw::GameGlyph { tex: mem.u16(p + 10) as u32, x, y, w, h, col: r[7] }
+        crate::menudraw::GameGlyph { tex: mem.u16(p + 10) as u32, x, y, w, h, col: r[7], plain: false }
     }).collect())
 }
 /// Original preset (RestyledMenus off): the game's own pause menu, with the port's Settings hint

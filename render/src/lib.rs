@@ -4,13 +4,14 @@
 //! here, plus this crate's own generated functions in `gen`.
 pub use sim::{anim, helpers, kinds, mem, phase_b, Sim};
 pub mod decal;
+pub mod direct;
+pub mod lists;
 pub mod langscreen;
 pub mod levelentry;
 pub mod ps1voice;
 pub mod padglyph;
 pub mod profile;
 pub mod hfrcam;
-pub mod sfxfix;
 pub mod spin;
 pub mod bblend;
 pub mod bbvs;
@@ -23,9 +24,9 @@ pub mod bbdraw;
 pub mod bbframe;
 pub mod haze;
 pub mod fadein;
-pub mod actdist;
 pub mod splash;
 pub mod glhost;
+pub mod piecelog;   // PIECELOG=<file> (DIAG): the pieces drawn, per step
 pub mod loadio;
 pub mod sdlwin;
 pub mod dsound;
@@ -42,6 +43,7 @@ pub mod lettering;
 pub mod pagenames;
 pub mod pauseguide;
 pub mod wasdkeys;
+pub mod titlelogo;
 pub mod settingspages;   // the Settings pages in the game's own style (MENU-HIRES 12.7; DRAFT, held)
 pub mod menudraw;
 pub mod ps1blend;
@@ -67,6 +69,18 @@ pub mod gen {
 pub mod x87;
 /// 0.4.0 hand-written replacements of generated render / loader functions (release/0.4.0-PERF-MECHANISM.md)
 pub mod perf;
+/// The readable functions of `sim/src/game` whose generated twins stand in this crate.
+pub mod readable;
+#[cfg(test)]
+mod readable_twins;
+#[cfg(test)]
+mod readable_sound_twins;
+#[cfg(test)]
+mod readable_loader_twins;
+#[cfg(test)]
+mod readable_textures_twins;
+#[cfg(test)]
+mod readable_host_twins;
 
 
 /// PADREC / PADPLAY (the input recorder and its replay; diagnostic switches, compiled out of release builds)

@@ -222,7 +222,7 @@ pub fn draw(r: &mut GlRenderer) {
     r.overlay(None, &tunnel(s.start.elapsed().as_secs_f32(), w / 2.0, h / 2.0, h));
     let on = yellow(s.moved.elapsed().as_secs_f32());
     let gs: Vec<crate::menudraw::GameGlyph> = s.letters.iter().map(|&(l, tex, x, y)|
-        crate::menudraw::GameGlyph { tex, x, y, w: 16.0, h: 10.0, col: (l == s.sel && on) as u8 }).collect();
+        crate::menudraw::GameGlyph { tex, x, y, w: 16.0, h: 10.0, col: (l == s.sel && on) as u8, plain: false }).collect();
     crate::menudraw::draw_game_glyphs(r, &gs, h / 384.0, h / 240.0, w / 2.0, h / 2.0);
 }
 
